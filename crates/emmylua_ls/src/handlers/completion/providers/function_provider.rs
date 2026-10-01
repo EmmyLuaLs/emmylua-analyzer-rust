@@ -1,5 +1,6 @@
 //! Function context completion: call-argument type candidates / @param completion in parameter lists / function implementations for assignment targets.
 
+use super::equality_provider;
 use std::rc::Rc;
 
 use emmylua_code_analysis::{LuaFunctionType, LuaType, LuaTypeDeclId, SemanticId, SemanticModel};
@@ -147,8 +148,8 @@ fn infer_assign_target(
     let var = vars.first()?;
     let var_type = builder
         .semantic_model
-        .type_of_expr(var.to_expr().get_syntax_id());
-    Some(vec![var_type])
+        .assignment_target_type(&var.to_expr());
+    equality_provider::contains_function(builder, &var_type).then(|| vec![var_type])
 }
 
 fn infer_param_list(
