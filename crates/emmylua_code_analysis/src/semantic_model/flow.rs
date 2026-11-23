@@ -5846,8 +5846,9 @@ fn filter_type_by_member_truthiness(
         }
         // Missing member is equivalent to nil: `obj.missing` is false.
         let member_ty = model.member_type(&component, key).unwrap_or(LuaType::Nil);
-        // The true branch keeps a component whose member can be truthy, the false branch one
-        // whose member can be falsy (a `boolean` member can be either).
+        // The true branch keeps a component whose member can be truthy; the false branch keeps
+        // one whose member can be falsy, which is `!is_always_truthy()`. A `boolean` member can be
+        // either, so it is kept in both branches.
         let possible = if keep_matching {
             type_is_truthy(&member_ty)
         } else {

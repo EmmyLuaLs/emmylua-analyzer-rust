@@ -4955,6 +4955,14 @@ _ = a[2]
         ---@field ok boolean
         ---@field maybe boolean?
         ---@field name string
+        ---@field label string?
+
+        ---@param res Res?
+        local function true_branch(res)
+            if res and res.ok then
+                TRUE_BRANCH = res
+            end
+        end
 
         ---@param res Res?
         local function and_guard(res)
@@ -4994,14 +5002,22 @@ _ = a[2]
             if res and res.name then return end
             ALWAYS_TRUTHY_MEMBER = res
         end
+
+        ---@param res Res?
+        local function nilable_member(res)
+            if res and res.label then return end
+            NILABLE_MEMBER = res
+        end
         "#,
         );
 
+        assert_eq!(ws.expr_ty("TRUE_BRANCH"), ws.ty("Res"));
         assert_eq!(ws.expr_ty("AND_GUARD"), ws.ty("Res?"));
         assert_eq!(ws.expr_ty("NESTED"), ws.ty("Res?"));
         assert_eq!(ws.expr_ty("NEGATED"), ws.ty("Res?"));
         assert_eq!(ws.expr_ty("OPTIONAL_MEMBER"), ws.ty("Res?"));
         assert_eq!(ws.expr_ty("PLAIN_OWNER"), ws.ty("Res"));
         assert_eq!(ws.expr_ty("ALWAYS_TRUTHY_MEMBER"), ws.ty("nil"));
+        assert_eq!(ws.expr_ty("NILABLE_MEMBER"), ws.ty("Res?"));
     }
 }
