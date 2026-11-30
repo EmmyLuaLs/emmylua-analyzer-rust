@@ -771,7 +771,8 @@ impl DocModel {
     /// signature projection as [`Self::function_info`], plus descriptions.
     /// `DocFunction` members (for example
     /// `---@field add fun(a: number): number`) fall back to the function type
-    /// itself; their single return row may carry `unknown`.
+    /// itself; every return slot in a `Multi` pack becomes its own row, while a
+    /// single variadic return keeps its `...` marker.
     ///
     /// Returns `None` when no row carries a type or description, so empty
     /// tables are never rendered.
@@ -811,11 +812,14 @@ impl DocModel {
                         description: None,
                     })
                     .collect::<Vec<_>>(),
-                vec![DocDetailParam {
-                    name: String::new(),
-                    ty: Some(func.get_ret().clone()),
-                    description: None,
-                }],
+                expand_returns(func.get_ret())
+                    .into_iter()
+                    .map(|ty| DocDetailParam {
+                        name: String::new(),
+                        ty: Some(ty),
+                        description: None,
+                    })
+                    .collect::<Vec<_>>(),
             )
         } else {
             return None;
@@ -1403,11 +1407,13 @@ fn dedupe_members(members: Vec<DocMember>) -> Vec<DocMember> {
     result
 }
 
-fn expand_returns(ret: &LuaType) -> Vec<LuaType> {
+pub(crate) fn expand_returns(ret: &LuaType) -> Vec<LuaType> {
     match ret {
         LuaType::Variadic(variadic) => match variadic.as_ref() {
             VariadicType::Multi(types) => types.clone(),
-            VariadicType::Base(base) | VariadicType::Repeat(base) => vec![base.clone()],
+            // A single variadic return is not a list of slots: keep the
+            // wrapper so callers render its `...` marker.
+            VariadicType::Base(_) | VariadicType::Repeat(_) => vec![ret.clone()],
         },
         _ => vec![ret.clone()],
     }
