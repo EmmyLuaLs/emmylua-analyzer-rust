@@ -2688,18 +2688,7 @@ pub(crate) fn decl_references(
     let Some(decl) = facts.decl_by_id(&decl) else {
         return Vec::new();
     };
-    facts
-        .name_uses
-        .iter()
-        .filter(|use_| use_.name == decl.name)
-        .filter(|use_| {
-            let offset = use_.syntax.get_range().start();
-            facts
-                .find_visible_decl_before_offset(&use_.name, offset)
-                .is_some_and(|candidate| candidate.id == decl.id)
-        })
-        .map(|use_| use_.syntax)
-        .collect()
+    facts.references_to(decl).collect()
 }
 
 // ──────────────────────────────────────────────

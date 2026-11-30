@@ -877,14 +877,22 @@ fn table_argument_mismatches(
     if !matches!(actual, LuaType::TableConst(_)) {
         return None;
     }
-    let mut mismatches = table_expr(arg).map_or_else(Vec::new, |table| {
-        check_field::table_literal_mismatches(model, expected, &table)
+    let constructor = table_expr(arg);
+    let mut mismatches = constructor.as_ref().map_or_else(Vec::new, |table| {
+        check_field::table_literal_mismatches(model, expected, table)
     });
-    if check_type_at(model, actual, expected, arg.get_range(), false).is_err() {
+    let detail =
+        constructor.is_none() && matches!(arg, LuaExpr::NameExpr(_) | LuaExpr::ParenExpr(_));
+    if let Err(failure) = check_type_at(model, actual, expected, arg.get_range(), detail) {
+        let message = mismatch_message(model, actual, expected, "");
+        let message = match failure.reason() {
+            Some(reason) => format!("{}\n  {reason}", message.trim_end()),
+            None => message,
+        };
         mismatches.push(Mismatch {
             code: DiagnosticCode::ParamTypeMismatch,
             range: arg.get_range(),
-            message: mismatch_message(model, actual, expected, ""),
+            message,
         });
     }
     Some(mismatches)
