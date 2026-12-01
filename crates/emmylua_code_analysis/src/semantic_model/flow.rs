@@ -3496,9 +3496,6 @@ fn table_member_type(model: &SemanticModel, ty: &LuaType, key: &LuaMemberKey) ->
         .or_else(|| Some(model.type_of_expr(syntax)))
 }
 
-/// Table-literal assignments preserve branch narrowing:
-/// if `x` was narrowed to `Foo` in a branch, then `x = { kind = "foo" }` should remain `Foo`;
-/// if the literal's discriminant field conflicts with `Foo` (`{ kind = "bar" }`), drop the narrowing and return to the declared union.
 fn flow_assign_stat(
     model: &SemanticModel,
     tree: &FlowTree,
@@ -3693,6 +3690,11 @@ fn index_expr_type_from_initializer(
     }
 }
 
+/// Table-literal assignments normally keep the literal's structural type, but a
+/// nominal (`Ref`/`Def`) target keeps the nominal type so `---@overload` /
+/// `---@operator call` and class members survive (`local f = xxhash32; f(...)`).
+/// Branch narrowing such as `A` is kept unless a discriminant field (`kind`/`type`)
+/// contradicts it; then the result falls back to the declared `base_before` union.
 fn coerce_table_assign_to_narrowed(
     model: &SemanticModel,
     decl: &SemanticId,
@@ -3706,14 +3708,9 @@ fn coerce_table_assign_to_narrowed(
     {
         return table_ty;
     }
-    if narrowed_before == base_before {
-        // Non-branch narrowing (e.g. assigning an object return directly after `---@type A`) keeps the original assignment type semantics;
-        // the member query layer continues to merge declared fields; do not override here.
-        return value_ty;
-    }
-    if !matches!(value_ty, LuaType::TableConst(_) | LuaType::Object(_))
-        || !matches!(narrowed_before, LuaType::Ref(_) | LuaType::Def(_))
-    {
+    let nominal_table_assign = matches!(value_ty, LuaType::TableConst(_) | LuaType::Object(_))
+        && matches!(narrowed_before, LuaType::Ref(_) | LuaType::Def(_));
+    if !nominal_table_assign {
         return value_ty;
     }
     for field in ["kind", "type"] {

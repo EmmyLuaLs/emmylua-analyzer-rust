@@ -437,4 +437,29 @@ mod tests {
         );
         Ok(())
     }
+
+    #[gtest]
+    fn test_operator_call_signature_for_reassigned_class_table() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_signature_helper(
+            r#"
+                ---@class digest.xxhash32
+                ---@operator call(string, integer?): integer
+                ---@overload fun(str: string, seed?: integer): integer
+
+                ---@type digest.xxhash32
+                local xxhash32 = {}
+                xxhash32 = setmetatable({}, { __call = function(_, str, seed) return 0 end })
+
+                local f = xxhash32
+                f(<??>)
+            "#,
+            VirtualSignatureHelp {
+                target_label: "f(arg0: string, arg1: integer?): integer".to_string(),
+                active_signature: 1,
+                active_parameter: 0,
+            },
+        ));
+        Ok(())
+    }
 }
