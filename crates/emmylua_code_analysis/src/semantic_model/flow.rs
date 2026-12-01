@@ -122,28 +122,107 @@ fn type_of_decl_read_at(
     // No assignment to this decl and no narrowing/merge event after declaration:
     // the flow value is exactly the declared value. This keeps straight-line
     // initialization sections from walking O(offset) CFG nodes for every read.
-    if let Some(decl_start) = decl_owner_syntax_start(model, decl)
+    let base = if let Some(decl_start) = decl_owner_syntax_start(model, decl)
         && tree.latest_decl_assignment(decl, offset).is_none()
         && !tree.has_flow_event_between(decl_start, offset, true)
     {
         #[cfg(test)]
         flow_metrics::record_fast_decl_hit();
-        return fallback();
+        fallback()
+    } else {
+        let mut visited = HashSet::new();
+        let mut path = PathState::default();
+        let start = skip_own_decl_assign(decl, &tree, flow_id, offset);
+        trace_decl(
+            model,
+            decl,
+            &tree,
+            start,
+            purpose,
+            TraceMode::Point,
+            &mut visited,
+            &mut path,
+        )
+        .unwrap_or_else(fallback)
+    };
+    if matches!(purpose, DeclTracePurpose::ReadValue) {
+        return union_later_upvalue_writes(model, &tree, decl, offset, base);
     }
-    let mut visited = HashSet::new();
-    let mut path = PathState::default();
-    let start = skip_own_decl_assign(decl, &tree, flow_id, offset);
-    trace_decl(
-        model,
-        decl,
-        &tree,
-        start,
-        purpose,
-        TraceMode::Point,
-        &mut visited,
-        &mut path,
-    )
-    .unwrap_or_else(fallback)
+    base
+}
+
+/// Upvalue reads: a closure can run after writes that follow it in the owner scope,
+/// which the backward trace never sees. Union those write types in (#888).
+fn union_later_upvalue_writes(
+    model: &SemanticModel,
+    tree: &FlowTree,
+    decl: &SemanticId,
+    offset: TextSize,
+    base: LuaType,
+) -> LuaType {
+    // Cheap prefilter: a decl that is never reassigned has no upvalue writes to
+    // union, so skip the closure walks that hot read paths would otherwise pay.
+    if tree.decl_assignments_from(decl, 0.into()).is_empty() {
+        return base;
+    }
+    let Some(closure_start) = upvalue_read_closure_start(model, decl, offset) else {
+        return base;
+    };
+    let entries = tree.decl_assignments_from(decl, closure_start);
+    if entries.is_empty() {
+        return base;
+    }
+    let mut types = vec![base.clone()];
+    for (_, flow_id) in entries {
+        for effect in tree.get_flow_effects(*flow_id) {
+            if let FlowEffect::AssignDecl {
+                decl: assigned,
+                value_syntax,
+            } = effect
+                && assigned == decl
+                && !is_decl_self_assignment(model, decl, *value_syntax)
+            {
+                let value = widen_const_type(model.type_of_expr(*value_syntax));
+                if !matches!(value, LuaType::Unknown | LuaType::Any) {
+                    types.push(value);
+                }
+            }
+        }
+    }
+    if types.len() <= 1 {
+        return base;
+    }
+    LuaType::union(types)
+}
+
+/// Closure start when the read at `offset` sees `decl` as an upvalue (declared in
+/// an enclosing closure), `None` otherwise.
+fn upvalue_read_closure_start(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    offset: TextSize,
+) -> Option<TextSize> {
+    let SemanticId::Decl(key) = decl else {
+        return None;
+    };
+    if key.file_id != model.file_id() {
+        return None;
+    }
+    let facts = model.file_facts_of(key.file_id)?;
+    let info = facts.decl_by_id(decl)?;
+    if !matches!(info.kind, DeclKind::Local { .. }) {
+        return None;
+    }
+    let owner_syntax = info.owner_syntax?;
+    let root = model.syntax_tree()?.get_red_root();
+    let owner_node = owner_syntax.to_node_from_root(&root)?;
+    let owner_closure = LuaClosureId::from_node(&owner_node);
+    let read_node = root.token_at_offset(offset).right_biased()?.parent()?;
+    let read_closure = LuaClosureId::from_node(&read_node);
+    if read_closure == owner_closure {
+        return None;
+    }
+    Some(read_closure.get_position())
 }
 
 /// Flow-sensitive type of `decl` at a concrete CFG start node.

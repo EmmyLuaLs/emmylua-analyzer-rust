@@ -411,6 +411,19 @@ impl FlowTree {
         idx.checked_sub(1).map(|idx| entries[idx])
     }
 
+    /// All `(assignment position, flow id)` for `decl` at or after `start`.
+    pub(crate) fn decl_assignments_from(
+        &self,
+        decl: &SemanticId,
+        start: TextSize,
+    ) -> &[(TextSize, FlowId)] {
+        let Some(entries) = self.decl_assignments.get(decl) else {
+            return &[];
+        };
+        let idx = entries.partition_point(|(pos, _)| *pos < start);
+        &entries[idx..]
+    }
+
     /// Assignment statements fully contained in the inclusive position interval.
     pub fn assignments_between(
         &self,

@@ -67,6 +67,57 @@ mod test {
         ));
     }
 
+    /// #888: an upvalue read must include writes that follow the closure definition.
+    #[test]
+    fn test_issue_888() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UnnecessaryIf,
+            r#"
+        local mytable = {}
+        local bar = nil
+        function foo()
+          if bar then
+            table.insert(mytable, 'hello')
+          end
+        end
+
+        bar = true
+        foo()
+        "#
+        ));
+    }
+
+    #[test]
+    fn repro_issue_1319() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "def.lua",
+            r#"
+            G = {}
+
+            --- @type table<string, string?>
+            G.envA = setmetatable({}, {
+              __index = function(_, k)
+                local v = os.getenv(k)
+                if v == nil then return nil end
+                return v
+              end,
+            })
+
+            --- @type table<string, string?>
+            G.envD = setmetatable({}, { __index = function(_, k) return 'always' end })
+            "#,
+        );
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UnnecessaryIf,
+            r#"
+            if G.envA.X then print 'A' end
+            if G.envD.X then print 'D' end
+            "#
+        ));
+    }
+
     #[test]
     fn test_issue_396() {
         let mut ws = VirtualWorkspace::new();
