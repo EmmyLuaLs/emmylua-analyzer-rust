@@ -7,6 +7,7 @@ use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaLocalStat};
 
 use crate::DiagnosticCode;
 use crate::LuaType;
+use crate::semantic_db::def::TypeDef;
 use crate::semantic_db::def::TypeDefKind;
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::type_eval::with_expanded_alias;
@@ -89,6 +90,22 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
             Some(constraint) => return callability(model, constraint),
             None => false,
         },
+        // `@generic T: string` template refs survive into locals after
+        // `local x = New 'Class'`; when the bound name resolves to a class,
+        // reuse the named-type callability rules.
+        LuaType::StrTplRef(st) => {
+            let defs = model.type_def_locations(st.get_name());
+            if let Some(def) = defs.first() {
+                if def.kind == TypeDefKind::Alias {
+                    return callability(model, &model.type_from_name(st.get_name()));
+                }
+                return Some(class_callability(model, def));
+            }
+            match st.get_constraint() {
+                Some(constraint) => return callability(model, constraint),
+                None => false,
+            }
+        }
         LuaType::Union(union) => {
             let mut resolved = union.iter().filter_map(|member| callability(model, member));
             let first = resolved.next()?;
@@ -108,24 +125,45 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
         }
         LuaType::Generic(generic) => match model.type_def_of(&generic.get_base_type_id()) {
             Some(def) if def.kind == TypeDefKind::Alias => return alias_callability(model, ty),
-            _ => false,
+            Some(def) => class_callability(model, &def),
+            None => false,
         },
         // Named types: check after alias expansion; otherwise callable if it has `---@operator call`.
         // Unresolved types are handled by analyze_error, so call-non-callable is not reported here.
+        // Classes are often split across files (`---@class (partial)`); any piece
+        // carrying `__call` makes the whole class callable.
         LuaType::Ref(id) | LuaType::Def(id) => {
-            let Some(def) = model.type_def_of(id) else {
+            let defs = model.type_defs_of(id);
+            if defs.is_empty() {
                 return Some(true);
-            };
-            if def.kind == TypeDefKind::Alias {
+            }
+            let mut saw_alias = false;
+            for def in defs.as_slice() {
+                if def.kind == TypeDefKind::Alias {
+                    saw_alias = true;
+                    continue;
+                }
+                if class_callability(model, def) {
+                    return Some(true);
+                }
+            }
+            if saw_alias {
                 return alias_callability(model, ty);
             }
-            let Some(facts) = model.file_facts_of(def.file_id) else {
-                return Some(false);
-            };
-            facts.operator_of(&def.id, "call").is_some()
+            false
         }
         _ => false,
     })
+}
+
+/// Named classes are callable with `---@operator call` or a `---@overload`
+/// right after `---@class` (stored in `call_overloads`, also consumed by
+/// attribute/param checks).
+fn class_callability(model: &SemanticModel, def: &TypeDef) -> bool {
+    let Some(facts) = model.file_facts_of(def.file_id) else {
+        return false;
+    };
+    facts.operator_of(&def.id, "call").is_some() || !def.call_overloads.is_empty()
 }
 
 fn alias_callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
