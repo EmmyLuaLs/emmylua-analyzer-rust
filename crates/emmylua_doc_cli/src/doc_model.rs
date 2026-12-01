@@ -659,6 +659,17 @@ impl DocModel {
             .map(|owner| self.members_of_owner(owner))
             .unwrap_or_default();
         members.extend(self.members_of_type(&module.export_type));
+        // A module table may also be documented as a same-named workspace class
+        // (e.g. `---@class table` extending the stdlib). `DocType::members` already
+        // contains the merged stdlib + workspace members, so append that projection
+        // to keep the module page consistent with the class page.
+        if let Some(doc_type) = self
+            .types
+            .iter()
+            .find(|ty| ty.kind == DocTypeKind::Class && ty.full_name == module.name)
+        {
+            members.extend(doc_type.members.clone());
+        }
         dedupe_members(members)
     }
 

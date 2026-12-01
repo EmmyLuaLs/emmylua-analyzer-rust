@@ -180,3 +180,41 @@ fn html_renders_module_members_for_class_export() {
         "missing foo description:\n{methods}"
     );
 }
+
+const SAME_NAMED_CLASS_SOURCE: &str = r#"---@meta
+
+---@class table
+---@field tarantool_extra fun(): string
+
+local m = {}
+
+---@return table
+function m.copy() end
+
+return m
+"#;
+
+#[test]
+fn html_module_page_includes_same_named_class_members() {
+    let out = common::generate_fixture_files_with_format(
+        "html_modules_same_named_class",
+        &[("table.lua", SAME_NAMED_CLASS_SOURCE)],
+        emmylua_doc_cli::Format::Html,
+    );
+    let page = out.join("module").join("table.html");
+    let html = std::fs::read_to_string(&page)
+        .unwrap_or_else(|err| panic!("read html page {}: {err}", page.display()));
+
+    assert!(
+        html.contains("table.copy"),
+        "runtime member missing:\n{html}"
+    );
+    assert!(
+        html.contains("tarantool_extra"),
+        "same-named class member missing:\n{html}"
+    );
+    assert!(
+        html.contains("table.insert"),
+        "merged stdlib member missing:\n{html}"
+    );
+}
