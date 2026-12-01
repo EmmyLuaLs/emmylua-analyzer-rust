@@ -1883,21 +1883,27 @@ fn push_type_associated_owner_ids(
                 if let Some(decl_owner) = canonical_owner_id(db, &decl_id) {
                     push_unique_owner_id(out, decl_owner);
                 }
-                // Main-workspace `---@meta` API files use a global runtime table
-                // (`_KLuaPlayer = {}`) as the type surface, while its methods are
-                // declared under `Name("_KLuaPlayer")`. Include that owner so
-                // `@class _KLuaPlayer` + `function _KLuaPlayer.Msg` resolves.
                 if let SemanticId::Decl(key) = &decl_id
                     && let Some(decl_facts) = db.file_facts_of(key.file_id)
                     && let Some(decl) = decl_facts.decl_by_id(&decl_id)
                     && matches!(decl.kind, DeclKind::Global)
-                    && decl_facts.is_meta
-                    && file_workspace_id(db, key.file_id).is_some_and(|ws| ws.is_main())
                 {
-                    push_unique_owner_id(
-                        out,
-                        OwnerId::Concrete(SemanticId::name(decl.name.clone())),
-                    );
+                    let ws = file_workspace_id(db, key.file_id);
+                    // Main-workspace `---@meta` API files use a global runtime table
+                    // (`_KLuaPlayer = {}`) as the type surface, while its methods are
+                    // declared under `Name("_KLuaPlayer")`. Library workspaces
+                    // contribute runtime globals the same way (`y3 = {}` +
+                    // `y3.util = require ...` in engine sources), so their global
+                    // decls bridge too. Main business code does not bridge: a
+                    // runtime global write must not leak into a same-name class.
+                    let bridge = (ws.is_some_and(|ws| ws.is_main()) && decl_facts.is_meta)
+                        || ws.is_some_and(|ws| ws.is_library());
+                    if bridge {
+                        push_unique_owner_id(
+                            out,
+                            OwnerId::Concrete(SemanticId::name(decl.name.clone())),
+                        );
+                    }
                 }
             }
             if let Some(facts) = db.file_facts_of(file_id) {
@@ -1912,8 +1918,10 @@ fn push_type_associated_owner_ids(
                     }
                 }
             }
+            // No early exit: a class patched across workspaces (main
+            // `---@class Unit` over a library `local M = Class 'Unit'`) must
+            // collect every workspace's runtime association.
         }
-        break;
     }
 }
 
