@@ -1070,4 +1070,37 @@ mod tests {
         }
         Ok(())
     }
+
+    #[gtest]
+    fn test_quoted_field_key_hover() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"
+                ---@class tarantool
+                ---@field [<??>"package"] string The package name.
+            "#,
+            VirtualHoverResult {
+                value:
+                    "```lua\n(field) package: string\n```\n\n---\n\nThe package name.".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_quoted_field_type_hover_stays_literal() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"
+                ---@class C
+                ---@field kind "po<??>int"
+                ---@type C
+                local c = {}
+            "#,
+            VirtualHoverResult {
+                value: "\"point\"".to_string(),
+            },
+        ));
+        Ok(())
+    }
 }
