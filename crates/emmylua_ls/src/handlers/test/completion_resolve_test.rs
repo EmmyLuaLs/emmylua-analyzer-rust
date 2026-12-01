@@ -158,7 +158,6 @@ mod tests {
         ));
         Ok(())
     }
-
     #[gtest]
     fn test_quoted_field_description() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
@@ -174,6 +173,32 @@ mod tests {
             VirtualCompletionResolveItem {
                 detail: "(field) package: string".to_string(),
                 documentation: Some("\nThe package name.".to_string()),
+            },
+        ));
+        Ok(())
+    }
+
+    // A class description above `@field` may contain a fenced example. The field's
+    // own inline description comes later and must survive completion resolve.
+    #[gtest]
+    fn test_field_description_after_fenced_block() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_completion_resolve(
+            r#"
+                ---@class C
+                ---
+                ---```
+                ---example
+                ---```
+                ---@field __tostring fun(self: C): string Returns a string representation.
+
+                ---@type C
+                local c = {}
+                c.<??>
+            "#,
+            VirtualCompletionResolveItem {
+                detail: "(method) C:__tostring() -> string".to_string(),
+                documentation: Some("\nReturns a string representation.".to_string()),
             },
         ));
         Ok(())
