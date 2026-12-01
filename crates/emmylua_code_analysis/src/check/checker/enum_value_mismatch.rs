@@ -85,16 +85,27 @@ fn check_pair(
     let tree = semantic_model.syntax_tree().expect("tree");
     let root = tree.get_red_root();
     let mut member_refs = semantic_model.members_of_owner(&def.id).as_slice().to_vec();
-    if let Some(facts) = semantic_model.file_facts_of(def.file_id)
-        && let Some(decl) = facts.decl_named(def.name.as_str())
-    {
-        member_refs.extend(semantic_model.members_of_owner(&decl.id).iter().cloned());
+    if let Some(facts) = semantic_model.file_facts_of(def.file_id) {
+        // The runtime table behind `---@enum Name` may be named differently
+        // (`local AddType = {...}` for a dotted `Attribute.AddType`).
+        let decl = facts
+            .decl_named(def.name.as_str())
+            .or_else(|| def.owner_syntax.and_then(|s| facts.decl_by_owner_syntax(s)));
+        if let Some(decl) = decl {
+            member_refs.extend(semantic_model.members_of_owner(&decl.id).iter().cloned());
+        }
     }
     let enum_value_texts: Vec<String> = member_refs
         .iter()
         .filter_map(|member_ref| {
             let facts = semantic_model.file_facts_of(member_ref.file_id)?;
             let member = facts.member_by_id(&member_ref.id)?;
+            if def.flags.enum_key {
+                // `(key)` enums compare against the key names, not stored values.
+                if let Some(name) = member.key.name() {
+                    return Some(name.to_string());
+                }
+            }
             let value_syntax = member.value_syntax?;
             let node = value_syntax.to_node_from_root(&root)?;
             // Runtime member: LuaExpr literal; `@field`: doc type literal node.
