@@ -400,6 +400,29 @@ mod test {
     }
 
     #[test]
+    fn test_os_time_table_argument_return_type_by_version() {
+        // The only `std.osdateparam` parameter is optional (`date?`), so its projected
+        // type is `std.osdateparam | nil`. A table literal must still select the call
+        // candidate and keep the declared return type.
+        for (version, expected) in [
+            (EmmyrcLuaVersion::Lua51, "number"),
+            (EmmyrcLuaVersion::Lua52, "number"),
+            (EmmyrcLuaVersion::LuaJIT, "number"),
+            (EmmyrcLuaVersion::Lua53, "integer"),
+            (EmmyrcLuaVersion::Lua54, "integer"),
+            (EmmyrcLuaVersion::Lua55, "integer"),
+        ] {
+            for expr in ["os.time({})", "os.time({year = 2024, month = 1, day = 1})"] {
+                assert_eq!(
+                    expr_type_for(version, expr),
+                    expected,
+                    "os.time table argument must return {expected} in {version:?}: {expr}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_os_setlocale_locale_is_optional() {
         // All supported runtimes accept `os.setlocale()` and return the
         // current locale for the default category.
