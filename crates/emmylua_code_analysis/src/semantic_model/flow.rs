@@ -12,6 +12,7 @@
 //! - `---@cast x +string` adds string to x's path type;
 //! - Flow type for member assignment `t.x = v` / `self.x = v` (FlowEffect::AssignMember).
 
+use super::infer;
 use crate::DeclKind;
 use crate::semantic_db;
 mod array;
@@ -446,7 +447,7 @@ fn unchanged_local_call_return_type(
         ),
         cache::LocalCallableFlow::Cast => model.type_of_expr(callee.get_syntax_id()),
     };
-    let candidates = super::infer::vm::expand_callable_types_in_model(model, &ty);
+    let candidates = infer::vm::expand_callable_types_in_model(model, &ty);
     if !model.cache.borrow().is_complete(revision) || candidates.is_empty() {
         return None;
     }
@@ -3785,7 +3786,7 @@ fn call_signature_return(
         };
         let decl = model.resolve_name(callee.get_position())?;
         let ty = model.type_of_decl(&decl)?;
-        let candidates = super::infer::vm::expand_callable_types_in_model(model, &ty);
+        let candidates = infer::vm::expand_callable_types_in_model(model, &ty);
         return (!candidates.is_empty()).then(|| {
             LuaType::from_vec(
                 candidates

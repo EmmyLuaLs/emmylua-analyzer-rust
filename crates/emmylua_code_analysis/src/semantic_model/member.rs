@@ -1,3 +1,4 @@
+use super::flow;
 use std::rc::Rc;
 
 use emmylua_parser::{LuaAstNode, LuaExpr, LuaTableExpr, LuaTableField};
@@ -460,7 +461,7 @@ pub(crate) fn metatable_type(
     expr: Option<&LuaExpr>,
     table: Option<&InFiled<rowan::TextRange>>,
 ) -> Option<LuaType> {
-    if let Some(metatable) = expr.and_then(|expr| super::flow::metatable_type_at(model, expr)) {
+    if let Some(metatable) = expr.and_then(|expr| flow::metatable_type_at(model, expr)) {
         return Some(metatable);
     }
     let table = table?;

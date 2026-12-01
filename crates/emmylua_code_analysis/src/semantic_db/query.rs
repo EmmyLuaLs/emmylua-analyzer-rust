@@ -2,6 +2,7 @@
 //!
 //! Node-keyed derived queries plus plain workspace indexes. Recursive cycles converge via the native `cycle_fn`.
 
+use super::facts;
 use hashbrown::{HashMap, HashSet};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -2841,7 +2842,7 @@ pub(crate) fn closure_can_fall_through(
     file: FileId,
     closure: &LuaClosureExpr,
 ) -> bool {
-    super::facts::closure_can_fall_through(closure, &|call| {
+    facts::closure_can_fall_through(closure, &|call| {
         let Some(LuaExpr::NameExpr(name)) = call.get_prefix_expr() else {
             return false;
         };

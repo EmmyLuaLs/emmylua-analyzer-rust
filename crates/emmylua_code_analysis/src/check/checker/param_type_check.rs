@@ -4,6 +4,8 @@
 //! otherwise report type and field errors from the candidate with the fewest mismatches. Colon calls:
 //! strip one slot for the self parameter; plain functions treat the receiver as the first argument.
 
+use super::check_field;
+use super::param_count;
 use crate::semantic_model::type_check::{TypeCheckContext, integer_index_applies};
 use std::rc::Rc;
 
@@ -308,7 +310,7 @@ fn candidates_for_arg_count<'a>(
     colon_call: bool,
 ) -> Vec<&'a LuaFunctionType> {
     if candidates.len() > 1 {
-        let range = super::param_count::expanded_arg_range(semantic_model, args);
+        let range = param_count::expanded_arg_range(semantic_model, args);
         let matching = candidates
             .iter()
             .filter(|candidate| range.accepts(semantic_model, candidate, colon_call))
@@ -876,7 +878,7 @@ fn table_argument_mismatches(
         return None;
     }
     let mut mismatches = table_expr(arg).map_or_else(Vec::new, |table| {
-        super::check_field::table_literal_mismatches(model, expected, &table)
+        check_field::table_literal_mismatches(model, expected, &table)
     });
     if check_type_at(model, actual, expected, arg.get_range(), false).is_err() {
         mismatches.push(Mismatch {
