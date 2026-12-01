@@ -167,74 +167,31 @@ impl<'db> SemanticModel<'db> {
             }
             // `---@type` annotations (including fun<T> structures) take priority over closure signatures;
             // when shell degrades to bare Table / Unknown, rich projection fills in object/keyof/intersection structures.
-            if let Some(doc_syntax) = decl.doc_type_syntax {
-                if let Some(ty) = self
-                    .analysis()
-                    .decl_type_lua(self.view.file_id(), decl.id.clone())
-                    && !matches!(ty, LuaType::Unknown)
-                {
-                    // When required generic arguments are missing (`---@type Base`, and at least one parameter has no default),
-                    // TypeScript/LuaLS semantics are `any` plus MissingTypeArgument; constraints/Unknown cannot be used as defaults.
-                    if matches!(ty, LuaType::Ref(_) | LuaType::Def(_))
-                        && self.doc_type_is_bare_name(doc_syntax)
-                        && self.type_has_missing_required_generic_args(&ty)
-                    {
-                        return Some(LuaType::Any);
-                    }
-                    // Pure alias cycles collapse to any at the declaration type entry; ordinary structural aliases keep the original nominal Ref form.
-                    if let Some(any) = self.alias_cycle_any(&ty) {
-                        return Some(any);
-                    }
-                    let expanded = type_eval::expand_alias_generic(self, &ty);
-                    let ty = if matches!(expanded, LuaType::Unknown | LuaType::Any) {
-                        return Some(expanded);
-                    } else {
-                        ty
-                    };
-                    // Rich projection takes priority: structural annotations like Object / Intersection / keyof must not be
-                    // overridden by shell's broad Table / Nil fallback.
-                    let rich = self.project_doc_type(self.file_id(), doc_syntax, &[]);
-                    if !matches!(rich, LuaType::Unknown) && rich != ty {
-                        let rich_is_index_not_precise = matches!(
-                            &rich,
-                            LuaType::Call(call)
-                                if call.get_call_kind() == LuaAliasCallKind::Index
-                        );
-                        if !rich_is_index_not_precise
-                            || matches!(ty, LuaType::Table | LuaType::Unknown)
-                        {
-                            return Some(rich);
-                        }
-                    }
-                    if matches!(ty, LuaType::Table) {
-                        if !matches!(rich, LuaType::Unknown) {
-                            return Some(rich);
-                        }
-                    }
-                    // When literal unions / constant annotations are downgraded to broad primitives by shell, use rich projection to preserve them.
-                    if matches!(
-                        ty,
-                        LuaType::String | LuaType::Number | LuaType::Integer | LuaType::Boolean
-                    ) {
-                        let rich = self.project_doc_type(self.file_id(), doc_syntax, &[]);
-                        if matches!(
-                            rich,
-                            LuaType::Union(_)
-                                | LuaType::StringConst(_)
-                                | LuaType::DocStringConst(_)
-                                | LuaType::IntegerConst(_)
-                                | LuaType::DocIntegerConst(_)
-                                | LuaType::BooleanConst(_)
-                                | LuaType::DocBooleanConst(_)
-                        ) {
-                            return Some(rich);
-                        }
+            if let Some(doc_syntax) = decl.doc_type_syntax
+                && let Some(ty) = self.annotated_decl_type(decl, doc_syntax, &[])
+            {
+                return Some(ty);
+            }
+            // `---@param` annotations: the shell also lowers object types to broad
+            // `table` / `table | nil` (`{...}[]` -> `table[]`), losing fields. Re-project
+            // richly, mirroring `type_of_signature`'s parameter compensation.
+            if matches!(decl.kind, DeclKind::Param)
+                && let Some((signature, _)) = facts.signature_and_param_index_of_decl(decl)
+                && let Some(docs) = signature.docs.as_ref()
+                && let Some((_, type_syntax)) = docs
+                    .param_types
+                    .iter()
+                    .find(|(param_name, _)| param_name == &decl.name)
+            {
+                let generic_tpls =
+                    self.generic_tpls_with_metadata(self.view.file_id(), &docs.generic_params);
+                let ty = self.annotated_decl_type(decl, *type_syntax, &generic_tpls);
+                if let Some(mut ty) = ty {
+                    // `---@param name? T` puts nullability on the name, not the type node.
+                    if docs.nullable_params.iter().any(|n| n == &decl.name) {
+                        ty = LuaType::make_nullable(ty);
                     }
                     return Some(ty);
-                }
-                let rich = self.project_doc_type(self.file_id(), doc_syntax, &[]);
-                if !matches!(rich, LuaType::Unknown) {
-                    return Some(rich);
                 }
             }
             // `---@module "name"`: project the declaration directly as a module reference.
@@ -333,6 +290,88 @@ impl<'db> SemanticModel<'db> {
             }
         }
         self.analysis().decl_type_lua(self.file_id(), decl.clone())
+    }
+
+    /// Type of a declaration carrying a type annotation (`---@type` on the decl, or
+    /// `---@param` on the owning signature): the shell lowers object annotations to broad
+    /// `table` / `table | nil`, so rich projection restores their structures
+    /// (Object / Intersection / keyof / literal unions). `generic_tpls` rebinds generics
+    /// projected as `Ref("T")` back to tpl refs (empty for plain `---@type` decls).
+    fn annotated_decl_type(
+        &self,
+        decl: &Decl,
+        doc_syntax: LuaSyntaxId,
+        generic_tpls: &[GenericTpl],
+    ) -> Option<LuaType> {
+        let rich_of = |syntax: LuaSyntaxId| {
+            infer::vm::bind_signature_generics(
+                &self.project_doc_type(self.file_id(), syntax, &[]),
+                generic_tpls,
+            )
+        };
+        let ty = self
+            .analysis()
+            .decl_type_lua(self.view.file_id(), decl.id.clone());
+        let Some(ty) = ty.filter(|ty| !matches!(ty, LuaType::Unknown)) else {
+            let rich = rich_of(doc_syntax);
+            return (!matches!(rich, LuaType::Unknown)).then_some(rich);
+        };
+        // When required generic arguments are missing (`---@type Base`, and at least one parameter has no default),
+        // TypeScript/LuaLS semantics are `any` plus MissingTypeArgument; constraints/Unknown cannot be used as defaults.
+        if matches!(ty, LuaType::Ref(_) | LuaType::Def(_))
+            && self.doc_type_is_bare_name(doc_syntax)
+            && self.type_has_missing_required_generic_args(&ty)
+        {
+            return Some(LuaType::Any);
+        }
+        // Pure alias cycles collapse to any at the declaration type entry; ordinary structural aliases keep the original nominal Ref form.
+        if let Some(any) = self.alias_cycle_any(&ty) {
+            return Some(any);
+        }
+        let expanded = type_eval::expand_alias_generic(self, &ty);
+        let ty = if matches!(expanded, LuaType::Unknown | LuaType::Any) {
+            return Some(expanded);
+        } else {
+            ty
+        };
+        // Rich projection takes priority: structural annotations like Object / Intersection / keyof must not be
+        // overridden by shell's broad Table / Nil fallback.
+        let rich = rich_of(doc_syntax);
+        if !matches!(rich, LuaType::Unknown) {
+            // Generic-name binding (`Ref("T")` -> `TplRef`) alone is not structural:
+            // bare generic params keep the shell type that constraint lookups expect.
+            let ty_bound = infer::vm::bind_signature_generics(&ty, generic_tpls);
+            if rich != ty && rich != ty_bound {
+                let rich_is_index_not_precise = matches!(
+                    &rich,
+                    LuaType::Call(call)
+                        if call.get_call_kind() == LuaAliasCallKind::Index
+                );
+                if !rich_is_index_not_precise || matches!(ty, LuaType::Table | LuaType::Unknown) {
+                    return Some(rich);
+                }
+            }
+        }
+        if matches!(ty, LuaType::Table) && !matches!(rich, LuaType::Unknown) {
+            return Some(rich);
+        }
+        // When literal unions / constant annotations are downgraded to broad primitives by shell, use rich projection to preserve them.
+        if matches!(
+            ty,
+            LuaType::String | LuaType::Number | LuaType::Integer | LuaType::Boolean
+        ) && matches!(
+            rich,
+            LuaType::Union(_)
+                | LuaType::StringConst(_)
+                | LuaType::DocStringConst(_)
+                | LuaType::IntegerConst(_)
+                | LuaType::DocIntegerConst(_)
+                | LuaType::BooleanConst(_)
+                | LuaType::DocBooleanConst(_)
+        ) {
+            return Some(rich);
+        }
+        Some(ty)
     }
     /// 表达式所在词法作用域内的泛型约束, 同名声明由内向外遮蔽.
     pub(crate) fn generic_constraint_at(&self, ty: &LuaType, expr: &LuaExpr) -> Option<LuaType> {

@@ -3632,4 +3632,42 @@ return t
             );
         }
     }
+
+    // Parameter object types keep their fields inside array elements.
+    #[test]
+    fn test_param_inline_object_array_element_keeps_structure() {
+        let diagnostics = check_source(
+            r#"
+            ---@param poly { x: number, y: number }[]
+            local function render(poly)
+                local p1 = poly[1]
+                ---@type number
+                local probe = p1
+                return probe
+            end
+            "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            1,
+            "{diagnostics:#?}"
+        );
+        // The mismatch names the struct, not broad `table`.
+        let messages: Vec<&str> = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .all(|message| !message.contains("table?")),
+            "{messages:#?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("x: number, y: number")),
+            "{messages:#?}"
+        );
+    }
 }

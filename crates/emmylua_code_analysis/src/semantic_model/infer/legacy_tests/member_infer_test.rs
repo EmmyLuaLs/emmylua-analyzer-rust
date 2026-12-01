@@ -47,6 +47,56 @@ mod test {
         assert_eq!(model.type_of_decl(&decl.id), Some(headers));
     }
 
+    // Parameter object types keep their fields through array elements and nullable values.
+    #[test]
+    fn test_param_inline_object_preserves_shape() {
+        let point = LuaType::Object(
+            LuaObjectType::new(vec![
+                (LuaIndexAccessKey::String("x".into()), LuaType::Number),
+                (LuaIndexAccessKey::String("y".into()), LuaType::Number),
+            ])
+            .into(),
+        );
+        let optional_point = LuaType::optional(point.clone());
+
+        // Array element: poly[1] keeps the struct (+ nil).
+        let mut ws = VirtualWorkspace::new();
+        let file_id = ws.def(
+            r#"
+        ---@param poly { x: number, y: number }[]
+        local function render(poly)
+            local p1 = poly[1]
+        end
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file_id);
+        let facts = model.file_facts().expect("file facts");
+        let decl = facts.decl_named("p1").expect("p1 declaration");
+        assert_eq!(
+            model.type_of_decl(&decl.id),
+            Some(optional_point.clone()),
+            "array element must keep the inline object structure"
+        );
+
+        // Nullable param annotation keeps the struct.
+        let mut ws = VirtualWorkspace::new();
+        let file_id = ws.def(
+            r#"
+        ---@param poly { x: number, y: number }?
+        local function render(poly)
+        end
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file_id);
+        let facts = model.file_facts().expect("file facts");
+        let decl = facts.decl_named("poly").expect("poly declaration");
+        assert_eq!(
+            model.type_of_decl(&decl.id),
+            Some(optional_point),
+            "nullable param must keep the inline object structure"
+        );
+    }
+
     // 对象注解的完整投影应在可空和联合类型中保留字段.
     #[test]
     fn test_optional_object_type_projection() {
