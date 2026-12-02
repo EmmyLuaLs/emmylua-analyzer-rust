@@ -24,6 +24,38 @@ mod test {
     }
 
     #[test]
+    fn test_member_access_on_unbound_generic_is_not_impossible() {
+        let diagnostics = check::test::check_source(
+            r#"
+            ---@class Holder<T>
+            ---@field item T
+            ---@field cb? fun(self: T)
+
+            ---@class Obj
+            ---@field on_init? fun(self: Obj)
+
+            ---@generic T
+            ---@param h Holder<T>
+            ---@param obj T
+            local function use(h, obj)
+                if h.item.on_init then print(1) end
+                if obj.on_init then print(2) end
+                if h.cb then print(3) end
+            end
+
+            local unknown_value ---@type unknown
+            if unknown_value.on_init then print(4) end
+        "#,
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.code != DiagnosticCode::UnnecessaryIf),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn test_vararg_false_conditions_still_report_impossible_branches() {
         let diagnostics = check::test::check_source(
             r#"

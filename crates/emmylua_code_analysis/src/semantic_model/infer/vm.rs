@@ -1400,7 +1400,11 @@ impl<'a> InferVm<'a> {
         // missing (issue 600).
         let missing_is_known = match &owner.ty {
             LuaType::TableConst(_) => Self::table_literal_has_members(self.model, &owner.ty),
-            LuaType::Ref(_) | LuaType::Def(_) | LuaType::Object(_) => true,
+            // A `Ref` without a type definition is an unresolved name (e.g. an unbound
+            // generic parameter `T`): its shape is unknown, so a missing member is
+            // Unknown rather than definitely nil.
+            LuaType::Ref(id) => self.model.type_def_of(id).is_some(),
+            LuaType::Def(_) | LuaType::Object(_) => true,
             _ => false,
         };
         if missing_is_known {
