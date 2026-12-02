@@ -219,6 +219,9 @@ impl<'db> SemanticModel<'db> {
     pub fn is_main_file(&self, file_id: FileId) -> bool {
         self.db().is_main_file(file_id)
     }
+    pub fn is_library_file(&self, file_id: FileId) -> bool {
+        self.db().is_library_file(file_id)
+    }
     // -- File / syntax --
 
     pub fn syntax_tree(&self) -> Option<&'db LuaSyntaxTree> {

@@ -17,6 +17,58 @@ mod tests {
         assert_eq!(count_by_code(&diags, DiagnosticCode::DuplicateType), 2);
     }
 
+    /// Patch pattern: a main-workspace partial definition reopening a class whose
+    /// primary definition lives in a library is allowed, not reported.
+    #[test]
+    fn test_duplicate_class_patch_pattern_ok() {
+        use std::str::FromStr;
+        use std::sync::Arc;
+
+        use lsp_types::Uri;
+
+        use crate::check::check_file;
+        use crate::{CheckConfig, Emmyrc, SemanticDatabase, SemanticModel, WorkspaceFolder};
+
+        let emmyrc = Arc::new(Emmyrc::default());
+        let mut db = SemanticDatabase::new();
+        db.update_config(emmyrc.clone());
+        db.add_library_workspace(&WorkspaceFolder::new(
+            std::path::PathBuf::from("C:/libs/engine"),
+            true,
+        ));
+
+        let lib_uri = Uri::from_str("file:///C:/libs/engine/camera.lua").unwrap();
+        let lib_fid = db.set_file_content(
+            &lib_uri,
+            Some("---@class Camera\nlocal Camera = {}".to_string()),
+        );
+
+        let main_uri = Uri::from_str("file:///C:/project/patch_camera.lua").unwrap();
+        let main_fid = db.set_file_content(
+            &main_uri,
+            Some("---@class (partial) Camera\nlocal patch = {}".to_string()),
+        );
+
+        let model = SemanticModel::new(&db, main_fid);
+        let diagnostics = check_file(&model, Arc::new(CheckConfig::new(&emmyrc)));
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateType),
+            0,
+            "workspace partial reopening a library class must be allowed, got: {:?}",
+            diagnostics
+        );
+
+        // The library file itself stays silent as well.
+        let lib_model = SemanticModel::new(&db, lib_fid);
+        let lib_diags = check_file(&lib_model, Arc::new(CheckConfig::new(&emmyrc)));
+        assert_eq!(
+            count_by_code(&lib_diags, DiagnosticCode::DuplicateType),
+            0,
+            "library file must not report, got: {:?}",
+            lib_diags
+        );
+    }
+
     /// All partial: valid, not reported.
     #[test]
     fn test_duplicate_class_all_partial_ok() {

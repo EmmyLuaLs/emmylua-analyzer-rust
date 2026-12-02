@@ -42,6 +42,19 @@ impl Checker for DuplicateTypeChecker {
     }
 }
 
+/// Patch-file pattern: partial definitions live in the main workspace while the
+/// primary (non-partial) definitions live in library files — the workspace is
+/// reopening a library-owned class, which is allowed.
+fn is_patch_pattern(semantic_model: &SemanticModel<'_>, locations: &[TypeDef]) -> bool {
+    locations.iter().all(|location| {
+        if location.flags.partial {
+            semantic_model.is_main_file(location.file_id)
+        } else {
+            semantic_model.is_library_file(location.file_id)
+        }
+    })
+}
+
 /// (type_times, partial_times, constructor_times): meta definitions are skipped.
 fn count_flags(locations: &[TypeDef]) -> (usize, usize, usize) {
     let (mut type_times, mut partial_times, mut constructor_times) = (0, 0, 0);
@@ -90,7 +103,8 @@ fn check_duplicate_class(
                 name = name
             ),
         );
-    } else if type_times > 0 && partial_times > 0 {
+    } else if type_times > 0 && partial_times > 0 && !is_patch_pattern(semantic_model, &locations)
+    {
         report_duplicate(
             context,
             range,
