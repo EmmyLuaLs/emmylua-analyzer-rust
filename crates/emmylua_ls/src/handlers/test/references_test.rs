@@ -513,4 +513,158 @@ mod tests {
         ));
         Ok(())
     }
+
+    // Bug shape 1: the method lives on a module-table class (`---@class` next to
+    // `local M`), and the receiver arrives through two `@field` hops across files
+    // (`Task.attach -> Controller.archive -> Archive`). The usage file is loaded
+    // BEFORE the file that declares `Controller`, so the consumer index must
+    // refresh when that class arrives.
+    #[gtest]
+    fn test_method_references_via_two_level_typed_field_receiver() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+            ---@class (partial) Archive
+            local M = y3.class.get("Archive")
+
+            function M:inspe<??>ct(slot)
+            end
+        "#,
+            vec![
+                (
+                    "1.lua",
+                    r#"
+                        ---@class Task
+                        ---@field attach Controller
+                        local Task = {}
+
+                        function Task:on_start()
+                            self.attach.archive:inspect(1)
+                        end
+                    "#,
+                ),
+                (
+                    "2.lua",
+                    r#"
+                        ---@class Controller
+                        ---@field archive Archive
+                        local Controller = {}
+                    "#,
+                ),
+            ],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 4,
+                },
+                VirtualLocation {
+                    file: "1.lua".to_string(),
+                    line: 6,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
+    // A method definition's own key is a declaration, not a usage.
+    #[gtest]
+    fn test_method_references_exclude_declaration_when_requested() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let (main_content, position) = check!(ProviderVirtualWorkspace::handle_file_content(
+            r#"
+                ---@class (partial) A
+                local M = y3.class.get("A")
+
+                function M:ru<??>n(x)
+                    return x
+                end
+
+                ---@class Box
+                ---@field a A
+                local Box = {}
+
+                function Box:tick()
+                    self.a:run(1)
+                end
+            "#,
+        ));
+        let file_id = ws.def(&main_content);
+
+        let lines_for = |include_declaration: bool| -> Result<Vec<u32>> {
+            let mut lines = references(&ws.analysis, file_id, position, include_declaration)
+                .ok_or("failed to get references")
+                .or_fail()?
+                .iter()
+                .map(|location| location.range.start.line)
+                .collect::<Vec<_>>();
+            lines.sort();
+            Ok(lines)
+        };
+
+        verify_eq!(lines_for(true)?, vec![4, 13])?;
+        verify_eq!(lines_for(false)?, vec![13])
+    }
+
+    // Bug shape 2: a local function passed as a call argument
+    // (`rule.bint(128):delayed(coin_up)`). The declaration is a separate result;
+    // a usage-only request returns just the argument.
+    #[gtest]
+    fn test_local_function_argument_references_exclude_declaration() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let (main_content, position) = check!(ProviderVirtualWorkspace::handle_file_content(
+            r#"
+                local function coin_u<??>p(cur, old)
+                    return cur + old
+                end
+
+                local rule = { bint = function(self, n) return self end }
+                local config = { coin = rule.bint(128):delayed(coin_up) }
+            "#,
+        ));
+        let file_id = ws.def(&main_content);
+
+        let usage_lines = |include_declaration: bool| -> Result<Vec<u32>> {
+            let mut lines = references(&ws.analysis, file_id, position, include_declaration)
+                .ok_or("failed to get references")
+                .or_fail()?
+                .iter()
+                .map(|location| location.range.start.line)
+                .collect::<Vec<_>>();
+            lines.sort();
+            Ok(lines)
+        };
+
+        verify_eq!(usage_lines(true)?, vec![1, 6])?;
+        verify_eq!(usage_lines(false)?, vec![6])
+    }
+
+    // Member declarations must honour `include_declaration` too: an `@field` key is
+    // a declaration, not a usage, even though it comes from another file's index.
+    #[gtest]
+    fn test_member_references_exclude_declaration_when_requested() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let (main_content, position) = check!(ProviderVirtualWorkspace::handle_file_content(
+            r#"
+                ---@class A
+                ---@field x<??> integer
+                local A = {}
+
+                ---@type A
+                local a
+                a.x = 1
+                print(a.x)
+            "#,
+        ));
+        let file_id = ws.def(&main_content);
+
+        let result = references(&ws.analysis, file_id, position, false)
+            .ok_or("failed to get references")
+            .or_fail()?;
+        let mut lines = result
+            .iter()
+            .map(|location| location.range.start.line)
+            .collect::<Vec<_>>();
+        lines.sort();
+        verify_eq!(lines, vec![7, 8])
+    }
 }

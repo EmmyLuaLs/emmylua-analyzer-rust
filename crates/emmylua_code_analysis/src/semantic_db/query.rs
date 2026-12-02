@@ -2101,29 +2101,157 @@ fn typed_member_of_receiver(
     None
 }
 
-/// Member on a chained receiver (`self._mask:create_mask`): resolve the receiver
-/// prefix type (`self._mask` -> the type of `_mask`) and take the member from its
-/// owners. Mirrors the semantic model's typed-prefix resolution; the runtime path
-/// index cannot answer this because the method is declared on the type, not on the
-/// `self._mask` path.
-/// `shortcut:` one receiver key only. Evaluating a deeper prefix needs the full
-/// expression type, which blows up on recursive union chains; extend this walk
-/// key by key if two-level receivers regress.
+/// Member on a chained receiver (`self._mask:create_mask`, `self.attach.archive:inspect`):
+/// resolve the receiver type key by key and take the member from its owners. The
+/// runtime path index cannot answer this because the method is declared on the
+/// type, not on the receiver path.
+///
+/// `shortcut:` each hop re-types its member, so a hop whose type comes from a
+/// runtime initializer can re-enter type evaluation; cycles are cut by the visited
+/// set, not by depth. Upgrade to a path-level fixed point if a runtime-typed chain
+/// (not `@field`-typed) ever loops the semantic layer.
 fn typed_member_of_chained_receiver(
     db: &SemanticDatabase,
     facts: &FileFacts,
     member_use: &MemberUse,
 ) -> Option<SemanticId> {
-    let receiver = member_use.receiver.as_ref()?;
-    if receiver.keys.len() != 1 || !receiver.is_exact() || member_use.key.is_none() {
-        return None;
+    chained_receiver_walk(db, facts, member_use).0
+}
+
+/// Class surfaces read while walking a chained receiver. A consumer file built
+/// before the field's class/member arrives keeps a stale negative result without
+/// them, because chained receivers record no direct-owner dependency.
+pub(crate) fn chained_receiver_dependencies(
+    db: &SemanticDatabase,
+    facts: &FileFacts,
+    member_use: &MemberUse,
+) -> Vec<DependencyKey> {
+    chained_receiver_walk(db, facts, member_use).1
+}
+
+fn chained_receiver_walk(
+    db: &SemanticDatabase,
+    facts: &FileFacts,
+    member_use: &MemberUse,
+) -> (Option<SemanticId>, Vec<DependencyKey>) {
+    let mut deps = Vec::new();
+    let Some(receiver) = member_use.receiver.as_ref() else {
+        return (None, deps);
+    };
+    if receiver.keys.is_empty() || !receiver.is_exact() || member_use.key.is_none() {
+        return (None, deps);
     }
-    let config = db.config()?;
+    let Some(config) = db.config() else {
+        return (None, deps);
+    };
+    // Seed from the receiver root's owners. For an implicit `self` the root is the
+    // class receiver (`Box` in `function Box:on_refresh`), whose owner set carries
+    // the `---@class` surface; for `---@param p A` it is `p`'s annotation owner.
+    let root_owners = resolve_owner_set(db, receiver.root.clone());
+    let mut shell = None;
+    let mut first = true;
+    let mut visited: Vec<SemanticId> = Vec::new();
+    let mut keys = receiver
+        .keys
+        .iter()
+        .chain(std::iter::once(&member_use.key))
+        .peekable();
+    while let Some(key) = keys.next() {
+        let (member, step_deps) = if first {
+            first = false;
+            let (member, mut step_deps) = typed_member_in_owners(db, key, &root_owners);
+            // Roots typed only by an expression (`get():x`, table literal) have no
+            // owner surface; fall back to the root expression's type.
+            if member.is_none() {
+                let root_shell = chained_receiver_root_syntax(db, facts, member_use)
+                    .map(|syntax| expr_type_of(db, facts.file_id, config, syntax))
+                    .unwrap_or_else(TypeShell::unknown);
+                let (member, extra_deps) =
+                    typed_member_in_shell(db, facts.file_id, &root_shell, key);
+                step_deps.extend(extra_deps);
+                (member, step_deps)
+            } else {
+                (member, step_deps)
+            }
+        } else {
+            match &shell {
+                Some(shell) => typed_member_in_shell(db, facts.file_id, shell, key),
+                None => (None, Vec::new()),
+            }
+        };
+        deps.extend(step_deps);
+        let Some(member) = member else {
+            return (None, deps);
+        };
+        if visited.contains(&member) {
+            return (None, deps);
+        }
+        visited.push(member.clone());
+        if keys.peek().is_none() {
+            return (Some(member), deps);
+        }
+        let SemanticId::Member(member_key) = &member else {
+            return (None, deps);
+        };
+        shell = Some(member_type(db, member_key.file_id, config, member));
+        if shell.as_ref().is_some_and(TypeShell::is_unknown) {
+            return (None, deps);
+        }
+    }
+    (None, deps)
+}
+
+/// Innermost expression of the receiver chain (`self` in `self.attach.archive`).
+/// `MemberUse.root_syntax` cannot be used here: for an implicit `self` it is the
+/// enclosing class receiver (`Box`), whose runtime table type is not the class type.
+fn chained_receiver_root_syntax(
+    db: &SemanticDatabase,
+    facts: &FileFacts,
+    member_use: &MemberUse,
+) -> Option<LuaSyntaxId> {
     let tree = db.syntax_tree_of(facts.file_id)?;
-    let index_expr =
-        LuaIndexExpr::cast(member_use.syntax.to_node_from_root(&tree.get_red_root())?)?;
-    let prefix = index_expr.get_prefix_expr()?;
-    let shell = expr_type_of(db, facts.file_id, config, prefix.get_syntax_id());
+    let mut expr = LuaExpr::IndexExpr(LuaIndexExpr::cast(
+        member_use.syntax.to_node_from_root(&tree.get_red_root())?,
+    )?);
+    loop {
+        expr = match expr {
+            LuaExpr::ParenExpr(paren) => paren.get_expr()?,
+            LuaExpr::IndexExpr(index) => index.get_prefix_expr()?,
+            other => return Some(other.get_syntax_id()),
+        };
+    }
+}
+
+/// Member `key` on a receiver's owner set (declaration or class surface).
+fn typed_member_in_owners(
+    db: &SemanticDatabase,
+    key: &LuaMemberKey,
+    owners: &[SemanticId],
+) -> (Option<SemanticId>, Vec<DependencyKey>) {
+    let mut deps = Vec::new();
+    let mut runtime = None;
+    for owner in owners {
+        if !matches!(owner, SemanticId::TypeDef(_)) {
+            continue;
+        }
+        if let Some(member) = typed_member_in_owner(db, owner, key, &mut runtime, &mut deps) {
+            return (Some(member), deps);
+        }
+    }
+    (runtime, deps)
+}
+
+/// Member `key` on a typed shell, preferring the declared (`@field`) member over a
+/// same-name runtime write, as on a direct receiver. Also returns the identity keys
+/// of the class surfaces read, so a later write that adds the type or member
+/// refreshes the consumer file.
+fn typed_member_in_shell(
+    db: &SemanticDatabase,
+    file_id: FileId,
+    shell: &TypeShell,
+    key: &LuaMemberKey,
+) -> (Option<SemanticId>, Vec<DependencyKey>) {
+    let mut deps = Vec::new();
     let mut runtime = None;
     for candidate in &shell.candidates {
         let name = match candidate {
@@ -2131,32 +2259,70 @@ fn typed_member_of_chained_receiver(
             TypeCandidate::GenericInstance(instance) => instance.name.clone(),
             _ => continue,
         };
-        let Some(def) = resolve_type_def(db, facts.file_id, name) else {
+        let Some(def) = resolve_type_def(db, file_id, name.clone()) else {
+            deps.push(DependencyKey::TypeName(name));
             continue;
         };
         if !matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum) {
             continue;
         }
         for resolved in resolve_owner_set(db, def.id.clone()) {
-            for member in members_of_owner(db, resolved).iter() {
-                let Some(member_facts) = db.file_facts_of(member.file_id) else {
-                    continue;
-                };
-                let Some(member_def) = member_facts.member_by_id(&member.id) else {
-                    continue;
-                };
-                if member_def.key != member_use.key {
-                    continue;
-                }
-                // `@field` wins over a same-name runtime write, as on a direct receiver.
-                if !matches!(member_def.source, MemberSource::Runtime { .. }) {
-                    return Some(member.id.clone());
-                }
-                runtime.get_or_insert_with(|| member.id.clone());
+            if let Some(member) = typed_member_in_owner(db, &resolved, key, &mut runtime, &mut deps)
+            {
+                return (Some(member), deps);
             }
         }
     }
-    runtime
+    (runtime, deps)
+}
+
+/// Scan one owner surface for `key`. Declared members win; a runtime write is only
+/// kept as a fallback. Records the member-identity dependency when the surface has
+/// a type key.
+fn typed_member_in_owner(
+    db: &SemanticDatabase,
+    owner: &SemanticId,
+    key: &LuaMemberKey,
+    runtime: &mut Option<SemanticId>,
+    deps: &mut Vec<DependencyKey>,
+) -> Option<SemanticId> {
+    if let SemanticId::TypeDef(type_key) = owner {
+        deps.push(DependencyKey::Member(
+            OwnerId::Type(type_key.scope, type_key.full_name.clone()),
+            key.clone(),
+        ));
+        push_type_name_deps(deps, &type_key.full_name);
+    }
+    for member in members_of_owner(db, owner.clone()).iter() {
+        let Some(member_facts) = db.file_facts_of(member.file_id) else {
+            continue;
+        };
+        let Some(member_def) = member_facts.member_by_id(&member.id) else {
+            continue;
+        };
+        if member_def.key != *key {
+            continue;
+        }
+        if let Some(owner_id) = canonical_owner_id(db, &member_def.owner) {
+            deps.push(DependencyKey::Member(owner_id, key.clone()));
+        }
+        // `@field` wins over a same-name runtime write, as on a direct receiver.
+        if !matches!(member_def.source, MemberSource::Runtime { .. }) {
+            return Some(member.id.clone());
+        }
+        runtime.get_or_insert_with(|| member.id.clone());
+    }
+    None
+}
+
+/// A type change publishes the full name and its last segment; subscribe to both.
+fn push_type_name_deps(deps: &mut Vec<DependencyKey>, full_name: &SmolStr) {
+    deps.push(DependencyKey::TypeName(full_name.clone()));
+    if let Some(bare) = full_name.rsplit('.').next()
+        && bare != full_name.as_str()
+    {
+        deps.push(DependencyKey::TypeName(SmolStr::new(bare)));
+    }
 }
 
 /// Phase 2 association: resolve an owner to an **identity set** (dual identity: same-name type + runtime value).

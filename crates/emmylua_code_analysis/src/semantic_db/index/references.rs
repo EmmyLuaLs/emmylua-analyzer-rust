@@ -12,10 +12,10 @@ use crate::semantic_db::def::{
     DeclKind, DependencyKey, FileDependencies, LuaMemberKey, OwnerId, SemanticId,
 };
 use crate::semantic_db::query::{
-    file_matches_workspace_id, member_path_key, module_file_from, resolve_member_id, resolve_name,
-    resolve_owner_ids, resolve_type_def,
+    chained_receiver_dependencies, file_matches_workspace_id, member_path_key, module_file_from,
+    resolve_member_id, resolve_name, resolve_owner_ids, resolve_type_def,
 };
-use crate::{FileId, WorkspaceId};
+use crate::{FileFacts, FileId, WorkspaceId};
 
 /// Per-file reference index: only collects reference points in this file that can resolve to cross-file identities.
 ///
@@ -81,12 +81,26 @@ pub(crate) fn build_file_references(db: &SemanticDatabase, file_id: FileId) -> F
         {
             insert_member_owner_dependencies(db, owner, &member_use.key, &mut out.deps);
         }
+        // Chained receivers have no direct owner, so record the class surfaces the
+        // path walk reads; otherwise a file built before the field's class/member
+        // arrives never refreshes its stale negative result.
+        if member_use
+            .receiver
+            .as_ref()
+            .is_some_and(|receiver| !receiver.keys.is_empty())
+        {
+            for dep in chained_receiver_dependencies(db, &facts, member_use) {
+                out.deps.insert(dep);
+            }
+        }
         if let Some(member_id) = resolve_member_id(db, &facts, member_use) {
             push_target_dependencies(db, &member_id, &mut out.deps);
-            out.member_refs
-                .entry(member_id)
-                .or_default()
-                .push(member_use.key_range);
+            if !is_own_method_definition(&facts, file_id, &member_id, member_use.key_range) {
+                out.member_refs
+                    .entry(member_id)
+                    .or_default()
+                    .push(member_use.key_range);
+            }
         }
     }
 
@@ -123,6 +137,26 @@ pub(crate) fn build_file_references(db: &SemanticDatabase, file_id: FileId) -> F
     }
 
     out
+}
+
+/// A method definition's own key (`function M:inspect`) is a declaration site;
+/// `member_defs` already carries it. Counting it as a use leaked the declaration
+/// into usage-only reference results. Writes (`t.value = 2`) stay uses: they share
+/// the member's reference identity.
+fn is_own_method_definition(
+    facts: &FileFacts,
+    file_id: FileId,
+    member_id: &SemanticId,
+    key_range: TextRange,
+) -> bool {
+    let SemanticId::Member(key) = member_id else {
+        return false;
+    };
+    key.file_id == file_id
+        && key.key_range == key_range
+        && facts
+            .member_by_id(member_id)
+            .is_some_and(|member| member.is_method)
 }
 
 /// `require("mod")` literal argument -> module name.

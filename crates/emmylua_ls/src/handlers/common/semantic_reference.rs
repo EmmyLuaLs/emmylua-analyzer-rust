@@ -41,9 +41,12 @@ pub fn member_reference_ranges(
     for range in db.member_reference_ranges(member) {
         push_unique(&mut out, range);
     }
-    // Definition sites: the sharded reference index already contains all member key declaration sites.
-    for range in db.member_definition_ranges(member) {
-        push_unique(&mut out, range);
+    // Definition sites (member key declaration ranges). These are declarations,
+    // not usages: include them only when the client asked for the declaration.
+    if include_declaration {
+        for range in db.member_definition_ranges(member) {
+            push_unique(&mut out, range);
+        }
     }
     // `---@[constructor("init")]` meta-class functions: after `local A = meta("Name")` creates a class,
     // `A()` is equivalent to `A:init()`, so the call prefix is also counted as a reference to the `init` member.
