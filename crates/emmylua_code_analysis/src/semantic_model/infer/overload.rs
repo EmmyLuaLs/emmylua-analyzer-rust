@@ -13,7 +13,7 @@ use crate::semantic_db::def::SemanticId;
 use crate::semantic_model::SemanticModel;
 use crate::{
     LuaArrayType, LuaFunctionType, LuaGenericType, LuaMemberKey, LuaObjectType, LuaTupleStatus,
-    LuaTupleType, LuaType, LuaTypeDeclId, TypeDefKind, VariadicType,
+    LuaTupleType, LuaType, LuaTypeDeclId, LuaTypeNode, TypeDefKind, VariadicType,
 };
 
 use super::unify::{self, TplBindings};
@@ -424,6 +424,14 @@ fn type_contains_tpl_ref(ty: &LuaType) -> bool {
     }
 }
 
+/// Whether a parameter type contains a named (`Ref`/`Def`/`Generic`) component that
+/// can accept a structurally compatible table literal. Optional named parameters are
+/// projected as `T | nil`, so the check must visit union/intersection members and any
+/// other nested type structure.
+fn has_named_type_component(ty: &LuaType) -> bool {
+    ty.any_type(|ty| matches!(ty, LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)))
+}
+
 fn match_call_candidate_impl(
     model: &SemanticModel,
     fun: &LuaFunctionType,
@@ -622,12 +630,7 @@ fn match_call_candidate_impl(
             // default/constraint filling, otherwise `---@param a T?` returns would turn
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
-        } else if matches!(arg_ty, LuaType::Object(_))
-            && matches!(
-                raw_param_ty,
-                LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)
-            )
-        {
+        } else if matches!(arg_ty, LuaType::Object(_)) && has_named_type_component(&raw_param_ty) {
             // Named-type param + table-literal arg: structural matching is handled by type
             // checking/context inference, so accept here to avoid generic unification
             // rejecting `fnA({ hook = function(obj) ... end })`.
