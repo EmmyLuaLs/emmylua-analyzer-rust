@@ -142,4 +142,155 @@ mod tests {
             "#,
         ));
     }
+
+    #[test]
+    fn test_enum_key_comparison_uses_member_keys() {
+        let mut ws = VirtualWorkspace::new();
+
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::EnumValueMismatch,
+            r#"
+                ---@enum (key) Mode
+                local Mode = {
+                    FIXED = "FIXED",
+                    SCALED = "SCALED",
+                    [2] = "DOUBLE",
+                }
+
+                ---@type Mode
+                local mode
+
+                if mode == "FIXED" then
+                elseif mode == "SCALED" then
+                elseif mode == 2 then
+                end
+                "#,
+        ));
+
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::EnumValueMismatch,
+            r#"
+                ---@enum (key) Mode
+                local Mode = {
+                    FIXED = "FIXED",
+                    SCALED = "SCALED",
+                }
+
+                ---@type Mode
+                local mode
+
+                if mode == "NOPE" then
+                end
+                "#,
+        ));
+
+        // `(key)` enums reject member value constants.
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::EnumValueMismatch,
+            r#"
+                ---@enum (key) Mode
+                local Mode = {
+                    FIXED = 0,
+                    SCALED = 1,
+                }
+
+                ---@type Mode
+                local mode
+
+                if mode == 0 then
+                end
+                "#,
+        ));
+    }
+
+    #[test]
+    fn test_enum_member_assignment_pattern() {
+        let mut ws = VirtualWorkspace::new();
+
+        // `---@enum X` above `M.X = {...}`: the value table lives under the
+        // member identity, not the TypeDef/Decl owner.
+        let _ = ws.def_file(
+            "const.lua",
+            r#"
+            local M = {}
+
+            ---@enum (key) y3.Const.UnitAttrType
+            M.UnitAttrType = {
+                ["基础"] = "ATTR_BASE",
+                ["增益"] = "ATTR_BONUS",
+            }
+
+            ---@enum y3.Const.RoleStatus
+            M.RoleStatus = {
+                ["PLAYING"] = 1,
+                ["NONE"] = 2,
+            }
+
+            return M
+            "#,
+        );
+
+        let _ = ws.def_file(
+            "use.lua",
+            r#"
+            local const = require("const")
+
+            ---@param attr_type? y3.Const.UnitAttrType
+            local function f(attr_type)
+                if attr_type == "基础" then
+                elseif attr_type == "增益" then
+                elseif attr_type == nil then
+                end
+            end
+
+            ---@param state y3.Const.RoleStatus
+            local function g(state)
+                if state == 1 then
+                end
+            end
+            "#,
+        );
+
+        // Keys and nil comparisons pass; member value literals do not.
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::EnumValueMismatch,
+            r#"
+            local const = require("const")
+
+            ---@param attr_type? y3.Const.UnitAttrType
+            local function f(attr_type)
+                if attr_type == "基础" then
+                elseif attr_type == "增益" then
+                elseif attr_type == nil then
+                end
+            end
+            "#,
+        ));
+
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::EnumValueMismatch,
+            r#"
+            local const = require("const")
+
+            ---@param state y3.Const.RoleStatus
+            local function g(state)
+                if state == 1 then
+                end
+            end
+            "#,
+        ));
+
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::EnumValueMismatch,
+            r#"
+            local const = require("const")
+
+            ---@param state y3.Const.RoleStatus
+            local function g(state)
+                if state == "NOPE" then
+                end
+            end
+            "#,
+        ));
+    }
 }

@@ -3,11 +3,12 @@
 //! M0: `enum_var == constant` (if/elseif condition): the constant literal text must be in the set of enum `@field` value nodes
 //! text set. Typed extraction of `@field` constant values (IntegerConst etc.) is left for later.
 
-use emmylua_parser::{BinaryOperator, LuaAst, LuaAstNode, LuaExpr, LuaLiteralToken};
+use emmylua_parser::{
+    BinaryOperator, LuaAst, LuaAstNode, LuaExpr, LuaIndexKey, LuaLiteralToken, LuaTableExpr,
+};
 
-use crate::DiagnosticCode;
-use crate::LuaType;
-use crate::semantic_db::def::TypeDefKind;
+use crate::{DiagnosticCode, LuaMemberKey, LuaType};
+use crate::semantic_db::def::{TypeDef, TypeDefKind};
 use crate::semantic_model::SemanticModel;
 
 use super::{CheckContext, Checker};
@@ -95,16 +96,18 @@ fn check_pair(
             member_refs.extend(semantic_model.members_of_owner(&decl.id).iter().cloned());
         }
     }
-    let enum_value_texts: Vec<String> = member_refs
+    let mut enum_value_texts: Vec<String> = member_refs
         .iter()
         .filter_map(|member_ref| {
             let facts = semantic_model.file_facts_of(member_ref.file_id)?;
             let member = facts.member_by_id(&member_ref.id)?;
             if def.flags.enum_key {
-                // `(key)` enums compare against the key names, not stored values.
-                if let Some(name) = member.key.name() {
-                    return Some(name.to_string());
-                }
+                // `(key)` enums compare against the keys, not stored values.
+                return match &member.key {
+                    LuaMemberKey::Name(name) => Some(name.to_string()),
+                    LuaMemberKey::Integer(i) => Some(i.to_string()),
+                    LuaMemberKey::None => None,
+                };
             }
             let value_syntax = member.value_syntax?;
             let node = value_syntax.to_node_from_root(&root)?;
@@ -116,7 +119,15 @@ fn check_pair(
             Some(raw.trim_matches(['"', '\'']).to_string())
         })
         .collect();
+    // Member-assignment pattern (`---@enum X` above `M.X = {...}`): the value
+    // table is stored under the member identity, not the TypeDef/Decl owner, so
+    // read its fields straight from the owning statement (in the def's file).
+    enum_value_texts.extend(owner_table_texts(&def, semantic_model));
     if enum_value_texts.iter().any(|text| text == &value_text) {
+        return;
+    }
+    // Comparing against nil is the standard unset check.
+    if value_text == "nil" {
         return;
     }
     context.add_diagnostic(
@@ -128,6 +139,45 @@ fn check_pair(
             enum_values = enum_value_texts.join(", ")
         ),
     );
+}
+
+/// Key/value texts of the enum's owner-statement table literal
+/// (`---@enum X` above `M.X = {...}`): `(key)` enums accept the keys,
+/// ordinary enums the value literals.
+fn owner_table_texts(def: &TypeDef, semantic_model: &SemanticModel) -> Vec<String> {
+    let Some(owner_syntax) = def.owner_syntax else {
+        return Vec::new();
+    };
+    let Some(def_tree) = semantic_model.syntax_tree_of(def.file_id) else {
+        return Vec::new();
+    };
+    let Some(owner_node) = owner_syntax.to_node_from_root(&def_tree.get_red_root()) else {
+        return Vec::new();
+    };
+    let Some(table) = owner_node.descendants().find_map(LuaTableExpr::cast) else {
+        return Vec::new();
+    };
+    table
+        .get_fields_with_keys()
+        .iter()
+        .filter_map(|(field, key)| {
+            if def.flags.enum_key {
+                table_field_key_text(key)
+            } else {
+                field.get_value_expr().and_then(|value| literal_text(&value))
+            }
+        })
+        .collect()
+}
+
+/// Text of an explicit table field key (name / bracket string / integer).
+fn table_field_key_text(key: &LuaIndexKey) -> Option<String> {
+    match key {
+        LuaIndexKey::Name(token) => Some(token.get_name_text().to_string()),
+        LuaIndexKey::String(token) => Some(token.get_value()),
+        LuaIndexKey::Integer(token) => Some(format!("{}", token.get_number_value())),
+        _ => None,
+    }
 }
 
 /// Text of a literal expression (number / string / boolean).
