@@ -1533,6 +1533,12 @@ fn array_index_with_known_len(
                         return Some(array.get_base().clone());
                     }
                 }
+                // An untyped dense list has no Array component. Keep the ordinary read
+                // type, which carries nil only for a missing index, and drop that nil.
+                if components.iter().all(LuaType::is_table) {
+                    let element = model.type_of_expr_node(&LuaExpr::IndexExpr(index_expr.clone()));
+                    return Some(remove_type(element, &LuaType::Nil));
+                }
             }
             None
         }
@@ -1566,7 +1572,8 @@ fn array_index_with_known_len(
     }
 }
 
-/// Returns whether a dynamic index expression is a numeric for-loop variable bounded by `#prefix`.
+/// Returns whether a dynamic index expression is the variable of a numeric for loop
+/// `for i = 1, #prefix` (or `1, #prefix - n`), whose body reads populated slots.
 fn numeric_for_loop_index(
     model: &SemanticModel,
     key_expr: &LuaExpr,
@@ -1591,26 +1598,58 @@ fn numeric_for_loop_index(
     if var_token.get_name_text() != name_expr.get_name_text().as_deref().unwrap_or_default() {
         return false;
     }
-    let iter_exprs: Vec<LuaExpr> = for_stat.get_iter_expr().collect();
-    if iter_exprs.len() < 2 {
+    let mut iter_exprs = for_stat.get_iter_expr();
+    let (Some(start), Some(stop)) = (iter_exprs.next(), iter_exprs.next()) else {
+        return false;
+    };
+    // Only a start of 1 keeps every index at or above the first slot.
+    let starts_at_one = matches!(
+        unparenthesized(start),
+        Some(LuaExpr::LiteralExpr(lit))
+            if literal_type(&lit) == Some(LuaType::IntegerConst(1))
+    );
+    starts_at_one && length_bound_covers(model, stop, prefix_decl)
+}
+
+/// A stop of `#prefix` or `#prefix - n` never exceeds the array length.
+fn length_bound_covers(model: &SemanticModel, expr: LuaExpr, prefix_decl: &SemanticId) -> bool {
+    let is_prefix_len = |expr: LuaExpr| {
+        let Some(LuaExpr::UnaryExpr(unary)) = unparenthesized(expr) else {
+            return false;
+        };
+        unary
+            .get_op_token()
+            .is_some_and(|op| op.get_op() == UnaryOperator::OpLen)
+            && unary
+                .get_expr()
+                .and_then(|inner| match inner {
+                    LuaExpr::NameExpr(n) => model.resolve_name(n.get_position()),
+                    _ => None,
+                })
+                .as_ref()
+                == Some(prefix_decl)
+    };
+    if is_prefix_len(expr.clone()) {
+        return true;
+    }
+    let LuaExpr::BinaryExpr(binary) = expr else {
+        return false;
+    };
+    if !binary
+        .get_op_token()
+        .is_some_and(|op| op.get_op() == BinaryOperator::OpSub)
+    {
         return false;
     }
-    iter_exprs.iter().any(|expr| {
-        expr.descendants::<emmylua_parser::LuaUnaryExpr>()
-            .any(|unary| {
-                unary
-                    .get_op_token()
-                    .is_some_and(|op| op.get_op() == UnaryOperator::OpLen)
-                    && unary
-                        .get_expr()
-                        .and_then(|inner| match inner {
-                            LuaExpr::NameExpr(n) => model.resolve_name(n.get_position()),
-                            _ => None,
-                        })
-                        .as_ref()
-                        == Some(prefix_decl)
-            })
-    })
+    let Some((left, right)) = binary.get_exprs() else {
+        return false;
+    };
+    is_prefix_len(left)
+        && matches!(
+            unparenthesized(right),
+            Some(LuaExpr::LiteralExpr(lit))
+                if matches!(literal_type(&lit), Some(LuaType::IntegerConst(n)) if n >= 0)
+        )
 }
 
 /// Convert a condition pointer back to an expression (for branch reachability checks).

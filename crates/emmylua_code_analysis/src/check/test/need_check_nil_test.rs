@@ -1972,4 +1972,154 @@ mod test {
             "#
         ));
     }
+
+    // When the array index is the `for i = 1, #arr` loop variable, the element is inside the filled range.
+    #[test]
+    fn test_numeric_for_index_within_array_length_is_not_nil() {
+        for (label, decl, init, fill, bound) in [
+            (
+                "annotated",
+                "---@type Trigger[]",
+                "{}",
+                "for i = 1, 3 do triggers[i] = ui:make() end",
+                "#triggers",
+            ),
+            ("literal", "", "{ ui:make(), ui:make() }", "", "#triggers"),
+            (
+                "empty-then-filled",
+                "",
+                "{}",
+                "for i = 1, 3 do triggers[i] = ui:make() end",
+                "#triggers",
+            ),
+            (
+                "shortened",
+                "",
+                "{ ui:make(), ui:make() }",
+                "",
+                "#triggers - 1",
+            ),
+        ] {
+            let source = format!(
+                r#"
+                ---@class Trigger
+                ---@field remove fun(self: Trigger)
+                ---@class UI
+                ---@field make fun(self: UI): Trigger
+                ---@type UI
+                local ui
+                {decl}
+                local triggers = {init}
+                {fill}
+                local function cleanup()
+                    for i = 1, {bound} do
+                        triggers[i]:remove()
+                    end
+                end
+                return cleanup
+                "#,
+            );
+            let diagnostics = check_source(&source);
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+                0,
+                "{label}: {diagnostics:#?}"
+            );
+        }
+    }
+
+    // A bound past the end, a start other than 1, or a constant index past the existing elements still reports.
+    #[test]
+    fn test_out_of_range_array_index_still_reports_nil() {
+        for (label, bound, index) in [
+            ("bound-plus-one", "#triggers + 1", "i"),
+            ("start-zero", "#triggers", "i"),
+            ("literal-past-length", "", "3"),
+        ] {
+            let loop_header = if bound.is_empty() {
+                String::new()
+            } else if label == "start-zero" {
+                format!("for i = 0, {bound} do")
+            } else {
+                format!("for i = 1, {bound} do")
+            };
+            let source = format!(
+                r#"
+                ---@class Trigger
+                ---@field remove fun(self: Trigger)
+                ---@class UI
+                ---@field make fun(self: UI): Trigger
+                ---@type UI
+                local ui
+                local triggers = {{ ui:make(), ui:make() }}
+                local function cleanup()
+                    {loop_header}
+                        triggers[{index}]:remove()
+                    end
+                end
+                return cleanup
+                "#,
+            );
+            let diagnostics = check_source(&source);
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+                1,
+                "{label}: {diagnostics:#?}"
+            );
+        }
+    }
+
+    // Reads outside the loop keep the possibly missing nil.
+    #[test]
+    fn test_index_outside_numeric_for_stays_nullable() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@class Trigger
+            local triggers = {}
+            local direct = triggers[1]
+            "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let chunk = model.chunk().expect("chunk");
+        let access = chunk
+            .descendants::<LuaIndexExpr>()
+            .find(|index| index.syntax().text() == "triggers[1]")
+            .expect("index access");
+        assert_eq!(
+            model.type_of_expr_at(access.get_syntax_id(), access.get_position()),
+            LuaType::Nil
+        );
+    }
+
+    // Reads inside the loop narrow to the element type.
+    #[test]
+    fn test_numeric_for_index_narrows_to_the_element_type() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@class Trigger
+            ---@field remove fun(self: Trigger)
+            ---@class UI
+            ---@field make fun(self: UI): Trigger
+            ---@type UI
+            local ui
+            local list = { ui:make(), ui:make() }
+            for i = 1, #list do
+                local inside = list[i]
+            end
+            "#,
+        );
+        let expected = ws.ty("Trigger");
+        let model = ws.analysis.semantic_model(file);
+        let chunk = model.chunk().expect("chunk");
+        let access = chunk
+            .descendants::<LuaIndexExpr>()
+            .find(|index| index.syntax().text() == "list[i]")
+            .expect("index access");
+        assert_eq!(
+            model.type_of_expr_at(access.get_syntax_id(), access.get_position()),
+            expected
+        );
+    }
 }
