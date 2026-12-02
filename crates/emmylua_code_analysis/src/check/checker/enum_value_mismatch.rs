@@ -7,9 +7,9 @@ use emmylua_parser::{
     BinaryOperator, LuaAst, LuaAstNode, LuaExpr, LuaIndexKey, LuaLiteralToken, LuaTableExpr,
 };
 
-use crate::{DiagnosticCode, LuaMemberKey, LuaType};
 use crate::semantic_db::def::{TypeDef, TypeDefKind};
 use crate::semantic_model::SemanticModel;
+use crate::{DiagnosticCode, LuaMemberKey, LuaType};
 
 use super::{CheckContext, Checker};
 
@@ -164,7 +164,9 @@ fn owner_table_texts(def: &TypeDef, semantic_model: &SemanticModel) -> Vec<Strin
             if def.flags.enum_key {
                 table_field_key_text(key)
             } else {
-                field.get_value_expr().and_then(|value| literal_text(&value))
+                field
+                    .get_value_expr()
+                    .and_then(|value| literal_text(&value))
             }
         })
         .collect()

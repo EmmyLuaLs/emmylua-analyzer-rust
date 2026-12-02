@@ -103,8 +103,7 @@ fn check_duplicate_class(
                 name = name
             ),
         );
-    } else if type_times > 0 && partial_times > 0 && !is_patch_pattern(semantic_model, &locations)
-    {
+    } else if type_times > 0 && partial_times > 0 && !is_patch_pattern(semantic_model, &locations) {
         report_duplicate(
             context,
             range,
