@@ -435,6 +435,46 @@ mod tests {
         Ok(())
     }
 
+    // A method attached to a class-factory receiver (`function patch:create_mask`)
+    // must be found from a typed receiver in another file (`self._mask:create_mask`).
+    #[gtest]
+    fn test_method_references_via_typed_field_receiver() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+            ---@class UI
+            ---@field _tooltip_bound? boolean
+            local patch = y3.class.get("UI")
+
+            function patch:create_ma<??>sk(callback)
+            end
+        "#,
+            vec![(
+                "1.lua",
+                r#"
+                    ---@class Box
+                    ---@field _mask UI
+                    local Box = {}
+
+                    function Box:on_refresh()
+                        self._mask:create_mask(function() end)
+                    end
+                "#,
+            )],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 5,
+                },
+                VirtualLocation {
+                    file: "1.lua".to_string(),
+                    line: 6,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
     // A same-method runtime write (`self.f = ...`) must not shadow the `@field`
     // member for the read that follows it.
     #[gtest]

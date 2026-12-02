@@ -429,6 +429,12 @@ pub(crate) fn resolve_member_id(
             .member_definition(&member.id)
             .map(|member| member.id.clone());
     }
+    // A chained receiver (`self._mask:create_mask`) is not indexed by the runtime
+    // path index: only writes along `self._mask` land there, while the method is
+    // declared on `_mask`'s type. Resolve through the receiver prefix type.
+    if let Some(member) = typed_member_of_chained_receiver(db, facts, member_use) {
+        return Some(member);
+    }
     if !member_use.has_direct_owner() {
         return None;
     }
@@ -2068,8 +2074,7 @@ fn push_decl_annotation_owner_ids(
 }
 
 /// First non-runtime member of a named type in the receiver's owner set.
-/// `shortcut:` only the receiver root is checked, so `a.b.x` relies on the
-/// deeper owner being name-resolvable; make this path-aware if such uses regress.
+/// Root receivers only; `typed_member_of_chained_receiver` covers `a.b` receivers.
 fn typed_member_of_receiver(
     db: &SemanticDatabase,
     receiver: &AccessPath,
@@ -2094,6 +2099,64 @@ fn typed_member_of_receiver(
         }
     }
     None
+}
+
+/// Member on a chained receiver (`self._mask:create_mask`): resolve the receiver
+/// prefix type (`self._mask` -> the type of `_mask`) and take the member from its
+/// owners. Mirrors the semantic model's typed-prefix resolution; the runtime path
+/// index cannot answer this because the method is declared on the type, not on the
+/// `self._mask` path.
+/// `shortcut:` one receiver key only. Evaluating a deeper prefix needs the full
+/// expression type, which blows up on recursive union chains; extend this walk
+/// key by key if two-level receivers regress.
+fn typed_member_of_chained_receiver(
+    db: &SemanticDatabase,
+    facts: &FileFacts,
+    member_use: &MemberUse,
+) -> Option<SemanticId> {
+    let receiver = member_use.receiver.as_ref()?;
+    if receiver.keys.len() != 1 || !receiver.is_exact() || member_use.key.is_none() {
+        return None;
+    }
+    let config = db.config()?;
+    let tree = db.syntax_tree_of(facts.file_id)?;
+    let index_expr =
+        LuaIndexExpr::cast(member_use.syntax.to_node_from_root(&tree.get_red_root())?)?;
+    let prefix = index_expr.get_prefix_expr()?;
+    let shell = expr_type_of(db, facts.file_id, config, prefix.get_syntax_id());
+    let mut runtime = None;
+    for candidate in &shell.candidates {
+        let name = match candidate {
+            TypeCandidate::Named(name) => name.clone(),
+            TypeCandidate::GenericInstance(instance) => instance.name.clone(),
+            _ => continue,
+        };
+        let Some(def) = resolve_type_def(db, facts.file_id, name) else {
+            continue;
+        };
+        if !matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum) {
+            continue;
+        }
+        for resolved in resolve_owner_set(db, def.id.clone()) {
+            for member in members_of_owner(db, resolved).iter() {
+                let Some(member_facts) = db.file_facts_of(member.file_id) else {
+                    continue;
+                };
+                let Some(member_def) = member_facts.member_by_id(&member.id) else {
+                    continue;
+                };
+                if member_def.key != member_use.key {
+                    continue;
+                }
+                // `@field` wins over a same-name runtime write, as on a direct receiver.
+                if !matches!(member_def.source, MemberSource::Runtime { .. }) {
+                    return Some(member.id.clone());
+                }
+                runtime.get_or_insert_with(|| member.id.clone());
+            }
+        }
+    }
+    runtime
 }
 
 /// Phase 2 association: resolve an owner to an **identity set** (dual identity: same-name type + runtime value).
