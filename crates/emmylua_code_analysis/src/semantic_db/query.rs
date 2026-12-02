@@ -407,6 +407,13 @@ pub(crate) fn resolve_member_id(
     member_use: &MemberUse,
 ) -> Option<SemanticId> {
     let receiver = member_use.receiver.as_ref()?;
+    // A receiver annotated with a named type (`local a ---@type A`, `---@param p A`)
+    // must resolve through that type's `@field` surface: a same-file runtime write
+    // (`a.x = 1`) creates a shadow member that would otherwise answer every use.
+    // Mirrors the semantic model's typed-member preference.
+    if let Some(member) = typed_member_of_receiver(db, receiver, &member_use.key) {
+        return Some(member);
+    }
     if let Some(member) = facts.member_for_use(member_use)
         && (member.doc_type_syntax.is_some()
             || !matches!(
@@ -1988,22 +1995,105 @@ pub(crate) fn resolve_owner_ids(db: &SemanticDatabase, owner: &SemanticId) -> Ve
         SemanticId::Decl(key) => {
             if let Some(facts) = db.file_facts_of(key.file_id)
                 && let Some(decl) = facts.decl_by_id(owner)
-                && let Some(owner_syntax) = decl.owner_syntax
             {
-                for def in facts
-                    .type_defs_by_owner_syntax(owner_syntax)
-                    .filter(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum))
-                {
-                    if let ExportKey::Type(scope, full_name) = def.export_key() {
-                        push_unique_owner_id(&mut out, OwnerId::Type(scope, full_name));
+                if let Some(owner_syntax) = decl.owner_syntax {
+                    for def in facts
+                        .type_defs_by_owner_syntax(owner_syntax)
+                        .filter(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum))
+                    {
+                        if let ExportKey::Type(scope, full_name) = def.export_key() {
+                            push_unique_owner_id(&mut out, OwnerId::Type(scope, full_name));
+                        }
                     }
                 }
+                push_decl_annotation_owner_ids(db, facts, decl, &mut out);
             }
         }
         _ => {}
     }
 
     out
+}
+
+/// Bridge a declaration's top-level annotation type to the named type it denotes:
+/// `local a ---@type A` / `---@param p A` -> `OwnerId::Type(.., A)`, so member
+/// resolution on the annotated receiver reaches A's `@field` members.
+/// Only a single top-level class bridges: a union (`A|B`) must stay with flow
+/// narrowing, and an instantiation (`Box<number>`) must stay on the type-level
+/// path so generic arguments keep being substituted.
+fn push_decl_annotation_owner_ids(
+    db: &SemanticDatabase,
+    facts: &FileFacts,
+    decl: &Decl,
+    out: &mut Vec<OwnerId>,
+) {
+    let type_syntax = decl.doc_type_syntax.or_else(|| {
+        if !matches!(decl.kind, DeclKind::Param) {
+            return None;
+        }
+        let (signature, _) = facts.signature_and_param_index_of_decl(decl)?;
+        let docs = signature.docs.as_ref()?;
+        docs.param_types
+            .iter()
+            .find(|(name, _)| name == &decl.name)
+            .map(|(_, type_syntax)| *type_syntax)
+    });
+    let Some(type_syntax) = type_syntax else {
+        return;
+    };
+    let shell = lower_doc_type(db, facts.file_id, type_syntax, &[]);
+    let mut owners: Vec<OwnerId> = Vec::new();
+    for candidate in &shell.candidates {
+        let name = match candidate {
+            TypeCandidate::Named(name) => name.clone(),
+            // Instantiations (`Box<number>`) keep their argument substitution on
+            // the type-level path; a raw member id would lose the substitution.
+            TypeCandidate::GenericInstance(_) => return,
+            _ => continue,
+        };
+        let Some(def) = resolve_type_def(db, facts.file_id, name) else {
+            continue;
+        };
+        if !matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum) {
+            continue;
+        }
+        if let ExportKey::Type(scope, full_name) = def.export_key() {
+            push_unique_owner_id(&mut owners, OwnerId::Type(scope, full_name));
+        }
+    }
+    // A union (`A|B`) has no single member surface; leave it to flow narrowing.
+    if let [owner] = owners.as_slice() {
+        push_unique_owner_id(out, owner.clone());
+    }
+}
+
+/// First non-runtime member of a named type in the receiver's owner set.
+/// `shortcut:` only the receiver root is checked, so `a.b.x` relies on the
+/// deeper owner being name-resolvable; make this path-aware if such uses regress.
+fn typed_member_of_receiver(
+    db: &SemanticDatabase,
+    receiver: &AccessPath,
+    key: &LuaMemberKey,
+) -> Option<SemanticId> {
+    if !receiver.keys.is_empty() || key.is_none() {
+        return None;
+    }
+    for resolved in resolve_owner_set(db, receiver.root.clone()) {
+        if !matches!(resolved, SemanticId::TypeDef(_)) {
+            continue;
+        }
+        for member in members_of_owner(db, resolved).iter() {
+            let Some(member_facts) = db.file_facts_of(member.file_id) else {
+                continue;
+            };
+            if member_facts.member_by_id(&member.id).is_some_and(|member| {
+                member.key == *key && !matches!(member.source, MemberSource::Runtime { .. })
+            }) {
+                return Some(member.id.clone());
+            }
+        }
+    }
+    None
 }
 
 /// Phase 2 association: resolve an owner to an **identity set** (dual identity: same-name type + runtime value).

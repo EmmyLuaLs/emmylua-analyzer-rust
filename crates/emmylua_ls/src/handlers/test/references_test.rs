@@ -301,6 +301,39 @@ mod tests {
     }
 
     #[gtest]
+    fn test_field_member_references_same_file() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+            ---@class A
+            ---@field x<??> integer
+            local A = {}
+
+            ---@type A
+            local a
+            a.x = 1
+            print(a.x)
+        "#,
+            vec![],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 2,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 7,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 8,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
+    #[gtest]
     fn test_member_references_alias_cycle_does_not_stack_overflow() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
 
@@ -322,6 +355,122 @@ mod tests {
         assert!(lines.contains(&2));
         assert!(lines.contains(&3));
         assert!(lines.contains(&4));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_field_member_references_cross_file() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+            ---@class A
+            ---@field x<??> integer
+            local A = {}
+        "#,
+            vec![(
+                "1.lua",
+                r#"
+                    ---@type A
+                    local a
+                    a.x = 1
+                    print(a.x)
+                "#,
+            )],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 2,
+                },
+                VirtualLocation {
+                    file: "1.lua".to_string(),
+                    line: 3,
+                },
+                VirtualLocation {
+                    file: "1.lua".to_string(),
+                    line: 4,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
+    // A `(partial)` class may be opened in several files; a class-factory receiver
+    // (`local M = y3.class.get("World")`) resolves `self` through its own file's
+    // `---@class (partial)` statement.
+    #[gtest]
+    fn test_field_member_references_partial_class() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+            ---@class LocalTimer
+            ---@field resume fun(self: LocalTimer)
+            local LocalTimer = {}
+
+            ---@class (partial) World
+            ---@field private _timeline_time<??>r LocalTimer?
+            local M = y3.class.get("World")
+        "#,
+            vec![(
+                "1.lua",
+                r#"
+                    ---@class (partial) World
+                    local M = y3.class.get("World")
+
+                    function M:resume()
+                        self._timeline_timer:resume()
+                    end
+                "#,
+            )],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 6,
+                },
+                VirtualLocation {
+                    file: "1.lua".to_string(),
+                    line: 5,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
+    // A same-method runtime write (`self.f = ...`) must not shadow the `@field`
+    // member for the read that follows it.
+    #[gtest]
+    fn test_field_member_references_class_factory_instance() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+            ---@class LocalTimer
+            ---@field resume fun(self: LocalTimer)
+            local LocalTimer = {}
+
+            ---@class World
+            ---@field _timeline_time<??>r LocalTimer?
+            local M = y3.class.get("World")
+
+            function M:tick()
+                self._timeline_timer = LocalTimer.new()
+                self._timeline_timer:resume()
+            end
+        "#,
+            vec![],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 6,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 10,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 11,
+                },
+            ],
+        ));
         Ok(())
     }
 }
