@@ -1034,6 +1034,11 @@ pub(super) fn type_of_expr_at_node(
                 }
                 // If the prefix was narrowed to a more specific instance/object type on the same flow path,
                 // prefer the member type projected from that type (e.g. after `a = make()`, `a.a` uses the object field).
+                // The projection bypasses the traced value, so a nil guard the trace proved on the access
+                // path must carry over: a generic prefix (`LuaType::Generic`) always takes this branch
+                // and its optional members would otherwise stay nullable after `if t.x then`. The guard
+                // transfers only when the traced value is nil-free while the guard-free member value is
+                // nullable, so a `---@cast +?` re-widening the traced value keeps its nil.
                 if let Some(key) = member_key_from_index_expr(model, index_expr)
                     && let Some(prefix) = index_expr.get_prefix_expr()
                 {
@@ -1043,7 +1048,12 @@ pub(super) fn type_of_expr_at_node(
                         && (member_type_more_specific(model, &prefix_member_ty, &member_ty)
                             || matches!(&prefix_ty, LuaType::Generic(_)))
                     {
-                        return Ok(apply_casts(prefix_member_ty));
+                        let unguarded = member_type_at(model, &member_id, offset, true, None)?;
+                        member_ty = if !member_ty.is_nullable() && unguarded.is_nullable() {
+                            apply_narrowing(model, prefix_member_ty, &Narrowing::NotNil)
+                        } else {
+                            prefix_member_ty
+                        };
                     }
                 }
                 let member_ty =
@@ -1219,6 +1229,12 @@ fn guarded_index_type(
                 }
             }
             Some(())
+        },
+        |key_expr| {
+            stable_access_path_at(model, &key_expr, &access)
+                .or_else(|| index_access_path(model, &key_expr))
+                .as_ref()
+                == Some(&target)
         },
     )?;
     Some(apply_narrowing(model, ty, &narrowing))

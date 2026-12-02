@@ -12,12 +12,16 @@ use super::{SemanticModel, flow_condition_expr, literal_type};
 
 /// Each incoming path must reach a guard in the same function before a loop,
 /// goto boundary, or entry point. Callers decide which assignments are safe.
+/// `check_cast` reports whether a `---@cast` between the guard and the read
+/// targets the guarded value: casts re-widen deliberately and a guard upstream
+/// of one must not narrow past it (the traced path applies casts after narrowings).
 pub(super) fn guarded_on_all_paths(
     model: &SemanticModel,
     index: &LuaIndexExpr,
     offset: TextSize,
     mut is_guard: impl FnMut(LuaExpr, bool) -> bool,
     check_assignment: impl Fn(&FlowTree, FlowId) -> Option<()>,
+    mut check_cast: impl FnMut(LuaExpr) -> bool,
 ) -> Option<()> {
     let tree = model.flow_tree()?;
     if !tree.has_condition() {
@@ -34,6 +38,13 @@ pub(super) fn guarded_on_all_paths(
         match &node.kind {
             FlowNodeKind::Assignment(ptr) if !ptr.get_syntax_id().get_range().contains(offset) => {
                 check_assignment(&tree, current)?;
+            }
+            FlowNodeKind::TagCast(cast_ptr) => {
+                let chunk = model.chunk()?;
+                let cast = cast_ptr.to_node(&chunk)?;
+                if cast.get_key_expr().is_some_and(&mut check_cast) {
+                    return None;
+                }
             }
             FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) => {
                 let cond = flow_condition_expr(model, ptr)?;

@@ -1742,6 +1742,155 @@ mod test {
         ));
     }
 
+    // A colon call reads its callee through the same flow narrowing as a direct field read.
+    #[test]
+    fn test_colon_call_callee_nil_narrowing() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+        local t = {}
+        function t.f(_a) end
+        if t.f then
+            t:f(1)
+        end
+        "#
+        ));
+    }
+
+    // A guard on a chained member protects the colon call on the same chain.
+    #[test]
+    fn test_chained_member_colon_call_nil_narrowing() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+        ---@class Obj
+        ---@field cb? fun(self: Obj, dt: number)
+        ---@field other? Obj
+        ---@type Obj
+        local o
+        if o.other and o.other.cb then
+            o.other:cb(1)
+        end
+        "#
+        ));
+    }
+
+    // The prefix-projection shortcut for generic owners must keep the nil guard the trace
+    // proved on the access path, for dot calls, colon calls, local aliases and plain reads alike.
+    #[test]
+    fn test_generic_owner_member_guard_narrowing() {
+        let cases: Vec<(&str, &str)> = vec![
+            (
+                "generic_dot_call",
+                r#"
+            ---@class G1State<T>
+            ---@field on_leave? fun(self, subsequent: G1State<T>?)
+            ---@class G1FSM<T>
+            ---@field current G1State<T>
+            ---@type G1FSM<string>
+            local g1
+            if g1.current.on_leave then
+                g1.current.on_leave(g1.current, nil)
+            end
+            "#,
+            ),
+            (
+                "generic_colon_call",
+                r#"
+            ---@class G2State<T>
+            ---@field on_leave? fun(self, subsequent: G2State<T>?)
+            ---@class G2FSM<T>
+            ---@field current G2State<T>
+            ---@type G2FSM<string>
+            local g2
+            if g2.current.on_leave then
+                g2.current:on_leave(nil)
+            end
+            "#,
+            ),
+            (
+                "generic_local_alias",
+                r#"
+            ---@class G3State<T>
+            ---@field on_leave? fun(self, subsequent: G3State<T>?)
+            ---@class G3FSM<T>
+            ---@field current G3State<T>
+            ---@type G3FSM<string>
+            local g3
+            local cur3 = g3.current
+            if cur3.on_leave then
+                cur3:on_leave(nil)
+            end
+            "#,
+            ),
+            (
+                "generic_field_read",
+                r#"
+            ---@class G4State<T>
+            ---@field on_leave? fun(self, subsequent: G4State<T>?)
+            ---@class G4FSM<T>
+            ---@field current G4State<T>
+            ---@type G4FSM<string>
+            local g4
+            if g4.current.on_leave then
+                local leave = g4.current.on_leave
+                leave(g4.current, nil)
+            end
+            "#,
+            ),
+            (
+                "non_generic_colon_call",
+                r#"
+            ---@class NState
+            ---@field on_leave? fun(self, subsequent: NState?)
+            ---@class NFSM
+            ---@field current NState
+            ---@type NFSM
+            local n
+            if n.current.on_leave then
+                n.current:on_leave(nil)
+            end
+            "#,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, source) in cases {
+            let diagnostics = check_source(source);
+            let n = count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil);
+            if n != 0 {
+                failures.push(format!("{name}: {n} need-check-nil, {diagnostics:#?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    // The guard transfer stops where a cast re-widens: nil restored by `---@cast +?` after
+    // the guard must still be reported.
+    #[test]
+    fn test_generic_owner_cast_restores_nil_after_guard() {
+        let diagnostics = check_source(
+            r#"
+            ---@class CState<T>
+            ---@field on_leave? fun(self, subsequent: CState<T>?)
+            ---@class CFSM<T>
+            ---@field current CState<T>
+            ---@type CFSM<string>
+            local c
+            if c.current.on_leave then
+                ---@cast c.current.on_leave +?
+                c.current:on_leave(nil)
+            end
+            "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+            1,
+            "{diagnostics:#?}"
+        );
+    }
+
     /// Arithmetic on nil raises, as indexing nil does. Each operand that may be nil is reported once.
     #[test]
     fn test_arithmetic_on_nullable_operand() {

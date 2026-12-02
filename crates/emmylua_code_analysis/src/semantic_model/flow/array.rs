@@ -38,6 +38,7 @@ pub(super) fn last_element_type(
         offset,
         |cond, truthy| nonempty_condition(model, &decl, cond, truthy).unwrap_or(false),
         |_, _| Some(()), // The whole-function stability check already excludes writes.
+        |_| false,       // Casts on the whole array are outside this element guard's scope.
     )?;
     // Keep the current element type, including existing casts on the prefix.
     let components = match model.type_of_expr_at(prefix.get_syntax_id(), offset) {
