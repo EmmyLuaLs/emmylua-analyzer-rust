@@ -1332,6 +1332,81 @@ mod test {
         assert_nil_checks(&ws, file_id, 2);
     }
 
+    // Writes after the guarded read inside the same closure cannot affect it.
+    // (an upvalue read only merges writes from enclosing scopes, #888).
+    #[test]
+    fn test_upvalue_write_after_guarded_read_keeps_narrowing() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file_id = ws.def(
+            r#"
+            ---@class LocalTimer
+            ---@field remove fun(self: LocalTimer)
+
+            ---@return LocalTimer
+            local function make_loop()
+                return {} --[[@as LocalTimer]]
+            end
+
+            ---@type LocalTimer?
+            local written_nil
+            local function write_nil()
+                if written_nil then
+                    written_nil:remove()
+                    written_nil = nil
+                end
+            end
+
+            ---@type LocalTimer?
+            local written_value
+            local function write_value()
+                if written_value then
+                    written_value:remove()
+                    written_value = make_loop()
+                end
+            end
+
+            local function local_scope()
+                ---@type LocalTimer?
+                local local_value
+                if local_value then
+                    local_value:remove()
+                    local_value = nil
+                end
+            end
+            "#,
+        );
+        assert_nil_checks_at(&ws, file_id, &[]);
+    }
+
+    // Unguarded reads, and reads after a nil write inside the guarded block, still report.
+    #[test]
+    fn test_upvalue_writes_still_report_real_nil_reads() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file_id = ws.def(
+            r#"
+            ---@class LocalTimer
+            ---@field remove fun(self: LocalTimer)
+
+            ---@type LocalTimer?
+            local direct
+            local function read_direct()
+                direct:remove()
+            end
+
+            ---@type LocalTimer?
+            local branched
+            ---@param stop boolean
+            local function read_branched(stop)
+                if branched then
+                    if stop then branched = nil end
+                    branched:remove()
+                end
+            end
+            "#,
+        );
+        assert_nil_checks_at(&ws, file_id, &["direct", "branched"]);
+    }
+
     fn check_class_array_guard(element_type: &str, body: &str, expected_codes: &[DiagnosticCode]) {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let mut emmyrc = ws.get_emmyrc();

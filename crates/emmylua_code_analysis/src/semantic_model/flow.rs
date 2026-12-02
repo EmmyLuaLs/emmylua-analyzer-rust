@@ -165,15 +165,23 @@ fn union_later_upvalue_writes(
     if tree.decl_assignments_from(decl, 0.into()).is_empty() {
         return base;
     }
-    let Some(closure_start) = upvalue_read_closure_start(model, decl, offset) else {
+    let Some(read_closure) = upvalue_read_closure(model, decl, offset) else {
         return base;
     };
-    let entries = tree.decl_assignments_from(decl, closure_start);
+    let entries = tree.decl_assignments_from(decl, read_closure.get_position());
     if entries.is_empty() {
         return base;
     }
     let mut types = vec![base.clone()];
-    for (_, flow_id) in entries {
+    for (position, flow_id) in entries {
+        // Writes inside the reading closure run in the same invocation: those before the
+        // read are already in `base`, and those after it cannot affect this read. Only
+        // writes from enclosing/other closures can run between reads (#888).
+        if read_closure.get_range().contains(*position)
+            && assignment_closure(model, tree, *flow_id) == Some(read_closure)
+        {
+            continue;
+        }
         for effect in tree.get_flow_effects(*flow_id) {
             if let FlowEffect::AssignDecl {
                 decl: assigned,
@@ -195,13 +203,25 @@ fn union_later_upvalue_writes(
     LuaType::union(types)
 }
 
-/// Closure start when the read at `offset` sees `decl` as an upvalue (declared in
-/// an enclosing closure), `None` otherwise.
-fn upvalue_read_closure_start(
+/// Closure enclosing the assignment statement behind `flow_id`, if any.
+fn assignment_closure(
+    model: &SemanticModel,
+    tree: &FlowTree,
+    flow_id: FlowId,
+) -> Option<LuaClosureId> {
+    let syntax = tree.get_flow_node(flow_id)?.kind.assignment_syntax()?;
+    let root = model.syntax_tree()?.get_red_root();
+    let node = syntax.to_node_from_root(&root)?;
+    Some(LuaClosureId::from_node(&node))
+}
+
+/// Closure enclosing the read when the read at `offset` sees `decl` as an upvalue
+/// (declared in an enclosing closure), `None` otherwise.
+fn upvalue_read_closure(
     model: &SemanticModel,
     decl: &SemanticId,
     offset: TextSize,
-) -> Option<TextSize> {
+) -> Option<LuaClosureId> {
     let SemanticId::Decl(key) = decl else {
         return None;
     };
@@ -222,7 +242,7 @@ fn upvalue_read_closure_start(
     if read_closure == owner_closure {
         return None;
     }
-    Some(read_closure.get_position())
+    Some(read_closure)
 }
 
 /// Flow-sensitive type of `decl` at a concrete CFG start node.
