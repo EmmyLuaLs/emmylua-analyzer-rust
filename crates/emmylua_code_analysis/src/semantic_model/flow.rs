@@ -6830,6 +6830,7 @@ pub(crate) mod flow_metrics {
         COUNTERS.with(|c| c.get().trace_steps)
     }
 
+    #[allow(unused)]
     pub(crate) fn fast_path_hits() -> u64 {
         COUNTERS.with(|c| {
             let c = c.get();
@@ -6837,10 +6838,12 @@ pub(crate) mod flow_metrics {
         })
     }
 
+    #[allow(unused)]
     pub(crate) fn fast_decl_hits() -> u64 {
         COUNTERS.with(|c| c.get().fast_decl_hits)
     }
 
+    #[allow(unused)]
     pub(crate) fn fast_member_hits() -> u64 {
         COUNTERS.with(|c| c.get().fast_member_hits)
     }

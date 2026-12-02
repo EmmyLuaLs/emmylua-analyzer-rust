@@ -264,11 +264,6 @@ pub(crate) fn build_workspace_reference_index(
     db: &SemanticDatabase,
     ws_id: WorkspaceId,
 ) -> WorkspaceReferenceIndex {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .full_index_source_scans
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     let mut index = WorkspaceReferenceIndex::default();
     for file_id in db.vfs().file_ids() {
         let Some(cache) = db.file_cache(file_id) else {

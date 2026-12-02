@@ -905,11 +905,6 @@ pub(crate) fn build_workspace_decl_index(
     db: &SemanticDatabase,
     ws_id: WorkspaceId,
 ) -> WorkspaceDeclIndex {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .full_index_source_scans
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     let mut index = WorkspaceDeclIndex::default();
     for file_id in db.vfs().file_ids() {
         let Some(cache) = db.file_cache(file_id) else {
@@ -1121,11 +1116,6 @@ pub(crate) fn build_workspace_module_index(
     db: &SemanticDatabase,
     ws_id: WorkspaceId,
 ) -> ModuleIndex {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .full_index_source_scans
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     let roots = db.workspace_roots();
     let ws_roots: Vec<PathBuf> = roots
         .iter()
