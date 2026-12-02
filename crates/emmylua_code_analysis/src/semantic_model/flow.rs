@@ -954,10 +954,24 @@ pub(super) fn type_of_expr_at_node(
                     if matches!(
                         &prefix_ty,
                         LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)
-                    ) && let Some(prefix_member_ty) = model.member_type(&prefix_ty, &key)
-                        && !matches!(prefix_member_ty, LuaType::Unknown)
+                    ) && let Some(prefix_info) = model.member_info(&prefix_ty, &key)
+                        && !matches!(prefix_info.typ, LuaType::Unknown)
                     {
-                        let ty = if prefix_member_ty.is_nullable()
+                        let prefix_member_ty = prefix_info.typ;
+                        // A runtime string literal is more specific than the projection of that same
+                        // runtime member; keep it so constrained generics (`T: string`) bind the value.
+                        // Declared fields (`bar: foo<{a: string}>`) still win over the literal.
+                        let same_runtime_member =
+                            prefix_info.id.as_ref().is_some_and(|id| id == &member_id);
+                        let ty = if same_runtime_member
+                            && matches!(
+                                &member_ty,
+                                LuaType::StringConst(_) | LuaType::DocStringConst(_)
+                            )
+                            && prefix_member_ty == LuaType::String
+                        {
+                            member_ty
+                        } else if prefix_member_ty.is_nullable()
                             && !member_ty.is_nullable()
                             && member_type_more_specific(model, &member_ty, &prefix_member_ty)
                         {

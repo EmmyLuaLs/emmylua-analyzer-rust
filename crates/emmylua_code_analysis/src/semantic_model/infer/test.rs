@@ -293,6 +293,45 @@ fn test_vm_member_access() {
 }
 
 #[test]
+fn test_member_string_literal_binds_generic_constraint() {
+    // `M.name = "BagPanel"` keeps its literal, so `T: string` binds `BagPanel`.
+    let env = model_of(
+        "---@class BagPanel\n\
+         local BagPanel = {}\n\
+         ---@class Api\n\
+         local Api = {}\n\
+         ---@generic T: string\n\
+         ---@param name `T`|string\n\
+         ---@return T|nil\n\
+         function Api.get_ctrl(name) end\n\
+         ---@class M\n\
+         local M = {}\n\
+         M.name = \"BagPanel\"\n\
+         local ctrl = Api.get_ctrl(M.name)",
+    );
+    let model = env.model();
+    let ctrl = decl_of(&model, "ctrl");
+    let ty = model.type_of_decl(&ctrl).expect("type");
+    match ty {
+        LuaType::Ref(id) => assert_eq!(id, LuaTypeDeclId::global("BagPanel")),
+        LuaType::Union(union) => {
+            let types = union.into_vec();
+            assert!(
+                types.iter().any(
+                    |t| matches!(t, LuaType::Ref(id) if id == &LuaTypeDeclId::global("BagPanel"))
+                ),
+                "union contains BagPanel: {types:?}"
+            );
+            assert!(
+                types.contains(&LuaType::Nil),
+                "union contains nil: {types:?}"
+            );
+        }
+        other => panic!("expected BagPanel?: {other:?}"),
+    }
+}
+
+#[test]
 fn test_vm_call() {
     // A call keeps the inferred integer return type.
     let env = model_of("local function f() return 1 end\nlocal y = f()");
