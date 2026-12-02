@@ -54,6 +54,7 @@ use crate::semantic_model::infer::unify::substitute;
 use crate::semantic_model::infer::vm::{binary_type, unary_type, widen_const};
 use crate::signature::LuaSignatureId;
 use guards::{guarded_on_all_paths, literal_comparison, normalize_condition, unparenthesized};
+pub(super) use receiver::LocalTableFlow;
 use receiver::{member_type_after_receiver_assignment, receiver_assignment_keeps_value};
 
 /// Backtracking mode: point queries (within a path) versus branch-merge contributions (unreachable branches do not merge).
@@ -1196,7 +1197,9 @@ fn guarded_index_type(
         index,
         offset,
         |cond, truthy| {
-            if let Some(guard) = narrow_index_condition(model, &target, &access, cond, truthy) {
+            if let Some(guard) =
+                narrow_index_condition(model, (&target.0, &target.1), Some(&access), cond, truthy)
+            {
                 if matches!(guard, Narrowing::NotNil) {
                     narrowing = guard;
                 }
@@ -1224,11 +1227,17 @@ fn guarded_index_type(
 /// Match truthiness and direct nil comparisons without treating a non-nil boolean as a guard.
 fn narrow_index_condition(
     model: &SemanticModel,
-    target: &(SemanticId, Vec<LuaMemberKey>),
-    access: &LuaExpr,
+    target: (&SemanticId, &[LuaMemberKey]),
+    access: Option<&LuaExpr>,
     cond: LuaExpr,
     branch_is_true: bool,
 ) -> Option<Narrowing> {
+    let matches_target = |expr: &LuaExpr| {
+        access
+            .and_then(|access| stable_access_path_at(model, expr, access))
+            .or_else(|| index_access_path(model, expr))
+            .is_some_and(|(root, keys)| (&root, keys.as_slice()) == target)
+    };
     let (cond, branch_is_true) = normalize_condition(cond, branch_is_true)?;
     if let LuaExpr::BinaryExpr(binary) = &cond {
         let (left, right) = binary.get_exprs()?;
@@ -1256,18 +1265,9 @@ fn narrow_index_condition(
             }
             _ => return None,
         };
-        return (stable_access_path_at(model, &value, access)
-            .or_else(|| index_access_path(model, &value))
-            .as_ref()
-            == Some(target))
-        .then_some(Narrowing::NotNil);
+        return matches_target(&value).then_some(Narrowing::NotNil);
     }
-    (branch_is_true
-        && stable_access_path_at(model, &cond, access)
-            .or_else(|| index_access_path(model, &cond))
-            .as_ref()
-            == Some(target))
-    .then_some(Narrowing::Truthy)
+    (branch_is_true && matches_target(&cond)).then_some(Narrowing::Truthy)
 }
 
 /// Infer the VM type, then apply the selected inline casts.
@@ -1611,27 +1611,30 @@ fn assignment_antecedent_reachable(
         .assignment_reachable
         .insert(key, cache::CacheEntry::InProgress);
     let revision = model.cache.borrow().revision();
-    let reachable = branch_path_reachable(model, tree, node.antecedent.as_ref());
+    let reachable =
+        branch_path_reachable(model, tree, node.antecedent.as_ref(), (), |_, _, _| None);
     let mut cache = model.cache.borrow_mut();
     let entry = cache::CacheEntry::finish(reachable, cache.is_complete(revision));
     cache.assignment_reachable.insert(key, entry);
     reachable
 }
 
-/// Pure control-flow reachability traversal: only decides whether a CFG path can reach the assignment node.
+/// Search reachable antecedents. A query can supply an answer for a path and stop following it.
 /// Uses an explicit work stack to avoid deep CFG chains consuming the native call stack.
-fn branch_path_reachable(
+fn branch_path_reachable<S: Clone + Eq + std::hash::Hash>(
     model: &SemanticModel,
     tree: &FlowTree,
     start: Option<&FlowAntecedent>,
+    state: S,
+    mut path_result: impl FnMut(&FlowNode, Option<(LuaExpr, bool)>, &mut S) -> Option<bool>,
 ) -> bool {
     let mut visited = HashSet::new();
-    let mut stack = vec![start.cloned()];
-    while let Some(antecedent) = stack.pop() {
+    let mut stack = vec![(start.cloned(), state)];
+    while let Some((antecedent, mut state)) = stack.pop() {
         match antecedent {
             None => return true,
             Some(FlowAntecedent::Single(flow_id)) => {
-                if !visited.insert(flow_id) {
+                if !visited.insert((flow_id, state.clone())) {
                     if tree.is_in_cycle(flow_id) {
                         // A loop path may reach the assignment on another iteration.
                         return true;
@@ -1641,35 +1644,39 @@ fn branch_path_reachable(
                 let Some(node) = tree.get_flow_node(flow_id) else {
                     return false;
                 };
-                match &node.kind {
+                let condition = match &node.kind {
                     FlowNodeKind::Unreachable
                     | FlowNodeKind::Return
                     | FlowNodeKind::Break
                     | FlowNodeKind::Continue => continue,
-                    FlowNodeKind::TrueCondition(cond_ptr) => {
-                        if let Some(cond) = flow_condition_expr(model, cond_ptr)
-                            && condition_branch_unreachable(model, &cond, true)
+                    FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) => {
+                        let truthy = matches!(node.kind, FlowNodeKind::TrueCondition(_));
+                        let cond = flow_condition_expr(model, ptr);
+                        if cond
+                            .as_ref()
+                            .is_some_and(|cond| condition_branch_unreachable(model, cond, truthy))
                         {
                             continue;
                         }
-                    }
-                    FlowNodeKind::FalseCondition(cond_ptr) => {
-                        if let Some(cond) = flow_condition_expr(model, cond_ptr)
-                            && condition_branch_unreachable(model, &cond, false)
-                        {
-                            continue;
-                        }
+                        cond.map(|cond| (cond, truthy))
                     }
                     FlowNodeKind::CallExprStat(call_stat_ptr) => {
                         if call_stat_returns_never(model, call_stat_ptr) {
                             continue;
                         }
+                        None
                     }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some(result) = path_result(node, condition, &mut state) {
+                    if result {
+                        return true;
+                    }
+                    continue;
                 }
                 match &node.antecedent {
                     None => return true,
-                    Some(next) => stack.push(Some(next.clone())),
+                    Some(next) => stack.push((Some(next.clone()), state)),
                 }
             }
             Some(FlowAntecedent::Multiple(multi_id)) => {
@@ -1677,7 +1684,7 @@ fn branch_path_reachable(
                     return false;
                 };
                 for branch in branches {
-                    stack.push(Some(FlowAntecedent::Single(*branch)));
+                    stack.push((Some(FlowAntecedent::Single(*branch)), state.clone()));
                 }
             }
         }
