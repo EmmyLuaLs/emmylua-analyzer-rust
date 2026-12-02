@@ -892,4 +892,96 @@ mod test {
         let ty = ws.expr_ty("B");
         assert_eq!(ws.humanize_type(ty), "1");
     }
+
+    // A literal integer key resolves through the declared index signature.
+    #[test]
+    fn test_integer_index_signature_literal_key_infers_value_type() {
+        let mut ws = VirtualWorkspace::new();
+
+        ws.def(
+            r#"
+        ---@param d { [integer]: integer }
+        local function read(d)
+            result = d[1]
+        end
+        "#,
+        );
+
+        assert_eq!(ws.expr_ty("result"), LuaType::Integer);
+    }
+
+    // A class @field [integer] index signature also applies to literal integer keys.
+    #[test]
+    fn test_class_integer_index_signature_literal_key_infers_value_type() {
+        let mut ws = VirtualWorkspace::new();
+
+        ws.def(
+            r#"
+        ---@class BMap
+        ---@field [integer] integer
+
+        ---@param d BMap
+        local function read(d)
+            result = d[1]
+        end
+        "#,
+        );
+
+        assert_eq!(ws.expr_ty("result"), LuaType::Integer);
+    }
+
+    // String-keyed index signatures resolve the same way.
+    #[test]
+    fn test_string_index_signature_literal_key_infers_value_type() {
+        let mut ws = VirtualWorkspace::new();
+
+        ws.def(
+            r#"
+        ---@param d { [string]: integer }
+        local function read(d)
+            result = d["k"]
+        end
+        "#,
+        );
+
+        assert_eq!(ws.expr_ty("result"), LuaType::Integer);
+    }
+
+    // An explicitly declared member wins over an index signature.
+    #[test]
+    fn test_named_member_shadows_index_signature() {
+        let mut ws = VirtualWorkspace::new();
+
+        ws.def(
+            r#"
+        ---@class Mix
+        ---@field [integer] string
+        ---@field [1] integer
+
+        ---@param d Mix
+        local function read(d)
+            result = d[1]
+        end
+        "#,
+        );
+
+        assert_eq!(ws.expr_ty("result"), LuaType::Integer);
+    }
+
+    // Array indexing behaves as before.
+    #[test]
+    fn test_array_index_unchanged_by_index_signature_fallback() {
+        let mut ws = VirtualWorkspace::new();
+
+        ws.def(
+            r#"
+        ---@param d integer[]
+        local function read(d)
+            result = d[1]
+        end
+        "#,
+        );
+
+        assert_eq!(ws.expr_ty("result"), ws.ty("integer?"));
+    }
 }

@@ -1564,4 +1564,41 @@ mod tests {
             "#
         ));
     }
+
+    /// A declared index signature yields the value type for a literal key on inline objects, class fields, string keys and locals.
+    #[test]
+    fn test_integer_index_signature_literal_key_return() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ReturnTypeMismatch,
+            r#"
+            ---@param d { [integer]: integer }
+            ---@return integer
+            local function a(d)
+                return d[1]
+            end
+
+            ---@class BMap
+            ---@field [integer] integer
+
+            ---@param d BMap
+            ---@return integer
+            local function b(d)
+                return d[1]
+            end
+
+            local c = {} --[[@as { [integer]: integer }]]
+            ---@return integer
+            local function c_get()
+                return c[1]
+            end
+
+            ---@param d { [string]: integer }
+            ---@return integer
+            local function d_(d)
+                return d["k"]
+            end
+            "#
+        ));
+    }
 }

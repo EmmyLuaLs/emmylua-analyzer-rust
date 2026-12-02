@@ -1440,3 +1440,25 @@ fn number_key_hits_integer_index_signature() {
         eq(true)
     );
 }
+
+#[googletest::gtest]
+fn class_integer_index_signature_accepts_literal_key() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    use googletest::prelude::*;
+    let mut ws = VirtualWorkspace::new();
+    assert_that!(
+        ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            r#"
+        ---@class BMap
+        ---@field [integer] integer
+
+        ---@param cell BMap
+        local function read(cell)
+            return cell[1] + cell[2]
+        end
+    "#
+        ),
+        eq(true)
+    );
+}

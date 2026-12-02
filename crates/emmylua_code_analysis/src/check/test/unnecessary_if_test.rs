@@ -99,10 +99,6 @@ mod test {
         ));
     }
 
-            "#
-        ));
-    }
-
     /// A local written inside a loop with unknown bounds still reads as its
     /// pre-loop value, so the condition is not constant.
     #[test]

@@ -1392,6 +1392,29 @@ impl<'a> InferVm<'a> {
                 receiver: receiver_ty,
             };
         }
+        // A declared index signature supplies the value for a literal key that has no
+        // explicit member: `@field [integer] integer`, `{ [string]: T }`. Without this
+        // the key falls through to the missing-member path and reads as nil.
+        if matches!(
+            owner.ty,
+            LuaType::Object(_) | LuaType::Ref(_) | LuaType::Def(_)
+        ) && let Some(index_key_ty) = key.to_index_type()
+            && let Ok(infos) = self.model.applicable_index_infos(&owner.ty, &index_key_ty)
+            && !infos.is_empty()
+        {
+            let mut types: Vec<LuaType> = Vec::new();
+            for info in infos {
+                if !types.contains(&info.value_type) {
+                    types.push(info.value_type);
+                }
+            }
+            return Value {
+                ty: LuaType::from_vec(types),
+                owner: None,
+                closure_syntax: None,
+                receiver: receiver_ty.clone(),
+            };
+        }
         // Named table literals / declared class instances return nil for missing keys (Lua
         // member-index semantics), not Unknown; `t.missing` / `other.extra` should not
         // degrade to "cannot infer". For empty table literals with no known member shape,
