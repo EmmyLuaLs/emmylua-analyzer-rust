@@ -67,6 +67,63 @@ mod test {
         ));
     }
 
+            "#
+        ));
+    }
+
+    /// A local written inside a loop with unknown bounds still reads as its
+    /// pre-loop value, so the condition is not constant.
+    #[test]
+    fn test_loop_write_after_unknown_bounds_loop() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UnnecessaryIf,
+            r#"
+        ---@param t integer[]
+        local function has_zero(t, n)
+            local flag = true
+            for i = 2, n do
+                if t[i] == 0 then
+                    flag = false
+                    break
+                end
+            end
+            if flag then
+                return false
+            end
+            return true
+        end
+        "#
+        ));
+    }
+
+    /// The diagnostic still fires when the loop never assigns the local.
+    #[test]
+    fn test_loop_without_write_still_reports() {
+        let diagnostics = check::test::check_source(
+            r#"
+        local function f(t, n)
+            local flag = true
+            for i = 2, n do
+                if t[i] == 0 then
+                    break
+                end
+            end
+            if flag then
+                return false
+            end
+            return true
+        end
+        "#,
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::UnnecessaryIf),
+            "{diagnostics:#?}"
+        );
+    }
+
     #[test]
     fn test_issue_396() {
         let mut ws = VirtualWorkspace::new();

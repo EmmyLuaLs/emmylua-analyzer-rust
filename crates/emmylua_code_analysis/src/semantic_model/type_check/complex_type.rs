@@ -246,6 +246,16 @@ pub(super) fn applicable_index_infos(
     for info in infos {
         match check_general_type_compact(context, key_type, &info.key_type) {
             Ok(()) => applicable.push(info),
+            // `[integer]` signatures accept a `number` key: numeric-for
+            // variables resolve to `number` when bounds are not literal
+            // integers, and Lua itself permits any number key on a table.
+            Err(err)
+                if err.is_type_not_match()
+                    && matches!(key_type, LuaType::Number)
+                    && matches!(info.key_type, LuaType::Integer) =>
+            {
+                applicable.push(info)
+            }
             Err(err) if err.is_type_not_match() => {}
             Err(err) => return Err(err),
         }

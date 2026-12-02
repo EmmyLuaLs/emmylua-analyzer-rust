@@ -1482,6 +1482,63 @@ mod tests {
         ));
     }
 
+    /// `---@cast x -T` removes `T` from a union alias used by the parameter.
+    #[test]
+    fn test_cast_removes_alias_union_member() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+            ---@class bint
+            local bint = {}
+            ---@alias bnum number | bint
+
+            ---@param y bnum
+            ---@return number
+            local function parity(y)
+                if getmetatable(y) == bint then
+                    return 1
+                end
+                ---@cast y -bint
+                return y % 2
+            end
+            "#
+        ));
+    }
+
+    /// A local capturing a method keeps the declared signature, so its return
+    /// type still matches a `bint` return.
+    #[test]
+    fn test_method_alias_keeps_signature() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ReturnTypeMismatch,
+            r#"
+            ---@class bint
+            local bint = {}
+            ---@alias bnum number | bint
+
+            ---@param x any
+            ---@return bint
+            function bint.new(x)
+                if getmetatable(x) == bint then
+                    return x
+                end
+                return x
+            end
+
+            local bint_new = bint.new
+
+            ---@param x any
+            ---@return bint
+            local function wrap(x)
+                x = bint_new(x)
+                return x
+            end
+            "#
+        ));
+    }
+
     #[test]
     fn test_recursive_alias_field_return_before_class() {
         let mut ws = VirtualWorkspace::new();

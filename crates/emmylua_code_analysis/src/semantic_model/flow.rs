@@ -2343,7 +2343,9 @@ fn finish_decl_frames(
                         }
                         match op {
                             CastOp::Replace(_) => *ty = LuaType::Unknown,
-                            CastOp::Remove(removed) => *ty = remove_type(ty.clone(), removed),
+                            CastOp::Remove(removed) => {
+                                *ty = cast_remove_type(model, ty.clone(), removed)
+                            }
                             CastOp::Add(_) => {}
                         }
                     }
@@ -3191,7 +3193,7 @@ fn finalize(model: &SemanticModel, mut base: LuaType, path: &PathState) -> LuaTy
     for cast in path.casts.iter().rev() {
         match cast {
             CastOp::Add(ty) => base = merge_types(base, ty.clone()),
-            CastOp::Remove(ty) => base = remove_type(base, ty),
+            CastOp::Remove(ty) => base = cast_remove_type(model, base, ty),
             CastOp::Replace(ty) => base = ty.clone(),
         }
     }
@@ -5896,6 +5898,19 @@ fn type_is_removed_by(component: &LuaType, removed: &LuaType) -> bool {
             LuaType::Boolean
         )
     )
+}
+
+/// Remove a type from `ty`, expanding a Ref that hides the union containing
+/// `removed` (`---@alias bnum number | bint` then `---@cast x -bint`): a Ref is
+/// opaque to component filtering, so `-T` would otherwise remove nothing.
+fn cast_remove_type(model: &SemanticModel, ty: LuaType, removed: &LuaType) -> LuaType {
+    let ty = match &ty {
+        LuaType::Ref(_) => crate::semantic_model::type_eval::expand_alias_head(model, &ty)
+            .filter(|expanded| matches!(expanded, LuaType::Union(_)))
+            .unwrap_or(ty),
+        _ => ty,
+    };
+    remove_type(ty, removed)
 }
 
 /// Remove the specified components from a type (when `removed` is a union, remove all its components).

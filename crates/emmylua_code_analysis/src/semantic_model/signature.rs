@@ -275,6 +275,15 @@ impl<'db> SemanticModel<'db> {
             .filter_map(
                 |info| match self.type_check_cached(key_type, &info.key_type, false) {
                     Some(true) => Some(Ok(info)),
+                    // `[integer]` signatures accept a `number` key: numeric-for
+                    // variables resolve to `number` when bounds are not literal
+                    // integers, and Lua itself permits any number key on a table.
+                    Some(false)
+                        if matches!(key_type, LuaType::Number)
+                            && matches!(info.key_type, LuaType::Integer) =>
+                    {
+                        Some(Ok(info))
+                    }
                     Some(false) => None,
                     None => Some(Err(if self.cache.borrow().evaluation_exhausted {
                         TypeCheckFailReason::TooComplex

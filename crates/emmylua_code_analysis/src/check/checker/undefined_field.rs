@@ -272,6 +272,13 @@ fn is_valid_member(
             if is_unknown_key(&key_ty) || matches!(index_key, LuaIndexKey::Expr(_)) {
                 return true;
             }
+            // Index signatures on object literals: `{ [integer]: T }`.
+            if semantic_model
+                .applicable_index_infos(prefix_ty, &key_ty)
+                .is_ok_and(|infos| !infos.is_empty())
+            {
+                return true;
+            }
             if let Some(key) = static_member_key(semantic_model, index_key) {
                 return semantic_model.member_info(prefix_ty, &key).is_some();
             }

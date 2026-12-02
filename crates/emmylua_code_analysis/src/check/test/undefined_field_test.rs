@@ -1382,3 +1382,61 @@ fn enum_runtime_cross_file_dynamic_and_conditional_keys() {
         eq(false)
     );
 }
+
+#[googletest::gtest]
+fn integer_index_signature_on_inline_table_and_alias() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    use googletest::prelude::*;
+    let mut ws = VirtualWorkspace::new();
+    assert_that!(
+        ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            r#"
+        ---@param cell { [integer]: integer }
+        local function read(cell)
+            return cell[1] + cell[2]
+        end
+    "#
+        ),
+        eq(true)
+    );
+    let mut ws = VirtualWorkspace::new();
+    assert_that!(
+        ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            r#"
+        ---@alias CellMap { [integer]: integer }
+
+        ---@param cell CellMap
+        local function read(cell)
+            return cell[1] + cell[2]
+        end
+    "#
+        ),
+        eq(true)
+    );
+}
+
+#[googletest::gtest]
+fn number_key_hits_integer_index_signature() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    use googletest::prelude::*;
+    let mut ws = VirtualWorkspace::new();
+    assert_that!(
+        ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            r#"
+        ---@param cell { [integer]: integer }
+        ---@param size number
+        local function sum(cell, size)
+            local total = 0
+            for i = size, 1, -1 do
+                total = total + cell[i]
+            end
+            return total
+        end
+    "#
+        ),
+        eq(true)
+    );
+}

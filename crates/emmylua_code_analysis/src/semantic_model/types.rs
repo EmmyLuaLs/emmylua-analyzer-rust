@@ -274,6 +274,14 @@ impl<'db> SemanticModel<'db> {
                     flow::type_of_expr_with_cast(self, value_syntax, flow::ExprCastMode::AsOnly)
                 };
                 if !matches!(ty, LuaType::Unknown) {
+                    // A local capturing a method (`local new = bint.new`) only sees the
+                    // broad `Function` projection of the member; project the declared
+                    // signature so calls through the alias keep param/return inference.
+                    if matches!(ty, LuaType::Function)
+                        && let Some(fun) = self.member_value_signature(value_syntax)
+                    {
+                        return Some(LuaType::DocFunction(Rc::new(fun)));
+                    }
                     // Multi-return assignment slot: the `b` in `local a, b = f()` takes f()'s 2nd return.
                     // When a single-return function has no second slot, extra assignment targets stay Any (undeclared missing values),
                     // rather than repeating the whole single return type for later variables.
@@ -290,6 +298,34 @@ impl<'db> SemanticModel<'db> {
             }
         }
         self.analysis().decl_type_lua(self.file_id(), decl.clone())
+    }
+
+    /// Signature of a member accessed as a value (`t.f`), for declarations whose
+    /// initializer is such an access. Standard-library members keep the broad
+    /// `Function` projection that their overload checks rely on.
+    fn member_value_signature(&self, value_syntax: LuaSyntaxId) -> Option<LuaFunctionType> {
+        let tree = self.syntax_tree()?;
+        let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+        let index_expr = LuaIndexExpr::cast(node)?;
+        let prefix = index_expr.get_prefix_expr()?;
+        let key = match index_expr.get_index_key()? {
+            emmylua_parser::LuaIndexKey::Name(name) => {
+                LuaMemberKey::Name(name.get_name_text().into())
+            }
+            emmylua_parser::LuaIndexKey::String(string) => {
+                LuaMemberKey::Name(string.get_value().into())
+            }
+            _ => return None,
+        };
+        let prefix_ty = self.type_of_expr(prefix.get_syntax_id());
+        let info = self.member_info(&prefix_ty, &key)?;
+        let (member_id, file_id) = (info.id?, info.file_id?);
+        if self.is_std_file(file_id) {
+            return None;
+        }
+        let facts = self.file_facts_of(file_id)?;
+        let member = facts.member_by_id(&member_id)?;
+        self.type_of_signature_in_file(file_id, member.value_syntax?)
     }
 
     /// Type of a declaration carrying a type annotation (`---@type` on the decl, or
