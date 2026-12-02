@@ -217,7 +217,7 @@ fn assignment_closure(
 
 /// Closure enclosing the read when the read at `offset` sees `decl` as an upvalue
 /// (declared in an enclosing closure), `None` otherwise.
-fn upvalue_read_closure(
+pub(crate) fn upvalue_read_closure(
     model: &SemanticModel,
     decl: &SemanticId,
     offset: TextSize,

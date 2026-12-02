@@ -1,6 +1,8 @@
 //! # unnecessary_if —— if conditions that are always truthy / always falsy
 
-use emmylua_parser::{LuaAstNode, LuaIfStat};
+use std::collections::HashSet;
+
+use emmylua_parser::{LuaAstNode, LuaExpr, LuaIfStat};
 
 use crate::DiagnosticCode;
 use crate::semantic_model::SemanticModel;
@@ -33,20 +35,88 @@ impl Checker for UnnecessaryIfChecker {
 fn check_condition(
     context: &mut CheckContext<'_>,
     semantic_model: &SemanticModel<'_>,
-    condition: &emmylua_parser::LuaExpr,
+    condition: &LuaExpr,
 ) {
     let expr_type = semantic_model.type_of_expr(condition.get_syntax_id());
-    if expr_type.is_always_truthy() {
+    let always_truthy = expr_type.is_always_truthy();
+    if !always_truthy && !expr_type.is_always_falsy() {
+        return;
+    }
+    if loop_write_reaches(semantic_model, condition)
+        || upvalue_written_in_function(semantic_model, condition)
+    {
+        return;
+    }
+    if always_truthy {
         context.add_diagnostic(
             DiagnosticCode::UnnecessaryIf,
             condition.get_range(),
             t!("Unnecessary `if` statement: this condition is always truthy"),
         );
-    } else if expr_type.is_always_falsy() {
+    } else {
         context.add_diagnostic(
             DiagnosticCode::UnnecessaryIf,
             condition.get_range(),
             t!("Impossible `if` statement: this condition is always falsy"),
         );
     }
+}
+
+/// An upvalue read inside a function also sees writes made by earlier calls of
+/// that function. The backward trace only models the current call, so a local
+/// written after the read can still read as its constant initializer and get
+/// flagged. Skip the verdict when such a write sits in the reading function.
+fn upvalue_written_in_function(model: &SemanticModel<'_>, condition: &LuaExpr) -> bool {
+    let LuaExpr::NameExpr(name_expr) = condition else {
+        return false;
+    };
+    let Some(decl) = model.resolve_name(name_expr.get_position()) else {
+        return false;
+    };
+    let Some(tree) = model.flow_tree() else {
+        return false;
+    };
+    // `None` for a read owned by the same closure: locals and parameters are
+    // re-created on every call, so their writes cannot reach a later call.
+    let Some(read_closure) =
+        crate::semantic_model::flow::upvalue_read_closure(model, &decl, condition.get_position())
+    else {
+        return false;
+    };
+    let range = read_closure.get_range();
+    // Only writes after the read: a write before it is already in the traced
+    // type, and suppressing those would hide genuine constant conditions.
+    tree.decl_assignments_from(&decl, condition.get_range().end())
+        .first()
+        .is_some_and(|(position, _)| range.contains(*position))
+}
+
+/// Value inference ignores loop-carried paths, so a local written inside a loop
+/// still reads as its pre-loop value. Skip the hint when such a write reaches the
+/// condition, otherwise an unknown-bound loop reports a false always-truthy check.
+fn loop_write_reaches(model: &SemanticModel<'_>, condition: &LuaExpr) -> bool {
+    let LuaExpr::NameExpr(name_expr) = condition else {
+        return false;
+    };
+    let Some(decl) = model.resolve_name(name_expr.get_position()) else {
+        return false;
+    };
+    let Some(tree) = model.flow_tree() else {
+        return false;
+    };
+    let Some(owner_syntax) = model
+        .file_facts()
+        .and_then(|facts| facts.decl_by_id(&decl))
+        .and_then(|decl_info| decl_info.owner_syntax)
+    else {
+        return false;
+    };
+    let Some(read) = tree.get_flow_id_at(condition.get_position()) else {
+        return false;
+    };
+    let Some(initializer) = tree.decl_position_flow(owner_syntax.get_range().start()) else {
+        return false;
+    };
+    let writes: HashSet<_> = tree.decl_assignment_flows(&decl).collect();
+    !writes.is_empty() && tree.has_reaching_write(read, initializer, |flow| writes.contains(&flow))
 }
