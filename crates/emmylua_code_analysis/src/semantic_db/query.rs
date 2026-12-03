@@ -2033,18 +2033,7 @@ fn push_decl_annotation_owner_ids(
     decl: &Decl,
     out: &mut Vec<OwnerId>,
 ) {
-    let type_syntax = decl.doc_type_syntax.or_else(|| {
-        if !matches!(decl.kind, DeclKind::Param) {
-            return None;
-        }
-        let (signature, _) = facts.signature_and_param_index_of_decl(decl)?;
-        let docs = signature.docs.as_ref()?;
-        docs.param_types
-            .iter()
-            .find(|(name, _)| name == &decl.name)
-            .map(|(_, type_syntax)| *type_syntax)
-    });
-    let Some(type_syntax) = type_syntax else {
+    let Some(type_syntax) = decl_annotation_type_syntax(facts, decl) else {
         return;
     };
     let shell = lower_doc_type(db, facts.file_id, type_syntax, &[]);
@@ -2071,6 +2060,49 @@ fn push_decl_annotation_owner_ids(
     if let [owner] = owners.as_slice() {
         push_unique_owner_id(out, owner.clone());
     }
+}
+
+/// Annotation type syntax of a declaration: its own `---@type`, or the matching
+/// `---@param` for a parameter.
+fn decl_annotation_type_syntax(facts: &FileFacts, decl: &Decl) -> Option<LuaSyntaxId> {
+    decl.doc_type_syntax.or_else(|| {
+        if !matches!(decl.kind, DeclKind::Param) {
+            return None;
+        }
+        let (signature, _) = facts.signature_and_param_index_of_decl(decl)?;
+        let docs = signature.docs.as_ref()?;
+        docs.param_types
+            .iter()
+            .find(|(name, _)| name == &decl.name)
+            .map(|(_, type_syntax)| *type_syntax)
+    })
+}
+
+/// Named types in a declaration's annotation that do not resolve yet. A consumer
+/// indexed before the type is declared keeps a stale negative otherwise: its
+/// receiver has no owner surface, so nothing records that a later `---@class`
+/// could change how `local a ---@type A; a.x` resolves.
+pub(crate) fn decl_annotation_missing_type_names(
+    db: &SemanticDatabase,
+    facts: &FileFacts,
+    decl: &Decl,
+) -> Vec<SmolStr> {
+    let Some(type_syntax) = decl_annotation_type_syntax(facts, decl) else {
+        return Vec::new();
+    };
+    let shell = lower_doc_type(db, facts.file_id, type_syntax, &[]);
+    shell
+        .candidates
+        .iter()
+        .filter_map(|candidate| match candidate {
+            TypeCandidate::Named(name)
+                if resolve_type_def(db, facts.file_id, name.clone()).is_none() =>
+            {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// First non-runtime member of a named type in the receiver's owner set.
@@ -2107,9 +2139,10 @@ fn typed_member_of_receiver(
 /// type, not on the receiver path.
 ///
 /// `shortcut:` each hop re-types its member, so a hop whose type comes from a
-/// runtime initializer can re-enter type evaluation; cycles are cut by the visited
-/// set, not by depth. Upgrade to a path-level fixed point if a runtime-typed chain
-/// (not `@field`-typed) ever loops the semantic layer.
+/// runtime initializer can re-enter type evaluation. The walk itself is bounded by
+/// the receiver path length, and a repeated member name (`n.next.next`) is a
+/// legitimate hop, not a cycle. Upgrade to a path-level fixed point if a
+/// runtime-typed chain (not `@field`-typed) ever loops the semantic layer.
 fn typed_member_of_chained_receiver(
     db: &SemanticDatabase,
     facts: &FileFacts,
@@ -2150,7 +2183,6 @@ fn chained_receiver_walk(
     let root_owners = resolve_owner_set(db, receiver.root.clone());
     let mut shell = None;
     let mut first = true;
-    let mut visited: Vec<SemanticId> = Vec::new();
     let mut keys = receiver
         .keys
         .iter()
@@ -2183,10 +2215,6 @@ fn chained_receiver_walk(
         let Some(member) = member else {
             return (None, deps);
         };
-        if visited.contains(&member) {
-            return (None, deps);
-        }
-        visited.push(member.clone());
         if keys.peek().is_none() {
             return (Some(member), deps);
         }

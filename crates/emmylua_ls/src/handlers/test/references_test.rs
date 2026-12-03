@@ -667,4 +667,72 @@ mod tests {
         lines.sort();
         verify_eq!(lines, vec![7, 8])
     }
+
+    // A repeated member name along one chain (`w.parent.parent`) is a legitimate
+    // hop, not a cycle: the per-chain key set is finite.
+    #[gtest]
+    fn test_repeated_member_references_along_chained_receiver() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+            ---@class Wrapper
+            ---@field parent Wrapper
+            local Wrapper = {}
+
+            function Wrapper:ti<??>tle()
+            end
+
+            ---@type Wrapper
+            local w
+            w.parent.parent:title()
+        "#,
+            vec![],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 5,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 10,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
+    // The consumer file is indexed before `A` exists. Without the type-name
+    // dependency on the failed `---@type` resolution, its `a.x` result would stay
+    // a stale negative and the field declaration would find no reference.
+    #[gtest]
+    fn test_field_references_refresh_after_late_type_declaration() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "use.lua",
+            r#"
+            ---@type A
+            local a
+            a.x = 1
+        "#,
+        );
+
+        let (def_content, position) = check!(ProviderVirtualWorkspace::handle_file_content(
+            r#"
+            ---@class A
+            ---@field x<??> integer
+            local A = {}
+        "#,
+        ));
+        let def_file = ws.def(&def_content);
+
+        let result = references(&ws.analysis, def_file, position, true)
+            .ok_or("failed to get references")
+            .or_fail()?;
+        let mut lines = result
+            .iter()
+            .map(|location| location.range.start.line)
+            .collect::<Vec<_>>();
+        lines.sort();
+        verify_eq!(lines, vec![2, 3])
+    }
 }

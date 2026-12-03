@@ -12,8 +12,9 @@ use crate::semantic_db::def::{
     DeclKind, DependencyKey, FileDependencies, LuaMemberKey, OwnerId, SemanticId,
 };
 use crate::semantic_db::query::{
-    chained_receiver_dependencies, file_matches_workspace_id, member_path_key, module_file_from,
-    resolve_member_id, resolve_name, resolve_owner_ids, resolve_type_def,
+    chained_receiver_dependencies, decl_annotation_missing_type_names, file_matches_workspace_id,
+    member_path_key, module_file_from, resolve_member_id, resolve_name, resolve_owner_ids,
+    resolve_type_def,
 };
 use crate::{FileFacts, FileId, WorkspaceId};
 
@@ -234,6 +235,18 @@ fn insert_member_owner_dependencies(
     }
     if !saw_type_owner && let SemanticId::Name(name) = owner {
         deps.insert(DependencyKey::TypeName(SmolStr::new(name.as_str())));
+    }
+    // A `local a ---@type A` receiver whose annotation does not resolve yet: a
+    // later declaration of `A` must refresh this file, or the negative
+    // `a.x` result stays stale. The resolved path is covered by the type owner
+    // above; only the failure path needs the name dependency.
+    if let SemanticId::Decl(key) = owner
+        && let Some(facts) = db.file_facts_of(key.file_id)
+        && let Some(decl) = facts.decl_by_id(owner)
+    {
+        for name in decl_annotation_missing_type_names(db, facts, decl) {
+            deps.insert(DependencyKey::TypeName(name));
+        }
     }
 }
 
