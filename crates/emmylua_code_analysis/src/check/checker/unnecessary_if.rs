@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use emmylua_parser::{LuaAstNode, LuaExpr, LuaIfStat};
 
-use crate::semantic_model::SemanticModel;
+use crate::semantic_model::{SemanticModel, flow};
 use crate::{DiagnosticCode, LuaType};
 
 use super::{CheckContext, Checker};
@@ -83,14 +83,13 @@ fn upvalue_written_in_function(
     };
     // `None` for a read owned by the same closure: locals and parameters are
     // re-created on every call, so their writes cannot reach a later call.
-    let Some(read_closure) =
-        crate::semantic_model::flow::upvalue_read_closure(model, &decl, condition.get_position())
+    let Some(read_closure) = flow::upvalue_read_closure(model, &decl, condition.get_position())
     else {
         return false;
     };
     // Only writes after the read: a write before it is already in the traced
     // type, and suppressing those would hide genuine constant conditions.
-    crate::semantic_model::flow::later_write_breaks_constant(
+    flow::later_write_breaks_constant(
         model,
         &tree,
         &decl,
