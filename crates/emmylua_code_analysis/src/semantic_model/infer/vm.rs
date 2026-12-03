@@ -1100,6 +1100,21 @@ impl<'a> InferVm<'a> {
         {
             owner.ty = constraint;
         }
+        // `---@alias Ints integer[]`: index an array alias like a direct `T[]` so
+        // `strict.array_index` and element lookup agree with the spelled-out type.
+        if matches!(owner.ty, LuaType::Ref(_) | LuaType::Def(_))
+            && let Some(LuaType::Array(array)) = expand_alias_head(self.model, &owner.ty)
+        {
+            if let LuaMemberKey::Integer(_) = key {
+                let base = array.get_base().clone();
+                return Value::plain(if self.model.strict_array_index() {
+                    LuaType::from_vec(vec![base, LuaType::Nil])
+                } else {
+                    base
+                });
+            }
+            owner.ty = LuaType::Array(array);
+        }
         // Candidate owner identities: table identity (TableConst synthetic (file, range))
         // is preferred for nested-table field ownership; then the declaration owner
         // (`local t = {}; t.a = 5` members belong to the Decl).

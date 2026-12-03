@@ -9,7 +9,7 @@ mod test {
     use tokio_util::sync::CancellationToken;
 
     use crate::check::test::{check_source, check_source_with_emmyrc};
-    use crate::{DiagnosticCode, Emmyrc, LuaType, VirtualWorkspace};
+    use crate::{DiagnosticCode, Emmyrc, LuaType, VirtualWorkspace, WorkspaceFolder};
 
     // 普通联合参数接受其中的具体类型, 保留返回信息并拒绝不属于联合的实参.
     #[test]
@@ -4733,6 +4733,108 @@ mod test {
         assert_eq!(
             &source[u32::from(range.start()) as usize..u32::from(range.end()) as usize],
             "delay"
+        );
+    }
+
+    // Overloads still apply after a member function is captured into a local.
+    #[test]
+    fn test_captured_member_overloads_remain_available() {
+        for (call, expected) in [
+            ("f('message')", 0),
+            ("f(1)", 0),
+            ("f(true)", 1),
+            ("M.trace('message')", 0),
+            ("M.trace(true)", 1),
+        ] {
+            let diagnostics = check_source(&format!(
+                r#"
+                ---@class M
+                local M = {{}}
+                ---@overload fun(message: string): string
+                ---@param count integer
+                ---@return string
+                function M.trace(count) return '' end
+                local f = M.trace
+                {call}
+                "#,
+            ));
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.code == DiagnosticCode::ParamTypeMismatch)
+                    .count(),
+                expected,
+                "{call}: {diagnostics:#?}"
+            );
+        }
+    }
+
+    // Overloads still apply after a library-declared member function is captured.
+    #[test]
+    fn test_library_captured_member_overloads_remain_available() {
+        for (call, expected) in [("f('message')", 0), ("f(1)", 0), ("f(true)", 1)] {
+            let mut ws = VirtualWorkspace::new();
+            ws.analysis.add_library_workspace(&WorkspaceFolder::new(
+                ws.virtual_url_generator.new_path("lib"),
+                true,
+            ));
+            ws.def_file(
+                "lib/shared.lua",
+                r#"
+                ---@class Shared
+                local Shared = {}
+                ---@overload fun(message: string): string
+                ---@param count integer
+                ---@return string
+                function Shared.send(count) return '' end
+                return Shared
+                "#,
+            );
+            let main = ws.def_file(
+                "main.lua",
+                &format!(
+                    r#"
+                    local Shared ---@type Shared
+                    local f = Shared.send
+                    {call}
+                    "#
+                ),
+            );
+            let diagnostics = ws
+                .analysis
+                .diagnose_file(main, CancellationToken::new())
+                .unwrap();
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .filter(|diagnostic| matches!(&diagnostic.code,
+                        Some(NumberOrString::String(code)) if code == "param-type-mismatch"))
+                    .count(),
+                expected,
+                "{call}: {diagnostics:#?}"
+            );
+        }
+    }
+
+    // A closure held in a plain field is checked against its own params after capture.
+    #[test]
+    fn test_captured_plain_field_closure_still_checked() {
+        let diagnostics = check_source(
+            r#"
+            ---@param text string
+            local function take(text) end
+            local t = { cb = take }
+            local f = t.cb
+            f(1)
+            "#,
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == DiagnosticCode::ParamTypeMismatch)
+                .count(),
+            1,
+            "{diagnostics:#?}"
         );
     }
 }

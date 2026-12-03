@@ -1913,6 +1913,43 @@ fn test_operator_len() {
 }
 
 #[test]
+fn test_member_function_capture_keeps_multi_return_slot() {
+    let env = model_of(
+        "---@class T
+local t = {}
+---@return integer
+---@return string
+function t.f() end
+local a, b = t.f",
+    );
+    let model = env.model();
+    let a = model.type_of_decl(&decl_of(&model, "a")).expect("a");
+    let b = model.type_of_decl(&decl_of(&model, "b")).expect("b");
+    // Slot 0 is the captured function; slot 1 must not repeat it as the function type.
+    assert!(matches!(a, LuaType::DocFunction(_)), "a = {a:?}");
+    assert_eq!(b, LuaType::Any, "b should follow the multi-return slot path");
+}
+
+#[test]
+fn test_alias_array_index_matches_direct_array() {
+    let env = model_of(
+        "---@alias Ints integer[]
+local direct ---@type integer[]
+local alias ---@type Ints
+local a = direct[1]
+local b = alias[1]",
+    );
+    let model = env.model();
+    let a = model.type_of_decl(&decl_of(&model, "a")).expect("direct");
+    let b = model.type_of_decl(&decl_of(&model, "b")).expect("alias");
+    assert_eq!(a, b, "Ints and integer[] must index to the same type");
+    assert!(
+        a.is_nullable(),
+        "element should be integer? under strict.array_index: {a:?}"
+    );
+}
+
+#[test]
 fn expression_casts_use_the_current_file() {
     let mut ws = VirtualWorkspace::new();
     let plain = ws.def_file(

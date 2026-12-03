@@ -900,32 +900,44 @@ impl<'db> SemanticModel<'db> {
             && let Some(facts) = self.file_facts_of(key.file_id)
             && let Some(decl) = facts.decl_by_id(&owner)
             && let Some(original) = decl.value_expr_syntax
-            && let Some(signature) = facts.signature_by_closure(original)
-            && signature
-                .docs
-                .as_ref()
-                .is_some_and(|docs| !docs.overloads.is_empty())
         {
-            let vm = infer::vm::InferVm::new(self, &[]);
-            if let Some(projection) = vm.signature_projection(key.file_id, signature) {
-                let mut candidates = projection.overloads;
-                // Keep the value's richer projection if the original main is present.
-                // A replacement does not cover a main on another live path.
-                if !self
-                    .type_of_signature_in_file(key.file_id, original)
-                    .is_some_and(|main| out.contains(&main))
-                {
-                    candidates.extend(projection.main);
-                }
-                for candidate in flow::original_decl_signatures_at(
-                    self,
-                    &owner,
-                    original,
-                    name_expr.get_position(),
-                    candidates,
-                ) {
-                    if !out.contains(&candidate) {
-                        out.push(candidate);
+            // A local bound directly to a closure owns a signature; a local bound to a
+            // member access (`local f = Foo.m`) does not, so resolve the member's
+            // closure and keep its `---@overload` rows at the call site.
+            let signature_at = facts
+                .signature_by_closure(original)
+                .map(|_| (key.file_id, original))
+                .or_else(|| self.member_value_signature_location(original));
+            if let Some((signature_file, signature_syntax)) = signature_at
+                && let Some(signature) = self
+                    .file_facts_of(signature_file)
+                    .and_then(|facts| facts.signature_by_closure(signature_syntax))
+                && signature
+                    .docs
+                    .as_ref()
+                    .is_some_and(|docs| !docs.overloads.is_empty())
+            {
+                let vm = infer::vm::InferVm::new(self, &[]);
+                if let Some(projection) = vm.signature_projection(signature_file, signature) {
+                    let mut candidates = projection.overloads;
+                    // Keep the value's richer projection if the original main is present.
+                    // A replacement does not cover a main on another live path.
+                    if !self
+                        .type_of_signature_in_file(signature_file, signature_syntax)
+                        .is_some_and(|main| out.contains(&main))
+                    {
+                        candidates.extend(projection.main);
+                    }
+                    for candidate in flow::original_decl_signatures_at(
+                        self,
+                        &owner,
+                        original,
+                        name_expr.get_position(),
+                        candidates,
+                    ) {
+                        if !out.contains(&candidate) {
+                            out.push(candidate);
+                        }
                     }
                 }
             }

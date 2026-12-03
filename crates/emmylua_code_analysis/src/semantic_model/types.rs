@@ -277,7 +277,10 @@ impl<'db> SemanticModel<'db> {
                     // A local capturing a method (`local new = bint.new`) only sees the
                     // broad `Function` projection of the member; project the declared
                     // signature so calls through the alias keep param/return inference.
+                    // Only slot 0 is the value itself: `local a, b = t.f` must keep
+                    // `b` on the multi-return slot path below, not the function type.
                     if matches!(ty, LuaType::Function)
+                        && decl.multi_return_index.unwrap_or(0) == 0
                         && let Some(fun) = self.member_value_signature(value_syntax)
                     {
                         return Some(LuaType::DocFunction(Rc::new(fun)));
@@ -300,10 +303,12 @@ impl<'db> SemanticModel<'db> {
         self.analysis().decl_type_lua(self.file_id(), decl.clone())
     }
 
-    /// Signature of a member accessed as a value (`t.f`), for declarations whose
-    /// initializer is such an access. Standard-library members keep the broad
-    /// `Function` projection that their overload checks rely on.
-    fn member_value_signature(&self, value_syntax: LuaSyntaxId) -> Option<LuaFunctionType> {
+    /// Declaring file and closure syntax of a member accessed as a value (`t.f`).
+    /// Shared by the declaration type projection and the call-site overload top-up.
+    pub(crate) fn member_value_signature_location(
+        &self,
+        value_syntax: LuaSyntaxId,
+    ) -> Option<(FileId, LuaSyntaxId)> {
         let tree = self.syntax_tree()?;
         let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
         let index_expr = LuaIndexExpr::cast(node)?;
@@ -320,12 +325,20 @@ impl<'db> SemanticModel<'db> {
         let prefix_ty = self.type_of_expr(prefix.get_syntax_id());
         let info = self.member_info(&prefix_ty, &key)?;
         let (member_id, file_id) = (info.id?, info.file_id?);
+        let facts = self.file_facts_of(file_id)?;
+        let member = facts.member_by_id(&member_id)?;
+        Some((file_id, member.value_syntax?))
+    }
+
+    /// Signature of a member accessed as a value (`t.f`), for declarations whose
+    /// initializer is such an access. Standard-library members keep the broad
+    /// `Function` projection that their overload checks rely on.
+    fn member_value_signature(&self, value_syntax: LuaSyntaxId) -> Option<LuaFunctionType> {
+        let (file_id, closure_syntax) = self.member_value_signature_location(value_syntax)?;
         if self.is_std_file(file_id) {
             return None;
         }
-        let facts = self.file_facts_of(file_id)?;
-        let member = facts.member_by_id(&member_id)?;
-        self.type_of_signature_in_file(file_id, member.value_syntax?)
+        self.type_of_signature_in_file(file_id, closure_syntax)
     }
 
     /// Type of a declaration carrying a type annotation (`---@type` on the decl, or
