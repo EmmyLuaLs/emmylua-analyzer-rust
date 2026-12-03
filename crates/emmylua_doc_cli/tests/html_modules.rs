@@ -180,3 +180,121 @@ fn html_renders_module_members_for_class_export() {
         "missing foo description:\n{methods}"
     );
 }
+
+const SAME_NAMED_CLASS_SOURCE: &str = r#"---@meta
+
+---@class table
+---@field tarantool_extra fun(): string
+
+local m = {}
+
+---@return table
+function m.copy() end
+
+return m
+"#;
+
+const SAME_NAMED_CLASS_EXPORT_SOURCE: &str = r#"---@meta
+
+---@class table
+---@field tarantool_extra fun(): string
+local m = {}
+
+---@return table
+function m.copy() end
+
+return m
+"#;
+
+fn html_member_ids(html: &str) -> Vec<String> {
+    html.split("id=\"")
+        .skip(1)
+        .filter_map(|part| part.split('"').next())
+        .filter(|id| id.starts_with("table."))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn html_module_page_includes_same_named_class_members() {
+    let out = common::generate_fixture_files_with_format(
+        "html_modules_same_named_class",
+        &[("table.lua", SAME_NAMED_CLASS_SOURCE)],
+        emmylua_doc_cli::Format::Html,
+    );
+    let module_html =
+        std::fs::read_to_string(out.join("module").join("table.html")).expect("read module page");
+    let class_html =
+        std::fs::read_to_string(out.join("class").join("table.html")).expect("read class page");
+
+    assert!(
+        module_html.contains("table.copy"),
+        "runtime member missing:\n{module_html}"
+    );
+    let class_ids = html_member_ids(&class_html);
+    assert!(!class_ids.is_empty(), "class page has no table members");
+    for id in class_ids {
+        assert!(
+            module_html.contains(&format!("id=\"{id}\"")),
+            "module page is missing class member {id}:\n{module_html}"
+        );
+    }
+}
+
+#[test]
+fn html_module_page_ignores_same_named_class_from_another_file() {
+    let out = common::generate_fixture_files_with_format(
+        "html_modules_foreign_same_named_class",
+        &[
+            (
+                "table.lua",
+                r#"---@meta
+
+local m = {}
+
+---@return table
+function m.copy() end
+
+return m
+"#,
+            ),
+            (
+                "extra.lua",
+                r#"---@class table
+---@field foreign_field string
+"#,
+            ),
+        ],
+        emmylua_doc_cli::Format::Html,
+    );
+    let module_html =
+        std::fs::read_to_string(out.join("module").join("table.html")).expect("read module page");
+
+    assert!(
+        module_html.contains("table.copy"),
+        "runtime member missing:\n{module_html}"
+    );
+    assert!(
+        !module_html.contains("foreign_field"),
+        "foreign same-named class member leaked into the module page:\n{module_html}"
+    );
+}
+
+#[test]
+fn html_module_page_dedupes_class_members_when_export_type_is_class() {
+    let out = common::generate_fixture_files_with_format(
+        "html_modules_same_named_class_export",
+        &[("table.lua", SAME_NAMED_CLASS_EXPORT_SOURCE)],
+        emmylua_doc_cli::Format::Html,
+    );
+    let module_html =
+        std::fs::read_to_string(out.join("module").join("table.html")).expect("read module page");
+
+    for id in ["table.tarantool_extra", "table.copy"] {
+        assert_eq!(
+            module_html.matches(&format!("id=\"{id}\"")).count(),
+            1,
+            "member {id} must appear exactly once:\n{module_html}"
+        );
+    }
+}

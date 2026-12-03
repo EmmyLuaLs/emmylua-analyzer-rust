@@ -210,6 +210,7 @@ pub struct DocModel {
     pub modules: Vec<DocModule>,
     pub globals: Vec<DocGlobal>,
     types_by_key: HashMap<DocTypeKey, usize>,
+    classes_by_full_name: HashMap<String, Vec<usize>>,
     module_name_by_file: HashMap<FileId, String>,
     members_by_owner: HashMap<SemanticId, Vec<DocMember>>,
 }
@@ -478,8 +479,15 @@ impl DocModel {
             types.push(doc);
         }
         types.sort_by(|a, b| a.full_name.cmp(&b.full_name));
+        let mut classes_by_full_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, doc) in types.iter().enumerate() {
             types_by_key.insert(doc.key.clone(), idx);
+            if doc.kind == DocTypeKind::Class {
+                classes_by_full_name
+                    .entry(doc.full_name.clone())
+                    .or_default()
+                    .push(idx);
+            }
         }
 
         // Finalize globals.
@@ -581,6 +589,7 @@ impl DocModel {
             modules,
             globals,
             types_by_key,
+            classes_by_full_name,
             module_name_by_file,
             members_by_owner,
         }
@@ -659,7 +668,23 @@ impl DocModel {
             .map(|owner| self.members_of_owner(owner))
             .unwrap_or_default();
         members.extend(self.members_of_type(&module.export_type));
+        // A module table may also be documented as a same-named workspace class
+        // declared in the same file (e.g. `---@class table` extending the stdlib).
+        // `DocType::members` already contains the merged stdlib + workspace members,
+        // so append that projection to keep the module page consistent with the class page.
+        if let Some(doc_type) = self.class_for_module(module) {
+            members.extend(doc_type.members.iter().cloned());
+        }
         dedupe_members(members)
+    }
+
+    fn class_for_module(&self, module: &DocModule) -> Option<&DocType> {
+        let module_path = module.path.as_ref()?;
+        self.classes_by_full_name
+            .get(&module.name)?
+            .iter()
+            .map(|idx| &self.types[*idx])
+            .find(|ty| ty.locations.iter().any(|loc| &loc.file == module_path))
     }
 
     /// Members of a global table: runtime members (`function global_table.foo`)
