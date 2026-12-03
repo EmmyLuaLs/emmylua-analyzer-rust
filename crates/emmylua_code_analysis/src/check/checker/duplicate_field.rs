@@ -8,10 +8,11 @@ use std::collections::HashMap;
 use emmylua_parser::{
     LuaAssignStat, LuaAstNode, LuaClosureExpr, LuaSyntaxId, LuaSyntaxNode, LuaVarExpr,
 };
+use smol_str::SmolStr;
 
 use crate::DiagnosticCode;
 use crate::FileId;
-use crate::semantic_db::def::{Member, SemanticId};
+use crate::semantic_db::def::{Member, SemanticId, TypeDefKind};
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::render::humanize_type;
 use crate::semantic_model::type_eval::expand_alias_branches;
@@ -36,6 +37,7 @@ impl Checker for DuplicateFieldChecker {
             let root = tree.get_red_root();
             check_cross_file_member_assign(context, semantic_model, &root);
         }
+        check_cross_file_fields(context, semantic_model, facts);
 
         let mut by_owner: HashMap<
             (&SemanticId, &[LuaMemberKey], Option<LuaSyntaxId>),
@@ -116,6 +118,76 @@ impl Checker for DuplicateFieldChecker {
                 }
             }
         }
+    }
+}
+
+/// Same-named class fields from different files must agree: a workspace `(partial)` class may add
+/// members but not redeclare an existing one with another type.
+fn check_cross_file_fields(
+    context: &mut CheckContext<'_>,
+    semantic_model: &SemanticModel<'_>,
+    facts: &crate::semantic_db::facts::FileFacts,
+) {
+    let current_file = facts.file_id;
+    let mut by_owner: HashMap<SemanticId, HashMap<SmolStr, Vec<&Member>>> = HashMap::new();
+    for member in &facts.members {
+        if member.index_key_syntax.is_some()
+            || !matches!(member.owner, SemanticId::TypeDef(_))
+            || !facts
+                .type_def_by_id(&member.owner)
+                .is_some_and(|def| def.kind == TypeDefKind::Class)
+        {
+            continue;
+        }
+        let Some(name) = member.key.name() else {
+            continue;
+        };
+        by_owner
+            .entry(member.owner.clone())
+            .or_default()
+            .entry(SmolStr::new(name))
+            .or_default()
+            .push(member);
+    }
+    for (owner, by_name) in by_owner {
+        let all_members = semantic_model.members_of_owner(&owner);
+        for (name, members) in by_name {
+            // Same-file duplicate declarations stay with the per-file grouping above.
+            if members.len() != 1 {
+                continue;
+            }
+            let Some(local_type) = field_type(semantic_model, &members[0].id) else {
+                continue;
+            };
+            let Some(range) = members[0].id.member_key_range() else {
+                continue;
+            };
+            let conflict = all_members.iter().any(|other| {
+                other.file_id != current_file
+                    && other.name == name
+                    && field_type(semantic_model, &other.id)
+                        .is_some_and(|other_type| other_type != local_type)
+            });
+            if conflict {
+                context.add_diagnostic(
+                    DiagnosticCode::DuplicateDocField,
+                    range,
+                    t!("Duplicate field `%{name}`.", name = name),
+                );
+            }
+        }
+    }
+}
+
+/// Resolved type of a field for conflict comparison; function overloads and
+/// unknown/any (no reliable type yet) are not conflicts.
+fn field_type(semantic_model: &SemanticModel<'_>, member: &SemanticId) -> Option<LuaType> {
+    let ty = semantic_model.type_of_member(member)?;
+    let ty = expand_alias_head(semantic_model, &ty)?;
+    match ty {
+        LuaType::Unknown | LuaType::Any | LuaType::Function => None,
+        LuaType::DocFunction(_) | LuaType::Signature(_) => None,
+        ty => Some(ty),
     }
 }
 

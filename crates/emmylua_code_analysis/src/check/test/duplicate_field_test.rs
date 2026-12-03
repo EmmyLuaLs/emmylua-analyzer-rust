@@ -6,6 +6,107 @@ mod test {
     };
 
     #[test]
+    fn test_cross_file_same_field_same_type_ok() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "a.lua",
+            "---@class CrossSame\n---@field name string\nlocal CrossSame = {}",
+        );
+        let main = ws.def_file(
+            "b.lua",
+            "---@class (partial) CrossSame\n---@field name string\nlocal patch = {}",
+        );
+        let config = std::sync::Arc::new(crate::CheckConfig::new(&ws.get_emmyrc()));
+        let diagnostics = crate::check::check_file(&ws.analysis.semantic_model(main), config);
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateDocField),
+            0,
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_cross_file_conflicting_field_types() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "a.lua",
+            "---@class CrossConflict\n---@field name string\nlocal CrossConflict = {}",
+        );
+        let main = ws.def_file(
+            "b.lua",
+            "---@class (partial) CrossConflict\n---@field name number\nlocal patch = {}",
+        );
+        let config = std::sync::Arc::new(crate::CheckConfig::new(&ws.get_emmyrc()));
+        let diagnostics = crate::check::check_file(&ws.analysis.semantic_model(main), config);
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateDocField),
+            1,
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_cross_file_partial_class_adds_new_field_ok() {
+        use std::str::FromStr;
+
+        use lsp_types::Uri;
+
+        use crate::{CheckConfig, Emmyrc, SemanticDatabase, SemanticModel, WorkspaceFolder};
+
+        let emmyrc = std::sync::Arc::new(Emmyrc::default());
+        let mut db = SemanticDatabase::new();
+        db.update_config(emmyrc.clone());
+        db.add_library_workspace(&WorkspaceFolder::new(
+            std::path::PathBuf::from("C:/libs/engine"),
+            true,
+        ));
+        let lib_uri = Uri::from_str("file:///C:/libs/engine/foo.lua").unwrap();
+        db.set_file_content(
+            &lib_uri,
+            Some(
+                "---@class Engine\n---@field position number\nlocal Engine = {}"
+                    .to_string(),
+            ),
+        );
+        let main_uri = Uri::from_str("file:///C:/project/patch.lua").unwrap();
+        let main = db.set_file_content(
+            &main_uri,
+            Some(
+                "---@class (partial) Engine\n---@field velocity number\nlocal patch = {}"
+                    .to_string(),
+            ),
+        );
+        let model = SemanticModel::new(&db, main);
+        let diagnostics =
+            crate::check::check_file(&model, std::sync::Arc::new(CheckConfig::new(&emmyrc)));
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateDocField),
+            0,
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_cross_file_function_fields_are_overloads() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "a.lua",
+            "---@class CrossFn\n---@field run fun(x: string)\nlocal CrossFn = {}",
+        );
+        let main = ws.def_file(
+            "b.lua",
+            "---@class (partial) CrossFn\n---@field run fun(x: number)\nlocal patch = {}",
+        );
+        let config = std::sync::Arc::new(crate::CheckConfig::new(&ws.get_emmyrc()));
+        let diagnostics = crate::check::check_file(&ws.analysis.semantic_model(main), config);
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateDocField),
+            0,
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
     fn test_index_signature_duplicates_use_key_domains() {
         for (fields, count) in [
             (
