@@ -1707,19 +1707,22 @@ fn table_has_writes(model: &SemanticModel, table_decl: &SemanticId) -> bool {
         return false;
     };
     let root = tree.get_red_root();
-    let writes_index = root.descendants().filter_map(LuaAssignStat::cast).any(|stat| {
-        stat.get_var_and_expr_list().0.iter().any(|var| {
-            let emmylua_parser::LuaVarExpr::IndexExpr(index) = var else {
-                return false;
-            };
-            index.get_prefix_expr().is_some_and(|prefix| match prefix {
-                LuaExpr::NameExpr(name) => {
-                    model.resolve_name(name.get_position()).as_ref() == Some(table_decl)
-                }
-                _ => false,
+    let writes_index = root
+        .descendants()
+        .filter_map(LuaAssignStat::cast)
+        .any(|stat| {
+            stat.get_var_and_expr_list().0.iter().any(|var| {
+                let emmylua_parser::LuaVarExpr::IndexExpr(index) = var else {
+                    return false;
+                };
+                index.get_prefix_expr().is_some_and(|prefix| match prefix {
+                    LuaExpr::NameExpr(name) => {
+                        model.resolve_name(name.get_position()).as_ref() == Some(table_decl)
+                    }
+                    _ => false,
+                })
             })
-        })
-    });
+        });
     writes_index
         || root
             .descendants()

@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use emmylua_parser::{LuaAstNode, LuaExpr, LuaIfStat};
 
-use crate::{DiagnosticCode, LuaType};
 use crate::semantic_model::SemanticModel;
+use crate::{DiagnosticCode, LuaType};
 
 use super::{CheckContext, Checker};
 
