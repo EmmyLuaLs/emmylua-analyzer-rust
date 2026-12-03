@@ -1927,7 +1927,11 @@ local a, b = t.f",
     let b = model.type_of_decl(&decl_of(&model, "b")).expect("b");
     // Slot 0 is the captured function; slot 1 must not repeat it as the function type.
     assert!(matches!(a, LuaType::DocFunction(_)), "a = {a:?}");
-    assert_eq!(b, LuaType::Any, "b should follow the multi-return slot path");
+    assert_eq!(
+        b,
+        LuaType::Any,
+        "b should follow the multi-return slot path"
+    );
 }
 
 #[test]
