@@ -178,6 +178,7 @@ fn table_field_key_text(key: &LuaIndexKey) -> Option<String> {
         LuaIndexKey::Name(token) => Some(token.get_name_text().to_string()),
         LuaIndexKey::String(token) => Some(token.get_value()),
         LuaIndexKey::Integer(token) => Some(format!("{}", token.get_number_value())),
+        LuaIndexKey::Idx(index) => Some(index.to_string()),
         _ => None,
     }
 }

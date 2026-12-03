@@ -204,6 +204,48 @@ mod tests {
     }
 
     #[test]
+    fn test_enum_key_positional_table_values() {
+        let mut ws = VirtualWorkspace::new();
+
+        // Positional fields have implicit integer keys 1..N: a `(key)` enum
+        // compares against those keys, not the stored string values.
+        let _ = ws.def_file(
+            "const.lua",
+            r#"
+            local M = {}
+
+            ---@enum (key) M.Position
+            M.Position = { "A", "B" }
+
+            return M
+            "#,
+        );
+
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::EnumValueMismatch,
+            r#"
+            ---@type M.Position
+            local pos
+
+            if pos == 1 then
+            elseif pos == 2 then
+            end
+            "#,
+        ));
+
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::EnumValueMismatch,
+            r#"
+            ---@type M.Position
+            local pos
+
+            if pos == 3 then
+            end
+            "#,
+        ));
+    }
+
+    #[test]
     fn test_enum_member_assignment_pattern() {
         let mut ws = VirtualWorkspace::new();
 
