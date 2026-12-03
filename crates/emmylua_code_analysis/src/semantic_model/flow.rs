@@ -52,6 +52,7 @@ use super::member::find_self_return_cast_member;
 use crate::semantic_model::infer::infer_call_with_bindings;
 use crate::semantic_model::infer::unify::substitute;
 use crate::semantic_model::infer::vm::{binary_type, unary_type, widen_const};
+use crate::semantic_model::type_eval::expand_alias_head;
 use crate::signature::LuaSignatureId;
 use guards::{guarded_on_all_paths, literal_comparison, normalize_condition, unparenthesized};
 pub(super) use receiver::LocalTableFlow;
@@ -5919,7 +5920,7 @@ fn type_is_removed_by(component: &LuaType, removed: &LuaType) -> bool {
 /// opaque to component filtering, so `-T` would otherwise remove nothing.
 fn cast_remove_type(model: &SemanticModel, ty: LuaType, removed: &LuaType) -> LuaType {
     let ty = match &ty {
-        LuaType::Ref(_) => crate::semantic_model::type_eval::expand_alias_head(model, &ty)
+        LuaType::Ref(_) => expand_alias_head(model, &ty)
             .filter(|expanded| matches!(expanded, LuaType::Union(_)))
             .unwrap_or(ty),
         _ => ty,

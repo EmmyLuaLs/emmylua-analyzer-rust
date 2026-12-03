@@ -3658,9 +3658,7 @@ return t
             .map(|diagnostic| diagnostic.message.as_str())
             .collect();
         assert!(
-            messages
-                .iter()
-                .all(|message| !message.contains("table?")),
+            messages.iter().all(|message| !message.contains("table?")),
             "{messages:#?}"
         );
         assert!(
