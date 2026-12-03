@@ -212,6 +212,69 @@ mod test {
         ));
     }
 
+    /// A later write of the same constant leaves the guarded read constant.
+    #[test]
+    fn test_upvalue_rewritten_with_same_constant_still_reports() {
+        let diagnostics = check::test::check_source(
+            r#"
+        local armed = false
+        local function check()
+            if armed then return end
+            armed = false
+        end
+        check()
+        check()
+        "#,
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::UnnecessaryIf)
+                .count(),
+            1,
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// A later write of a different constant makes the read non-constant.
+    #[test]
+    fn test_upvalue_rewritten_with_different_constant_is_not_constant() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UnnecessaryIf,
+            r#"
+        local armed = false
+        local function check()
+            if armed then return end
+            armed = true
+        end
+        check()
+        check()
+        "#
+        ));
+    }
+
+    /// A non-constant later write also makes the read non-constant.
+    #[test]
+    fn test_upvalue_rewritten_with_non_constant_is_not_constant() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UnnecessaryIf,
+            r#"
+        ---@param flag boolean
+        local function acquire(flag)
+            local armed = false
+            local function check()
+                if armed then return end
+                armed = flag
+            end
+            check()
+            check()
+        end
+        "#
+        ));
+    }
+
     #[test]
     fn test_unwritten_top_level_local_still_reports() {
         let diagnostics = check::test::check_source(

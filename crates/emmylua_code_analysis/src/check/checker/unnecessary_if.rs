@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use emmylua_parser::{LuaAstNode, LuaExpr, LuaIfStat};
 
-use crate::DiagnosticCode;
+use crate::{DiagnosticCode, LuaType};
 use crate::semantic_model::SemanticModel;
 
 use super::{CheckContext, Checker};
@@ -43,7 +43,7 @@ fn check_condition(
         return;
     }
     if loop_write_reaches(semantic_model, condition)
-        || upvalue_written_in_function(semantic_model, condition)
+        || upvalue_written_in_function(semantic_model, condition, &expr_type)
     {
         return;
     }
@@ -65,8 +65,13 @@ fn check_condition(
 /// An upvalue read inside a function also sees writes made by earlier calls of
 /// that function. The backward trace only models the current call, so a local
 /// written after the read can still read as its constant initializer and get
-/// flagged. Skip the verdict when such a write sits in the reading function.
-fn upvalue_written_in_function(model: &SemanticModel<'_>, condition: &LuaExpr) -> bool {
+/// flagged. Skip the verdict when such a write makes the read non-constant; a
+/// later write of the same constant leaves it constant.
+fn upvalue_written_in_function(
+    model: &SemanticModel<'_>,
+    condition: &LuaExpr,
+    read_type: &LuaType,
+) -> bool {
     let LuaExpr::NameExpr(name_expr) = condition else {
         return false;
     };
@@ -83,12 +88,16 @@ fn upvalue_written_in_function(model: &SemanticModel<'_>, condition: &LuaExpr) -
     else {
         return false;
     };
-    let range = read_closure.get_range();
     // Only writes after the read: a write before it is already in the traced
     // type, and suppressing those would hide genuine constant conditions.
-    tree.decl_assignments_from(&decl, condition.get_range().end())
-        .first()
-        .is_some_and(|(position, _)| range.contains(*position))
+    crate::semantic_model::flow::later_write_breaks_constant(
+        model,
+        &tree,
+        &decl,
+        read_type,
+        condition.get_range().end(),
+        read_closure.get_range(),
+    )
 }
 
 /// Value inference ignores loop-carried paths, so a local written inside a loop

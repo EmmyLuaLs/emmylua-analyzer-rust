@@ -1686,6 +1686,136 @@ mod test {
         ));
     }
 
+    /// A write to the same table inside the loop body invalidates `1..#t`.
+    #[test]
+    fn test_numeric_for_body_index_write_restores_nil_check() {
+        let diagnostics = check_source(
+            r#"
+        ---@type false|fun(...)[]?
+        local calls
+
+        ---@diagnostic disable-next-line: need-check-nil
+        for i = 1, #calls do
+            calls[i] = nil
+            calls[i](...)
+        end
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+            1,
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// `table.remove` on the looped table shifts the slots the bound promised.
+    #[test]
+    fn test_numeric_for_body_table_remove_restores_nil_check() {
+        let diagnostics = check_source(
+            r#"
+        ---@type false|fun(...)[]?
+        local calls
+
+        ---@diagnostic disable-next-line: need-check-nil
+        for i = 1, #calls do
+            table.remove(calls, 1)
+            calls[i](...)
+        end
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+            1,
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// `table.insert` on the looped table grows it past the evaluated bound.
+    #[test]
+    fn test_numeric_for_body_table_insert_restores_nil_check() {
+        let diagnostics = check_source(
+            r#"
+        ---@type false|fun(...)[]?
+        local calls
+
+        ---@diagnostic disable-next-line: need-check-nil
+        for i = 1, #calls do
+            table.insert(calls, function() end)
+            calls[i](...)
+        end
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+            1,
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// A write to a different table leaves the looped table's bound intact.
+    #[test]
+    fn test_numeric_for_body_unrelated_write_keeps_narrowing() {
+        let diagnostics = check_source(
+            r#"
+        ---@type false|fun(...)[]?
+        local calls
+        ---@type integer[]
+        local counts
+
+        ---@diagnostic disable-next-line: need-check-nil
+        for i = 1, #calls do
+            counts[i] = i
+            calls[i](...)
+        end
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+            0,
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// A body local that shadows the loop variable is a different declaration.
+    #[test]
+    fn test_numeric_for_shadowed_index_name_does_not_alias() {
+        let diagnostics = check_source(
+            r#"
+        ---@type false|fun(...)[]?
+        local calls
+
+        ---@diagnostic disable-next-line: need-check-nil
+        for i = 1, #calls do
+            local i = 1
+            calls[i](...)
+        end
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+            1,
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// An empty table has no element type: the index read stays nil.
+    #[test]
+    fn test_numeric_for_empty_table_index_stays_nil() {
+        let diagnostics = check_source(
+            r#"
+        local t = {}
+        for i = 1, #t do
+            print(t[i].field)
+        end
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+            1,
+            "{diagnostics:#?}"
+        );
+    }
+
     // `not` 守卫的 else 分支同样应去掉 nil, 不再要求判空.
     #[test]
     fn test_not_member_else_branch_narrows() {

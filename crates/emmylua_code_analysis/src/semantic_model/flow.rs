@@ -29,8 +29,8 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use emmylua_parser::{
-    BinaryOperator, LuaAssignStat, LuaAstNode, LuaCallExprStat, LuaComment, LuaExpr, LuaIndexExpr,
-    LuaLiteralToken, LuaSyntaxKind, UnaryOperator,
+    BinaryOperator, LuaAssignStat, LuaAstNode, LuaAstToken, LuaCallExprStat, LuaComment, LuaExpr,
+    LuaIndexExpr, LuaLiteralToken, LuaSyntaxKind, UnaryOperator,
 };
 use rowan::TextSize;
 
@@ -160,9 +160,18 @@ fn union_later_upvalue_writes(
     offset: TextSize,
     base: LuaType,
 ) -> LuaType {
-    // Cheap prefilter: a decl that is never reassigned has no upvalue writes to
-    // union, so skip the closure walks that hot read paths would otherwise pay.
-    if tree.decl_assignments_from(decl, 0.into()).is_empty() {
+    // Cheap prefilter: a decl that is never assigned after its declaration has no
+    // upvalue writes to union, so skip the closure walks that hot read paths would
+    // otherwise pay. The declaration's own initializer is recorded as an assignment
+    // too, so an assignment at the declaration position does not count.
+    let assigned_later = match decl_owner_syntax_start(model, decl) {
+        Some(decl_start) => tree
+            .decl_assignments_from(decl, decl_start)
+            .iter()
+            .any(|(position, _)| *position > decl_start),
+        None => !tree.decl_assignments_from(decl, 0.into()).is_empty(),
+    };
+    if !assigned_later {
         return base;
     }
     let Some(read_closure) = upvalue_read_closure(model, decl, offset) else {
@@ -201,6 +210,37 @@ fn union_later_upvalue_writes(
         return base;
     }
     LuaType::union(types)
+}
+
+/// Whether a write after `offset` inside `closure_range` can change the constant a
+/// read of `decl` sees. A later write of the same constant, or a self-assignment,
+/// leaves the read constant; a different literal or a non-constant write does not.
+/// Later calls of the reading closure are modelled by the caller.
+pub(crate) fn later_write_breaks_constant(
+    model: &SemanticModel,
+    tree: &FlowTree,
+    decl: &SemanticId,
+    read_type: &LuaType,
+    offset: TextSize,
+    closure_range: rowan::TextRange,
+) -> bool {
+    tree.decl_assignments_from(decl, offset)
+        .iter()
+        .any(|(position, flow_id)| {
+            closure_range.contains(*position)
+                && tree.get_flow_effects(*flow_id).iter().any(|effect| {
+                    let FlowEffect::AssignDecl {
+                        decl: assigned,
+                        value_syntax,
+                    } = effect
+                    else {
+                        return false;
+                    };
+                    assigned == decl
+                        && !is_decl_self_assignment(model, decl, *value_syntax)
+                        && model.type_of_expr(*value_syntax) != *read_type
+                })
+        })
 }
 
 /// Closure enclosing the assignment statement behind `flow_id`, if any.
@@ -1537,6 +1577,11 @@ fn array_index_with_known_len(
                 // type, which carries nil only for a missing index, and drop that nil.
                 if components.iter().all(LuaType::is_table) {
                     let element = model.type_of_expr_node(&LuaExpr::IndexExpr(index_expr.clone()));
+                    // A table that nothing writes has no element type: `remove_type`
+                    // would turn the nil read into Unknown and hide the missing slot.
+                    if matches!(element, LuaType::Nil) && !table_has_writes(model, &decl) {
+                        return Some(LuaType::Nil);
+                    }
                     return Some(remove_type(element, &LuaType::Nil));
                 }
             }
@@ -1595,7 +1640,10 @@ fn numeric_for_loop_index(
     let Some(var_token) = for_stat.get_var_name() else {
         return false;
     };
-    if var_token.get_name_text() != name_expr.get_name_text().as_deref().unwrap_or_default() {
+    // Compare declarations, not text: a shadowing local named like the loop
+    // variable must not alias it.
+    let loop_var = SemanticId::decl(model.file_id(), var_token.get_range());
+    if model.resolve_name(name_expr.get_position()).as_ref() != Some(&loop_var) {
         return false;
     }
     let mut iter_exprs = for_stat.get_iter_expr();
@@ -1608,7 +1656,106 @@ fn numeric_for_loop_index(
         Some(LuaExpr::LiteralExpr(lit))
             if literal_type(&lit) == Some(LuaType::IntegerConst(1))
     );
-    starts_at_one && length_bound_covers(model, stop, prefix_decl)
+    starts_at_one
+        && length_bound_covers(model, stop, prefix_decl)
+        && for_stat
+            .get_block()
+            .is_some_and(|body| !loop_body_rewrites_prefix(model, &body, prefix_decl))
+}
+
+/// Whether the loop body can change which slots `prefix` holds: an indexed write
+/// (`prefix[i] = ...`) or a `table.remove` / `table.insert` call on `prefix`.
+/// Any such write invalidates the `1..#prefix` bound for the whole loop.
+fn loop_body_rewrites_prefix(
+    model: &SemanticModel,
+    body: &emmylua_parser::LuaBlock,
+    prefix_decl: &SemanticId,
+) -> bool {
+    let is_prefix = |expr: Option<LuaExpr>| match expr {
+        Some(LuaExpr::NameExpr(name)) => {
+            model.resolve_name(name.get_position()).as_ref() == Some(prefix_decl)
+        }
+        _ => false,
+    };
+    let writes_index = body.descendants::<LuaAssignStat>().any(|stat| {
+        stat.get_var_and_expr_list().0.iter().any(|var| {
+            let emmylua_parser::LuaVarExpr::IndexExpr(index) = var else {
+                return false;
+            };
+            // Member and string keys leave the sequence part alone.
+            matches!(
+                index.get_index_key(),
+                Some(
+                    emmylua_parser::LuaIndexKey::Expr(_)
+                        | emmylua_parser::LuaIndexKey::Integer(_)
+                        | emmylua_parser::LuaIndexKey::Idx(_)
+                )
+            ) && is_prefix(index.get_prefix_expr())
+        })
+    });
+    writes_index
+        || body
+            .descendants::<emmylua_parser::LuaCallExpr>()
+            .any(|call| table_shift_call_on(model, &call, prefix_decl))
+}
+
+/// Whether `call` is `table.remove(prefix, ...)` or `table.insert(prefix, ...)`.
+/// Whether any statement writes through an index of `table_decl`, or shifts it
+/// with `table.remove` / `table.insert`.
+fn table_has_writes(model: &SemanticModel, table_decl: &SemanticId) -> bool {
+    let Some(tree) = model.syntax_tree() else {
+        return false;
+    };
+    let root = tree.get_red_root();
+    let writes_index = root.descendants().filter_map(LuaAssignStat::cast).any(|stat| {
+        stat.get_var_and_expr_list().0.iter().any(|var| {
+            let emmylua_parser::LuaVarExpr::IndexExpr(index) = var else {
+                return false;
+            };
+            index.get_prefix_expr().is_some_and(|prefix| match prefix {
+                LuaExpr::NameExpr(name) => {
+                    model.resolve_name(name.get_position()).as_ref() == Some(table_decl)
+                }
+                _ => false,
+            })
+        })
+    });
+    writes_index
+        || root
+            .descendants()
+            .filter_map(emmylua_parser::LuaCallExpr::cast)
+            .any(|call| table_shift_call_on(model, &call, table_decl))
+}
+
+/// Whether `call` is `table.remove(prefix, ...)` or `table.insert(prefix, ...)`.
+fn table_shift_call_on(
+    model: &SemanticModel,
+    call: &emmylua_parser::LuaCallExpr,
+    prefix_decl: &SemanticId,
+) -> bool {
+    let Some(LuaExpr::IndexExpr(callee)) = call.get_prefix_expr() else {
+        return false;
+    };
+    let Some(emmylua_parser::LuaIndexKey::Name(method)) = callee.get_index_key() else {
+        return false;
+    };
+    if !matches!(method.get_name_text(), "remove" | "insert") {
+        return false;
+    }
+    let Some(LuaExpr::NameExpr(table_name)) = callee.get_prefix_expr() else {
+        return false;
+    };
+    if table_name.get_name_text().as_deref() != Some("table") {
+        return false;
+    }
+    call.get_args_list()
+        .and_then(|args| args.get_args().next())
+        .is_some_and(|first| match first {
+            LuaExpr::NameExpr(name) => {
+                model.resolve_name(name.get_position()).as_ref() == Some(prefix_decl)
+            }
+            _ => false,
+        })
 }
 
 /// A stop of `#prefix` or `#prefix - n` never exceeds the array length.
