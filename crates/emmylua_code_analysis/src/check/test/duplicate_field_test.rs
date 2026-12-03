@@ -63,10 +63,7 @@ mod test {
         let lib_uri = Uri::from_str("file:///C:/libs/engine/foo.lua").unwrap();
         db.set_file_content(
             &lib_uri,
-            Some(
-                "---@class Engine\n---@field position number\nlocal Engine = {}"
-                    .to_string(),
-            ),
+            Some("---@class Engine\n---@field position number\nlocal Engine = {}".to_string()),
         );
         let main_uri = Uri::from_str("file:///C:/project/patch.lua").unwrap();
         let main = db.set_file_content(
