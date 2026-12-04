@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Member id description**: Fixed an issue with member id description rendering.
 - **emmylua_doc_cli**: Render Markdown tables in HTML documentation descriptions.
 - **emmylua_doc_cli**: Sort HTML member lists and type index groups alphabetically.
+- **emmylua_doc_cli**: Render all return values of function-typed fields.
 
 ### Removed
 
