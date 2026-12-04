@@ -12,7 +12,8 @@
 //! every declaration stays a separate `MemberExport`.
 
 use emmylua_parser::{
-    LuaAstNode, LuaCallExpr, LuaExpr, LuaLiteralToken, LuaSyntaxId, VisibilityKind,
+    LuaAstNode, LuaCallExpr, LuaExpr, LuaLiteralToken, LuaSingleArgExpr, LuaSyntaxId,
+    LuaSyntaxNode, VisibilityKind,
 };
 
 use hashbrown::HashMap;
@@ -389,7 +390,7 @@ fn require_alias_target(
     db: &SemanticDatabase,
     config: &Emmyrc,
     facts: &FileFacts,
-    root: &emmylua_parser::LuaSyntaxNode,
+    root: &LuaSyntaxNode,
     expr: &LuaExpr,
     targets: &HashMap<SemanticId, FileId>,
 ) -> Option<FileId> {
@@ -416,19 +417,15 @@ fn require_module_file_from_call(
     caller: FileId,
     call: &LuaCallExpr,
 ) -> Option<FileId> {
-    let prefix = call.get_prefix_expr()?;
-    let LuaExpr::NameExpr(name) = prefix else {
-        return None;
-    };
-    if name.get_name_text().as_deref() != Some("require") {
+    if !call.is_require() {
         return None;
     }
-    let arg = call.get_args_list()?.get_args().next()?;
-    let LuaExpr::LiteralExpr(literal) = arg else {
+    let arg = call.get_args_list()?.get_single_arg_expr()?;
+    let LuaSingleArgExpr::LiteralExpr(literal) = arg else {
         return None;
     };
     let LuaLiteralToken::String(token) = literal.get_literal()? else {
         return None;
     };
-    query::module_file_from(db, config, SmolStr::new(token.get_value()), caller)
+    query::module_file_from(db, config, &token.get_value(), caller)
 }
