@@ -1389,6 +1389,36 @@ fn test_setmetatable_passthrough() {
     assert_eq!(model.type_of_decl(&v), Some(LuaType::IntegerConst(1)));
 }
 
+/// A table used as its own metatable must not recurse forever during member lookup.
+#[test]
+fn test_self_referential_metatable_member_lookup_terminates() {
+    let env = model_of("local mt = {}\nsetmetatable(mt, mt)\nlocal v = mt.missing");
+    let model = env.model();
+    let mt = decl_of(&model, "mt");
+    let ty = model.type_of_decl(&mt).expect("mt type");
+    let key = LuaMemberKey::Name("missing".into());
+    assert!(
+        model.member_info(&ty, &key).is_none(),
+        "self-referential metatable must not supply members"
+    );
+}
+
+/// A mutual metatable cycle must also terminate during member lookup.
+#[test]
+fn test_mutual_metatable_cycle_member_lookup_terminates() {
+    let env = model_of(
+        "local a = {}\nlocal b = {}\nsetmetatable(a, b)\nsetmetatable(b, a)\nlocal v = a.missing",
+    );
+    let model = env.model();
+    let a = decl_of(&model, "a");
+    let ty = model.type_of_decl(&a).expect("a type");
+    let key = LuaMemberKey::Name("missing".into());
+    assert!(
+        model.member_info(&ty, &key).is_none(),
+        "cyclic metatables must not supply members"
+    );
+}
+
 /// require variable passing: the variable is a string constant -> module name resolution.
 #[test]
 fn test_require_via_variable() {
