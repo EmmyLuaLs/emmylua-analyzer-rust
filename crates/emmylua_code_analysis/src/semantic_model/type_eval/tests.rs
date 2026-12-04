@@ -566,6 +566,16 @@ fn lazy_computed_fields_keep_precise_subtype_checks() {
 }
 
 #[test]
+fn rawget_on_bare_table_reduces_to_unknown() {
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    let file = ws.def("");
+    let ty = ws.ty("RawGet<table, 'x'>");
+    let model = ws.analysis.semantic_model(file);
+    // No member surface to read: the marker must not survive as a value type.
+    assert_eq!(expand_alias_generic(&model, &ty), LuaType::Unknown);
+}
+
+#[test]
 fn indexed_aliases_can_use_the_same_alias_for_base_and_key() {
     let mut ws = VirtualWorkspace::new_with_init_std_lib();
     let file = ws.def("---@alias Key 'len'\n---@alias Identity<T> T");
