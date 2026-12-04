@@ -954,6 +954,16 @@ fn project_member(
         }
     }
 
+    // A `---@field name fun(...)` member owns its full signature. A same-named
+    // declaration may contribute descriptions, but must never replace the
+    // field's parameter list or return types: a child class can override a
+    // parent member with a different signature (#1504).
+    if let LuaType::DocFunction(func) = &ty
+        && member_field_tag(model, member).is_some()
+    {
+        signature = Some(doc_field_signature(func, signature.as_ref()));
+    }
+
     let key_range = member.id.member_key_range().unwrap_or_else(|| {
         member
             .value_syntax
@@ -1031,6 +1041,90 @@ fn resolve_field_member_fallback(
         return None;
     };
     resolve_named_docs(model, name, signatures, 2)
+}
+
+/// Builds the signature of a `---@field name fun(...)` member from the field's
+/// own function type.
+///
+/// The fallback lookup for `@field` members may find an unrelated function with
+/// the same name (for example a parent class method overridden by the field), so
+/// only descriptions whose parameter/return types match are reused. The field
+/// itself stays authoritative for parameter names, parameter types, return
+/// types, overloads and `nodiscard`.
+fn doc_field_signature(func: &LuaFunctionType, fallback: Option<&DocSignature>) -> DocSignature {
+    let params = func
+        .get_params()
+        .iter()
+        .map(|(name, field_ty)| {
+            let documented = fallback
+                .and_then(|signature| signature.params.iter().find(|param| &param.name == name));
+            // Untyped `fun(a, b)` params project as `Unknown`; let a matching
+            // documented declaration fill in the type, as before.
+            let ty = match field_ty {
+                Some(ty) if !ty.is_unknown() => Some(ty.clone()),
+                _ => documented
+                    .and_then(|param| param.ty.clone())
+                    .or_else(|| field_ty.clone()),
+            };
+            let description = documented
+                .filter(|param| match (ty.as_ref(), param.ty.as_ref()) {
+                    (Some(left), Some(right)) => left == right,
+                    _ => true,
+                })
+                .and_then(|param| param.description.clone());
+            DocSignatureParam {
+                name: name.clone(),
+                ty,
+                description,
+            }
+        })
+        .collect();
+
+    let returns = if let LuaType::Variadic(variadic) = func.get_ret()
+        && let VariadicType::Multi(types) = variadic.as_ref()
+    {
+        types
+            .iter()
+            .enumerate()
+            .map(|(index, ret_ty)| {
+                let documented = fallback.and_then(|signature| {
+                    signature.returns.get(index).filter(|ret| &ret.ty == ret_ty)
+                });
+                DocSignatureReturn {
+                    name: documented.and_then(|ret| ret.name.clone()),
+                    ty: ret_ty.clone(),
+                    description: documented.and_then(|ret| ret.description.clone()),
+                }
+            })
+            .collect()
+    } else {
+        let ret = func.get_ret();
+        let documented = fallback
+            .and_then(|signature| (signature.returns.len() == 1).then(|| &signature.returns[0]));
+        let (ty, name, description) = match documented {
+            Some(ret_doc) if ret.is_unknown() || &ret_doc.ty == ret => {
+                let ty = if ret.is_unknown() {
+                    ret_doc.ty.clone()
+                } else {
+                    ret.clone()
+                };
+                (ty, ret_doc.name.clone(), ret_doc.description.clone())
+            }
+            _ => (ret.clone(), None, None),
+        };
+        vec![DocSignatureReturn {
+            name,
+            ty,
+            description,
+        }]
+    };
+
+    DocSignature {
+        overloads: Vec::new(),
+        nodiscard: None,
+        params,
+        returns,
+    }
 }
 
 /// Finds a documented function by name in the current file. Used for aliases
