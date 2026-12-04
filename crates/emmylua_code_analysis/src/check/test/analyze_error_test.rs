@@ -100,6 +100,41 @@ fn test_func_local_generic_ok() {
     assert_eq!(count_by_code(&diags, DiagnosticCode::TypeNotFound), 0);
 }
 
+/// Function-typed fields in an inline table type must not be treated as
+/// named return values of each other (issue #1506).
+#[test]
+fn test_inline_table_function_fields_ok() {
+    let diags = check_source(
+        r#"
+        ---@return { take: fun(): string, put: fun(s: string) } stash
+        local function f() end
+        "#,
+    );
+    assert_eq!(
+        count_by_code(&diags, DiagnosticCode::TypeNotFound),
+        0,
+        "diagnostics: {:?}",
+        diags
+    );
+}
+
+/// Labels of named return values are not type references.
+#[test]
+fn test_named_return_labels_ok() {
+    let diags = check_source(
+        r#"
+        ---@type fun(): (name: string, age: number)
+        local fn
+        "#,
+    );
+    assert_eq!(
+        count_by_code(&diags, DiagnosticCode::TypeNotFound),
+        0,
+        "diagnostics: {:?}",
+        diags
+    );
+}
+
 /// `@field` without an `@class` context → AnnotationUsageError.
 #[test]
 fn test_field_without_class() {

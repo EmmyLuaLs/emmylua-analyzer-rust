@@ -23,6 +23,10 @@ pub struct LuaDocParser<'a, 'b> {
     current_token_range: SourceRange,
     origin_token_index: usize,
     pub state: LuaDocParserState,
+    /// Nesting depth of comma-delimited typed elements (object fields and
+    /// function parameters). A function return list inside such an element
+    /// must not consume the comma that separates the enclosing elements.
+    pub type_list_element_depth: usize,
 }
 
 impl MarkerEventContainer for LuaDocParser<'_, '_> {
@@ -55,6 +59,7 @@ impl<'b> LuaDocParser<'_, 'b> {
             current_token_range: SourceRange::EMPTY,
             origin_token_index: 0,
             state: LuaDocParserState::Normal,
+            type_list_element_depth: 0,
         };
 
         parser.init();

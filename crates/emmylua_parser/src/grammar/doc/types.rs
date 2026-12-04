@@ -365,7 +365,10 @@ fn parse_typed_field(p: &mut LuaDocParser) -> DocParseResult {
 
     if p.current_token() == LuaTokenKind::TkColon {
         p.bump();
-        parse_type(p)?;
+        p.type_list_element_depth += 1;
+        let result = parse_type(p);
+        p.type_list_element_depth -= 1;
+        result?;
     }
     Ok(m.complete(p))
 }
@@ -466,6 +469,13 @@ fn parse_fun_return_list(p: &mut LuaDocParser) -> DocParseResult {
 
     parse_fun_return_type(p)?;
 
+    // Inside an object field or a function parameter, a comma separates the
+    // enclosing elements. An unparenthesized `fun(): a, b` would otherwise
+    // swallow the next field/parameter as another return value.
+    if !parse_paren && p.type_list_element_depth > 0 {
+        return Ok(m.complete(p));
+    }
+
     while p.current_token() == LuaTokenKind::TkComma {
         p.bump();
         parse_fun_return_type(p)?;
@@ -518,7 +528,10 @@ pub fn parse_typed_param(p: &mut LuaDocParser) -> DocParseResult {
 
     if p.current_token() == LuaTokenKind::TkColon {
         p.bump();
-        parse_type(p)?;
+        p.type_list_element_depth += 1;
+        let result = parse_type(p);
+        p.type_list_element_depth -= 1;
+        result?;
     }
 
     Ok(m.complete(p))

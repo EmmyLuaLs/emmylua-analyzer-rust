@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::{LuaAstNode, LuaDocObjectFieldKey, LuaDocObjectType, LuaDocType};
     use crate::{LuaParseErrorKind, LuaParser, parser::ParserConfig};
 
     macro_rules! assert_ast_eq {
@@ -3756,5 +3757,63 @@ Syntax(Chunk)@0..47
         let errors = tree.get_errors();
 
         assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn test_object_type_with_function_fields() {
+        let code = r#"---@type { take: fun(): string, put: fun(s: string) }"#;
+        let tree = LuaParser::parse(code, ParserConfig::default());
+        assert!(tree.get_errors().is_empty(), "{:?}", tree.get_errors());
+
+        let root = tree.get_red_root();
+        let object = root
+            .descendants()
+            .find_map(LuaDocObjectType::cast)
+            .expect("object type is not parsed");
+        let fields = object.get_fields().collect::<Vec<_>>();
+        assert_eq!(fields.len(), 2, "{:#?}", root);
+
+        let keys = fields
+            .iter()
+            .filter_map(|field| match field.get_field_key() {
+                Some(LuaDocObjectFieldKey::Name(name)) => Some(name.get_name_text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["take", "put"]);
+
+        let take = match fields[0].get_type() {
+            Some(LuaDocType::Func(func)) => func,
+            other => panic!("unexpected take type: {other:?}"),
+        };
+        let take_returns = take
+            .get_return_type_list()
+            .expect("take return list is missing");
+        assert_eq!(take_returns.get_return_type_list().count(), 1);
+
+        let put = match fields[1].get_type() {
+            Some(LuaDocType::Func(func)) => func,
+            other => panic!("unexpected put type: {other:?}"),
+        };
+        assert_eq!(put.get_params().count(), 1);
+        assert!(put.get_return_type_list().is_none());
+    }
+
+    #[test]
+    fn test_multi_line_object_type_with_function_fields() {
+        let code = r#"---@type {
+--- take: fun(): string,
+--- put: fun(s: string),
+---}"#;
+        let tree = LuaParser::parse(code, ParserConfig::default());
+        assert!(tree.get_errors().is_empty(), "{:?}", tree.get_errors());
+
+        let root = tree.get_red_root();
+        let object = root
+            .descendants()
+            .find_map(LuaDocObjectType::cast)
+            .expect("object type is not parsed");
+        let fields = object.get_fields().collect::<Vec<_>>();
+        assert_eq!(fields.len(), 2, "{:#?}", root);
     }
 }

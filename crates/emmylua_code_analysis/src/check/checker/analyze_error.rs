@@ -8,8 +8,8 @@
 use std::collections::HashSet;
 
 use emmylua_parser::{
-    LuaAstNode, LuaDocFuncType, LuaDocGenericType, LuaDocMappedType, LuaDocNameType, LuaDocType,
-    LuaSyntaxKind,
+    LuaAstNode, LuaAstToken, LuaDocFuncType, LuaDocGenericType, LuaDocMappedType, LuaDocNameType,
+    LuaDocNamedReturnType, LuaDocType, LuaSyntaxKind,
 };
 use smol_str::SmolStr;
 
@@ -88,6 +88,9 @@ fn check_name_type(
     let Some(name) = name_type.get_name_text() else {
         return;
     };
+    if is_named_return_label(name_type) {
+        return;
+    }
     if in_mapped_type(name_type) {
         return;
     }
@@ -200,6 +203,20 @@ fn is_builtin_name(name: &str) -> bool {
             | "table"
             | "..."
     )
+}
+
+/// A name that labels a return value in `fun(): (name: type)` is not a type reference.
+fn is_named_return_label(name_type: &LuaDocNameType) -> bool {
+    let Some(parent) = name_type.syntax().parent() else {
+        return false;
+    };
+    let Some(named_return) = LuaDocNamedReturnType::cast(parent) else {
+        return false;
+    };
+    let (Some(label), Some(_)) = named_return.get_name_and_type() else {
+        return false;
+    };
+    label.syntax().text_range() == name_type.syntax().text_range()
 }
 
 /// Generic names declared on `fun<T>(...)` (apply to its parameter/return types).
