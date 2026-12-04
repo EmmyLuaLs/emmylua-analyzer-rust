@@ -340,6 +340,16 @@ pub(crate) fn member_info_impl(
     prefix_type: &LuaType,
     key: &LuaMemberKey,
 ) -> Option<MemberInfo> {
+    let mut visited_tables = Vec::new();
+    member_info_impl_with_visited(model, prefix_type, key, &mut visited_tables)
+}
+
+fn member_info_impl_with_visited(
+    model: &SemanticModel,
+    prefix_type: &LuaType,
+    key: &LuaMemberKey,
+    visited_tables: &mut Vec<InFiled<rowan::TextRange>>,
+) -> Option<MemberInfo> {
     // Single-key direct lookup avoids collecting every member of a type when only one key is needed.
     if let Some(info) = direct_member_info(model, prefix_type, key) {
         return Some(info);
@@ -349,7 +359,8 @@ pub(crate) fn member_info_impl(
         let mut types = Vec::new();
         let mut first = None;
         for component in intersection.get_types() {
-            if let Some(info) = member_info(model, component, key) {
+            if let Some(info) = member_info_impl_with_visited(model, component, key, visited_tables)
+            {
                 if !types.contains(&info.typ) {
                     types.push(info.typ.clone());
                 }
@@ -384,7 +395,8 @@ pub(crate) fn member_info_impl(
     // `__index` function in `setmetatable(t, { __index = function ... end })`:
     // Lua passes the access key to that function, and its return type is the member type.
     if let LuaType::TableConst(table) = prefix_type
-        && let Some(index_info) = table_metatable_index_info(model, table)
+        && let Some(index_info) =
+            table_metatable_index_info_with_visited(model, table, visited_tables)
         && let Some(ret) = match &index_info.typ {
             LuaType::DocFunction(fun) => Some(fun.get_ret().clone()),
             LuaType::Function | LuaType::Signature(_) => None,
@@ -505,9 +517,30 @@ pub(crate) fn table_metatable_index_info(
     model: &SemanticModel,
     table: &InFiled<rowan::TextRange>,
 ) -> Option<MemberInfo> {
-    let metatable_ty = metatable_type(model, None, Some(table))?;
-    let key = LuaMemberKey::Name(SmolStr::new("__index"));
-    member_info(model, &metatable_ty, &key)
+    let mut visited_tables = Vec::new();
+    table_metatable_index_info_with_visited(model, table, &mut visited_tables)
+}
+
+/// Resolves `__index` through a metatable while guarding against metatable cycles.
+///
+/// A table can be its own metatable, or several tables can form a metatable cycle.
+/// Without the guard, `member_info(table, __index)` would recurse back into this
+/// function through `member_info_impl` forever.
+fn table_metatable_index_info_with_visited(
+    model: &SemanticModel,
+    table: &InFiled<rowan::TextRange>,
+    visited_tables: &mut Vec<InFiled<rowan::TextRange>>,
+) -> Option<MemberInfo> {
+    if visited_tables.contains(table) {
+        return None;
+    }
+    visited_tables.push(table.clone());
+    let result = metatable_type(model, None, Some(table)).and_then(|metatable_ty| {
+        let key = LuaMemberKey::Name(SmolStr::new("__index"));
+        member_info_impl_with_visited(model, &metatable_ty, &key, visited_tables)
+    });
+    visited_tables.pop();
+    result
 }
 
 /// Finds a member with a `self` return_cast by method name.
