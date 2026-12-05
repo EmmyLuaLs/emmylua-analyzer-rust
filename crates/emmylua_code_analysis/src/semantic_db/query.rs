@@ -2,6 +2,7 @@
 //!
 //! Node-keyed derived queries plus plain workspace indexes. Recursive cycles converge via the native `cycle_fn`.
 
+use super::facts;
 use hashbrown::{HashMap, HashSet};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -11,14 +12,15 @@ use super::SemanticDatabase;
 use super::def::Decl;
 use super::def::TypeScope;
 use super::def::{
-    ChangedKeys, ConstructorAttribute, DeclKind, DependencyKey, DocGenericParam, ExportKey,
-    MemberRef, ModuleExport, ModuleInfo, ModuleNode, ModuleNodeId, ModuleVisibility, OwnerId,
-    SemanticId, TypeDef, TypeDefKind,
+    AccessPath, ChangedKeys, ConstructorAttribute, DeclKind, DependencyKey, DocGenericParam,
+    ExportKey, LuaMemberKey, MemberPathKey, MemberRef, MemberSource, MemberUse, ModuleExport,
+    ModuleInfo, ModuleNode, ModuleNodeId, ModuleVisibility, OwnerId, SemanticId, TypeDef,
+    TypeDefKind,
 };
 use super::exports::{
     FileExports, GlobalExport, MemberExport, module_export_owner_file, owner_id_from_semantic_id,
 };
-use super::facts::{FactsBuilder, FileFacts, implicit_self_receiver_prefix};
+use super::facts::{FactsBuilder, FileFacts};
 use super::inputs::WorkspaceRoot;
 use super::types::{
     LiteralShell, PrimitiveType, TableId, TypeCandidate, TypeShell, checked_integer_arithmetic,
@@ -145,12 +147,20 @@ pub(crate) fn changed_keys(old: Option<&FileExports>, new: Option<&FileExports>)
     fn member_map(exports: &FileExports) -> HashMap<DependencyKey, Vec<&MemberExport>> {
         let mut map: HashMap<DependencyKey, Vec<&MemberExport>> = HashMap::new();
         for member in &exports.members {
-            let ExportKey::Member(owner_id, key) = member.export_key() else {
-                continue;
+            let key = match member.export_key() {
+                ExportKey::Member(owner_id, key) => DependencyKey::Member(owner_id, key),
+                ExportKey::RuntimeMember(key) => DependencyKey::RuntimeMember(key),
+                _ => continue,
             };
-            map.entry(DependencyKey::Member(owner_id, key))
+            map.entry(key).or_default().push(member);
+            if member.path_key.is_some() && member.is_direct {
+                map.entry(DependencyKey::Member(
+                    member.owner_id.clone(),
+                    member.key.clone(),
+                ))
                 .or_default()
                 .push(member);
+            }
         }
         map
     }
@@ -394,17 +404,122 @@ pub(crate) fn workspace_reference_index_for(
 pub(crate) fn resolve_member_id(
     db: &SemanticDatabase,
     facts: &FileFacts,
-    index_expr: &LuaIndexExpr,
+    member_use: &MemberUse,
 ) -> Option<SemanticId> {
-    let (owner, name) = member_ref_from_index_expr(facts, index_expr)?;
-    for resolved in resolve_owner_set(db, owner) {
-        for member in members_of_owner(db, resolved).iter().cloned() {
-            if member.name == name {
-                return Some(member.id);
+    let receiver = member_use.receiver.as_ref()?;
+    if let Some(member) = facts.member_for_use(member_use)
+        && (member.doc_type_syntax.is_some()
+            || !matches!(
+                canonical_owner_id(db, &receiver.root),
+                Some(OwnerId::Module(module)) if module != facts.file_id
+            ))
+    {
+        return Some(member.id.clone());
+    }
+    if let Some(member) = members_of_receiver_key(db, receiver, &member_use.key).first() {
+        return db
+            .file_facts_of(member.file_id)?
+            .member_definition(&member.id)
+            .map(|member| member.id.clone());
+    }
+    if !member_use.has_direct_owner() {
+        return None;
+    }
+    let owner = member_use.owner.as_ref()?;
+    if let Some(key_expr) = member_use.key_expr
+        && let Some(member) = facts.members_of_owner_computed_key(owner, key_expr).next()
+    {
+        return Some(member.id.clone());
+    }
+    for resolved in resolve_owner_set(db, owner.clone()) {
+        for member in members_of_owner(db, resolved).iter() {
+            let member_facts = if member.file_id == facts.file_id {
+                Some(facts)
+            } else {
+                db.file_facts_of(member.file_id)
+            };
+            if member_facts
+                .and_then(|facts| facts.member_by_id(&member.id))
+                .is_some_and(|member| {
+                    member.key == member_use.key
+                        && !matches!(member.source, MemberSource::Runtime { .. })
+                })
+            {
+                return Some(member.id.clone());
             }
         }
     }
     None
+}
+
+pub(crate) fn member_path_key(
+    db: &SemanticDatabase,
+    receiver: &AccessPath,
+    key: &LuaMemberKey,
+) -> Option<MemberPathKey> {
+    if !receiver.is_exact() || key.is_none() {
+        return None;
+    }
+    Some(MemberPathKey::new(
+        canonical_owner_id(db, &receiver.root)?,
+        &receiver.keys,
+        key.clone(),
+    ))
+}
+
+/// 返回接收者指定键的成员候选.
+pub(crate) fn members_of_receiver_key(
+    db: &SemanticDatabase,
+    receiver: &AccessPath,
+    key: &LuaMemberKey,
+) -> Arc<[MemberRef]> {
+    if !receiver.is_exact() || key.is_none() {
+        return Arc::default();
+    }
+    let mut result: Option<Arc<[MemberRef]>> = None;
+    let mut merged = Vec::new();
+    if db.config().is_some()
+        && let Some(root) = canonical_owner_id(db, &receiver.root)
+    {
+        for &workspace in db.workspace_lookup_order() {
+            let index = workspace_member_index_for(db, workspace);
+            if let Some(bucket) = index.members_of_receiver_key(&root, &receiver.keys, key) {
+                match &result {
+                    None => result = Some(bucket),
+                    Some(previous) => {
+                        if merged.is_empty() {
+                            merged.reserve(previous.len() + bucket.len());
+                            merged.extend_from_slice(previous);
+                        }
+                        merged.extend_from_slice(&bucket);
+                    }
+                }
+            }
+        }
+    }
+    if !merged.is_empty() {
+        result = Some(Arc::from(merged));
+    }
+    result.unwrap_or_else(|| {
+        let SemanticId::Decl(root) = &receiver.root else {
+            return Arc::default();
+        };
+        let Some(facts) = db.file_facts_of(root.file_id) else {
+            return Arc::default();
+        };
+        let members: Vec<_> = facts
+            .members_of_receiver_key(receiver, key)
+            .map(|member| MemberRef {
+                file_id: facts.file_id,
+                id: member.id.clone(),
+                name: match &member.key {
+                    LuaMemberKey::Name(name) => name.clone(),
+                    key => key.to_path().into(),
+                },
+            })
+            .collect();
+        Arc::from(members)
+    })
 }
 
 /// Canonical module owner for a raw file-local owner identity.
@@ -790,11 +905,6 @@ pub(crate) fn build_workspace_decl_index(
     db: &SemanticDatabase,
     ws_id: WorkspaceId,
 ) -> WorkspaceDeclIndex {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .full_index_source_scans
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     let mut index = WorkspaceDeclIndex::default();
     for file_id in db.vfs().file_ids() {
         let Some(cache) = db.file_cache(file_id) else {
@@ -1006,11 +1116,6 @@ pub(crate) fn build_workspace_module_index(
     db: &SemanticDatabase,
     ws_id: WorkspaceId,
 ) -> ModuleIndex {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .full_index_source_scans
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     let roots = db.workspace_roots();
     let ws_roots: Vec<PathBuf> = roots
         .iter()
@@ -2008,11 +2113,7 @@ pub(crate) fn decl_type(
     TypeShell::unknown()
 }
 
-/// Iterator slot types for `for k, v in pairs(x)`.
-///
-/// Only recognizes `pairs/ipairs/next(x)` where x is a named type / generic instance: reads the returned list from
-/// the `__pairs`/`__ipairs` function signature's `---@return fun(): K, V` and projects it by slot (preserving order,
-/// not lost through TypeShell's candidate set).
+/// Fall back to a declared iterator metamethod when typing a generic for loop.
 fn iter_slot_type(
     db: &SemanticDatabase,
     facts: &FileFacts,
@@ -2020,100 +2121,69 @@ fn iter_slot_type(
     config: &Emmyrc,
     decl: &Decl,
 ) -> Option<TypeShell> {
-    let key = (file_id, decl.id.clone());
-    // TODO remove future
-    if ITER_SLOT_IN_PROGRESS.with(|stack| stack.borrow().contains(&key)) {
+    // Inferring the table argument can ask for this loop variable again.
+    let guard_key = (file_id, decl.id.clone());
+    if ITER_SLOT_IN_PROGRESS.with(|stack| stack.borrow().contains(&guard_key)) {
         return None;
     }
-    let _guard = IterSlotGuard::enter(key);
+    let _guard = IterSlotGuard::enter(guard_key);
+
     let owner = decl.owner_syntax?;
     let tree = db.syntax_tree_of(file_id)?;
     let node = owner.to_node_from_root(&tree.get_red_root())?;
-    let stat = emmylua_parser::LuaForRangeStat::cast(node)?;
-    let vars = stat.get_var_name_list().collect::<Vec<_>>();
-    let index = vars
-        .iter()
+    let loop_stat = emmylua_parser::LuaForRangeStat::cast(node)?;
+    let slot_index = loop_stat
+        .get_var_name_list()
         .position(|var| var.get_name_text() == decl.name.as_str())?;
-    let iter_expr = stat.get_expr_list().next()?;
-    let LuaExpr::CallExpr(call) = iter_expr else {
+
+    let LuaExpr::CallExpr(call) = loop_stat.get_expr_list().next()? else {
         return None;
     };
-    let member_name = match call.get_prefix_expr()? {
-        LuaExpr::NameExpr(name) => match name.get_name_text()?.as_str() {
-            "pairs" | "next" => "__pairs",
-            "ipairs" => "__ipairs",
-            _ => return None,
-        },
+    let LuaExpr::NameExpr(callee) = call.get_prefix_expr()? else {
+        return None;
+    };
+    let metamethod_name = match callee.get_name_text()?.as_str() {
+        "pairs" => "__pairs",
+        "ipairs" => "__ipairs",
         _ => return None,
     };
-    let arg = call.get_args_list()?.get_args().next()?;
-    let arg_shell = expr_type(db, facts, file_id, config, arg);
 
-    for candidate in &arg_shell.candidates {
-        let (def, generic_args) = match candidate {
-            TypeCandidate::Named(name) => {
-                let def = resolve_type_def(db, file_id, SmolStr::new(name.as_str()))?;
-                (def, Vec::new())
-            }
-            TypeCandidate::GenericInstance(ins) => {
-                let def = resolve_type_def(db, file_id, SmolStr::new(ins.name.as_str()))?;
-                (def, ins.args.clone())
-            }
+    // A local function can shadow `pairs` or `ipairs`. Leave its return type
+    // to normal call inference.
+    let SemanticId::Decl(callee_decl) = resolve_name(db, file_id, callee.get_position())? else {
+        return None;
+    };
+    if !db.is_std_file(callee_decl.file_id) {
+        return None;
+    }
+
+    let table_arg = call.get_args_list()?.get_args().next()?;
+    let table_type = expr_type(db, facts, file_id, config, table_arg);
+
+    // Use the declared type as a metatable hint for the class convention
+    // `setmetatable({}, Class)`. The actual metatable can be a different table.
+    for candidate in &table_type.candidates {
+        let (type_name, generic_args) = match candidate {
+            TypeCandidate::Named(name) => (name, &[][..]),
+            TypeCandidate::GenericInstance(instance) => (&instance.name, instance.args.as_slice()),
             _ => continue,
         };
-        let mut member_refs = members_of_owner(db, def.id.clone()).to_vec();
-        for resolved in resolve_owner_set(db, def.id.clone()) {
-            member_refs.extend(members_of_owner(db, resolved).iter().cloned());
-        }
-        for member_ref in member_refs
-            .iter()
-            .filter(|member| member.name == member_name)
-        {
-            let Some(member_facts) = db.file_facts_of(member_ref.file_id) else {
-                continue;
-            };
-            let Some(member) = member_facts.member_by_id(&member_ref.id) else {
-                continue;
-            };
-            let Some(closure_syntax) = member.value_syntax else {
-                continue;
-            };
-            let Some(signature) = member_facts.signature_by_closure(closure_syntax) else {
-                continue;
-            };
-            let Some(docs) = &signature.docs else {
-                continue;
-            };
-            // Generator signature: `---@return fun(): integer, T` (returns stores the fun type node).
-            let Some(return_syntax) = docs.returns.first() else {
-                continue;
-            };
-            let Some(member_tree) = db.syntax_tree_of(member_ref.file_id) else {
-                continue;
-            };
-            let Some(return_node) = return_syntax.to_node_from_root(&member_tree.get_red_root())
-            else {
-                continue;
-            };
-            let Some(LuaDocType::Func(func)) = LuaDocType::cast(return_node) else {
-                continue;
-            };
-            let Some(return_list) = func.get_return_type_list() else {
-                continue;
-            };
-            let mut slots: Vec<TypeShell> = Vec::new();
-            for ret in return_list.get_return_type_list() {
-                if let (_, Some(ret_type)) = ret.get_name_and_type() {
-                    slots.push(lower_doc_type_node(
-                        db,
-                        member_ref.file_id,
-                        &def.generic_params,
-                        &ret_type,
-                    ));
-                }
-            }
-            if let Some(slot) = slots.get(index) {
-                let substituted = substitute_generics(slot, &def.generic_params, &generic_args);
+        let def = resolve_type_def(db, file_id, type_name.clone())?;
+
+        // The metamethod may be declared on the type or its associated runtime value.
+        for owner in resolve_owner_set(db, def.id.clone()) {
+            let members = members_of_owner(db, owner);
+            for metamethod in members
+                .iter()
+                .filter(|member| member.name == metamethod_name)
+            {
+                let Some(slot) =
+                    lower_metamethod_iterator_slot(db, metamethod, &def.generic_params, slot_index)
+                else {
+                    continue;
+                };
+
+                let substituted = substitute_generics(&slot, &def.generic_params, generic_args);
                 if !substituted.is_unknown() {
                     return Some(substituted);
                 }
@@ -2121,6 +2191,34 @@ fn iter_slot_type(
         }
     }
     None
+}
+
+fn lower_metamethod_iterator_slot(
+    db: &SemanticDatabase,
+    metamethod: &MemberRef,
+    generics: &[DocGenericParam],
+    slot_index: usize,
+) -> Option<TypeShell> {
+    let file_id = metamethod.file_id;
+    let facts = db.file_facts_of(file_id)?;
+    let member = facts.member_by_id(&metamethod.id)?;
+    let signature = facts.signature_by_closure(member.value_syntax?)?;
+
+    // The metamethod's first result is the iterator function, for example
+    // `---@return fun(): integer, T`. The loop variable comes from that function's results.
+    let iterator_annotation = signature.docs.as_ref()?.returns.first()?;
+    let tree = db.syntax_tree_of(file_id)?;
+    let node = iterator_annotation.to_node_from_root(&tree.get_red_root())?;
+    let LuaDocType::Func(iterator) = LuaDocType::cast(node)? else {
+        return None;
+    };
+
+    let results = iterator.get_return_type_list()?;
+    let slot = results
+        .get_return_type_list()
+        .filter_map(|result| result.get_name_and_type().1)
+        .nth(slot_index)?;
+    Some(lower_doc_type_node(db, file_id, generics, &slot))
 }
 
 /// Lower a doc type node to `TypeShell`.
@@ -2144,7 +2242,7 @@ pub(crate) fn lower_doc_type(
     lower_doc_type_node(db, file_id, generics, &doc_type)
 }
 
-fn lower_doc_type_node(
+pub(crate) fn lower_doc_type_node(
     db: &SemanticDatabase,
     file: FileId,
     generics: &[DocGenericParam],
@@ -2188,7 +2286,11 @@ fn lower_doc_type_node(
             Some(LuaLiteralToken::Bool(bool_token)) => {
                 TypeShell::from_literal(LiteralShell::Boolean(bool_token.is_true()))
             }
-            Some(LuaLiteralToken::Nil(_)) => TypeShell::from_literal(LiteralShell::Nil),
+            // The parser emits a bare `?` literal only as the right operand of a binary type
+            // operator, i.e. LuaLS's optional spelling `T|?`, which means `T|nil`.
+            Some(LuaLiteralToken::Nil(_)) | Some(LuaLiteralToken::Question(_)) => {
+                TypeShell::from_literal(LiteralShell::Nil)
+            }
             _ => TypeShell::unknown(),
         },
         LuaDocType::Array(array) => array
@@ -2386,6 +2488,10 @@ pub(crate) fn member_type(
         return TypeShell::from_module_ref(module_file);
     }
 
+    if let Some(syntax) = member.doc_type_syntax {
+        return lower_doc_type(db, file_id, syntax, &[]);
+    }
+
     // Value: owner is `TypeDef` (@field) -> doc type node; otherwise -> expression.
     if let Some(value_syntax) = member.value_syntax {
         match &member.owner {
@@ -2394,8 +2500,11 @@ pub(crate) fn member_type(
                     .type_def_by_id(&member.owner)
                     .map(|def| def.generic_params.as_slice())
                     .unwrap_or(&[]);
-                let shell = lower_doc_type(db, file_id, value_syntax, generics);
+                let mut shell = lower_doc_type(db, file_id, value_syntax, generics);
                 if !shell.is_unknown() {
+                    if member.is_nullable {
+                        shell.merge(&TypeShell::from_primitive(PrimitiveType::Nil));
+                    }
                     return shell;
                 }
             }
@@ -2459,6 +2568,7 @@ pub(crate) fn type_member(
     db: &SemanticDatabase,
     facts: &FileFacts,
     file: FileId,
+    config: &Emmyrc,
     type_def: SemanticId,
     name: &str,
     visited: &mut Vec<SemanticId>,
@@ -2469,21 +2579,17 @@ pub(crate) fn type_member(
     visited.push(type_def.clone());
 
     if let Some(member) = facts.field_members_of_type(&type_def, name) {
-        if let Some(value_syntax) = member.value_syntax {
-            let generics = facts
-                .type_def_by_id(&type_def)
-                .map(|def| def.generic_params.as_slice())
-                .unwrap_or(&[]);
-            let shell = lower_doc_type(db, file, value_syntax, generics);
-            if !shell.is_unknown() {
-                return Some(shell);
-            }
+        let shell = member_type(db, file, config, member.id.clone());
+        if !shell.is_unknown() {
+            return Some(shell);
         }
     }
 
     let def = facts.type_def_by_id(&type_def)?;
     for super_def in local_base_type_defs(db, facts, def) {
-        if let Some(shell) = type_member(db, facts, file, super_def.id.clone(), name, visited) {
+        if let Some(shell) =
+            type_member(db, facts, file, config, super_def.id.clone(), name, visited)
+        {
             return Some(shell);
         }
     }
@@ -2582,18 +2688,7 @@ pub(crate) fn decl_references(
     let Some(decl) = facts.decl_by_id(&decl) else {
         return Vec::new();
     };
-    facts
-        .name_uses
-        .iter()
-        .filter(|use_| use_.name == decl.name)
-        .filter(|use_| {
-            let offset = use_.syntax.get_range().start();
-            facts
-                .find_visible_decl_before_offset(&use_.name, offset)
-                .is_some_and(|candidate| candidate.id == decl.id)
-        })
-        .map(|use_| use_.syntax)
-        .collect()
+    facts.references_to(decl).collect()
 }
 
 // ──────────────────────────────────────────────
@@ -2711,7 +2806,34 @@ pub(crate) fn signature_returns(
             return expected;
         }
     }
+    // Reaching the end returns no values. Keep this row through forwarded calls;
+    // a single-value read then fills the missing result with nil.
+    if !facts.is_meta && closure_can_fall_through(db, file, &closure) {
+        rows.merge(&TypeShell {
+            candidates: vec![TypeCandidate::Multi(Vec::new())],
+        });
+    }
     vec![rows]
+}
+
+pub(crate) fn closure_can_fall_through(
+    db: &SemanticDatabase,
+    file: FileId,
+    closure: &LuaClosureExpr,
+) -> bool {
+    facts::closure_can_fall_through(closure, &|call| {
+        let Some(LuaExpr::NameExpr(name)) = call.get_prefix_expr() else {
+            return false;
+        };
+        let Some(SemanticId::Decl(key)) = resolve_name(db, file, name.get_position()) else {
+            return false;
+        };
+        db.is_std_file(key.file_id)
+            // A deferred call can observe a later global replacement.
+            && global_decls_named_for_file(db, file, "error").iter().all(|decl| {
+                matches!(decl, SemanticId::Decl(key) if db.workspace_id_of(key.file_id).is_none_or(|id| id.is_std()))
+            })
+    })
 }
 
 /// When a member implementation function (`function Test.e()`) has no `---@return`, use the return type
@@ -2828,10 +2950,25 @@ fn callee_closure_syntax(facts: &FileFacts, callee: LuaExpr) -> Option<LuaSyntax
             decl.value_expr_syntax
         }
         LuaExpr::IndexExpr(index_expr) => {
-            let (owner, name) = member_ref_from_index_expr(facts, &index_expr)?;
+            let member_use = facts.member_use(index_expr.get_syntax_id())?;
+            let receiver = member_use.receiver.as_ref()?;
             let member = facts
-                .members_of_owner(&owner)
-                .find(|m| m.key.name() == Some(name.as_str()))?;
+                .members_of_receiver_key(receiver, &member_use.key)
+                .next()
+                .or_else(|| {
+                    member_use.has_direct_owner().then_some(())?;
+                    if let Some(key_expr) = member_use.key_expr {
+                        return facts
+                            .members_of_owner_computed_key(member_use.owner.as_ref()?, key_expr)
+                            .next();
+                    }
+                    facts
+                        .members_of_owner(member_use.owner.as_ref()?)
+                        .find(|member| {
+                            member.key == member_use.key
+                                && !matches!(member.source, MemberSource::Runtime { .. })
+                        })
+                })?;
             member.value_syntax
         }
         LuaExpr::ClosureExpr(closure) => Some(closure.get_syntax_id()),
@@ -3135,6 +3272,21 @@ fn expr_type_node(
                 Some(BinaryOperator::OpOr) | Some(BinaryOperator::OpAnd) => {
                     if let Some((left, right)) = binary.get_exprs() {
                         let mut shell = expr_type(db, facts, file, config, left).first_result();
+                        if op == Some(BinaryOperator::OpOr) {
+                            // or 的左侧只保留真值, 右侧继续参与固定点合并.
+                            shell.candidates.retain_mut(|candidate| match candidate {
+                                TypeCandidate::Primitive(PrimitiveType::Nil)
+                                | TypeCandidate::Literal(
+                                    LiteralShell::Nil | LiteralShell::Boolean(false),
+                                ) => false,
+                                TypeCandidate::Primitive(PrimitiveType::Boolean) => {
+                                    *candidate =
+                                        TypeCandidate::Literal(LiteralShell::Boolean(true));
+                                    true
+                                }
+                                _ => true,
+                            });
+                        }
                         shell.merge(&expr_type(db, facts, file, config, right).first_result());
                         return shell;
                     }
@@ -3341,21 +3493,15 @@ fn expr_type_index(
     index_expr: LuaIndexExpr,
     prefix_shell: TypeShell,
 ) -> TypeShell {
-    let Some((owner, name)) = member_ref_from_index_expr(facts, &index_expr) else {
+    let Some(member_use) = facts.member_use(index_expr.get_syntax_id()) else {
         return TypeShell::unknown();
     };
-    // 1. In-file members (owner key).
-    if let Some(member) = facts
-        .members_of_owner(&owner)
-        .find(|m| m.key.name() == Some(name.as_str()))
+    if let Some(member_id) = resolve_member_id(db, facts, member_use)
+        && let SemanticId::Member(location) = &member_id
     {
-        return member_type(db, file, config, member.id.clone());
+        return member_type(db, location.file_id, config, member_id);
     }
-    // 2/3. Phase 2: cross-file merged lookup + type-member fallback (requires workspace).
-    // 2. Cross-file members by owner key + resolved concrete id key.
-    if let Some(shell) = member_type_via_owner(db, config, &owner, &name) {
-        return shell;
-    }
+    let name = member_use.key.to_path();
     // 3. If the prefix type is a named class/export name -> cross-file owner members (@field + runtime), then inherited @fields.
     for candidate in &prefix_shell.candidates {
         // Generic instantiation `Box<number>`: member types contain `Generic(T)`, substitute with actual args.
@@ -3410,7 +3556,7 @@ fn expr_type_index(
             if let Some(def) = def {
                 let mut visited = Vec::new();
                 if let Some(shell) =
-                    type_member(db, facts, file, def.id.clone(), &name, &mut visited)
+                    type_member(db, facts, file, config, def.id.clone(), &name, &mut visited)
                 {
                     return shell;
                 }
@@ -3639,64 +3785,4 @@ fn require_module_name(call_expr: &LuaCallExpr) -> Option<String> {
         },
         _ => None,
     }
-}
-
-/// Index expression -> `(owner, name)` (member reference resolution).
-pub(crate) fn member_ref_from_index_expr(
-    facts: &FileFacts,
-    index_expr: &LuaIndexExpr,
-) -> Option<(SemanticId, SmolStr)> {
-    let name = SmolStr::new(index_expr.get_index_key()?.get_path_part());
-    let prefix = index_expr.get_prefix_expr()?;
-    let mut segments = Vec::new();
-    let owner = resolve_expr_root(facts, prefix, &mut segments)?;
-    Some((owner, name))
-}
-
-fn resolve_expr_root(
-    facts: &FileFacts,
-    expr: LuaExpr,
-    segments: &mut Vec<SmolStr>,
-) -> Option<SemanticId> {
-    // Deep member chains: expand IndexExpr with an explicit task stack to avoid native stack recursion.
-    let mut current = expr;
-    let owner = loop {
-        match current {
-            LuaExpr::ParenExpr(paren) => {
-                current = paren.get_expr()?;
-            }
-            LuaExpr::IndexExpr(parent) => {
-                segments.push(SmolStr::new(parent.get_index_key()?.get_path_part()));
-                current = parent.get_prefix_expr()?;
-            }
-            LuaExpr::NameExpr(name_expr) => {
-                let name = name_expr.get_name_text()?;
-                if name == "_ENV" || name == "_G" {
-                    break SemanticId::name(SmolStr::new(name));
-                }
-                let offset = name_expr.get_position();
-                if let Some(decl) = facts.find_visible_decl_before_offset(&name, offset)
-                    && !matches!(decl.kind, DeclKind::Global)
-                {
-                    if decl.is_implicit_self {
-                        return implicit_self_receiver_prefix(decl, &name_expr)
-                            .and_then(|receiver| resolve_expr_root(facts, receiver, segments))
-                            .or_else(|| Some(decl.id.clone()));
-                    }
-                    break decl.id.clone();
-                }
-                break SemanticId::name(SmolStr::new(name));
-            }
-            _ => return None,
-        }
-    };
-    if let SemanticId::Name(root) = &owner {
-        let mut path = root.as_str().to_string();
-        for s in segments.iter().rev() {
-            path.push('.');
-            path.push_str(s);
-        }
-        return Some(SemanticId::name(SmolStr::new(path)));
-    }
-    Some(owner)
 }

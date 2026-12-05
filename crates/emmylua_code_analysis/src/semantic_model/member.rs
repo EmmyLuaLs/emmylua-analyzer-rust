@@ -1,17 +1,17 @@
+use super::flow;
 use std::rc::Rc;
 
-use emmylua_parser::{LuaAstNode, LuaTableExpr, LuaTableField};
-use hashbrown::HashMap;
+use emmylua_parser::{LuaAstNode, LuaExpr, LuaTableExpr, LuaTableField};
+use hashbrown::{HashMap, HashSet};
 
 use crate::semantic_db::def::{DeclKind, MemberRef, SemanticId, TypeDef, TypeDefKind};
 use crate::semantic_model::infer::unify::{self, TplBindings};
-use crate::semantic_model::type_eval::{map_type, substitute_named_refs, with_expanded_alias};
+use crate::semantic_model::type_eval::{substitute_named_refs, with_expanded_alias};
 use crate::{FileId, GenericTplId, InFiled, LuaMemberKey, LuaObjectType, LuaType};
 use crate::{Member, semantic_db::facts::FileFacts};
 use smol_str::SmolStr;
 
 use super::SemanticModel;
-use super::infer::vm::reassign_function_generics_to_func_ids;
 use super::table_constructor::expanded_results;
 
 /// Maximum inheritance/parent-type depth expanded during member lookup.
@@ -73,7 +73,16 @@ pub(crate) fn class_fields(model: &SemanticModel, target: &LuaType) -> LuaObject
 pub(super) fn member_infos_all(model: &SemanticModel, prefix_type: &LuaType) -> Vec<MemberInfo> {
     let mut out = Vec::new();
     let mut visited = Vec::new();
-    collect_members(model, prefix_type, None, None, &mut visited, &mut out, None);
+    collect_members(
+        model,
+        prefix_type,
+        None,
+        None,
+        &mut visited,
+        &mut out,
+        None,
+        MemberCollectMode::Effective,
+    );
     out
 }
 
@@ -154,6 +163,7 @@ fn find_type_def_member(
             visited,
             &mut infos,
             Some(key),
+            MemberCollectMode::Effective,
         );
         if let Some(info) = infos.into_iter().next() {
             visited.pop();
@@ -205,7 +215,7 @@ pub(super) fn inherited_base_types(
         .collect()
 }
 
-fn direct_member_info(
+pub(super) fn direct_member_info(
     model: &SemanticModel,
     prefix_type: &LuaType,
     key: &LuaMemberKey,
@@ -392,7 +402,7 @@ pub(crate) fn member_info_impl(
     None
 }
 
-/// Members with the given key of a prefix type (all matches, overload scenario).
+/// The effective member of the key for a prefix type (first declaration per key).
 ///
 /// Keyed lookup must not enumerate every member of the owner: assignment-heavy files
 /// (`local M = {}; M.a = 1; M.b = 2; ...`) would otherwise become O(N^2).
@@ -401,25 +411,24 @@ pub fn member_infos_with_key(
     prefix_type: &LuaType,
     key: &LuaMemberKey,
 ) -> Vec<MemberInfo> {
-    let mut out = Vec::new();
-    let mut visited = Vec::new();
-    collect_members(
+    dedup_by_key(member_infos_with_key_mode(
         model,
         prefix_type,
-        None,
-        None,
-        &mut visited,
-        &mut out,
-        Some(key),
-    );
-    dedup_by_key(out)
+        key,
+        MemberCollectMode::Effective,
+    ))
 }
 
-/// Members with the given key of a prefix type (all matches, no dedup; duplicate `@field` lines are kept as overloads).
-pub(crate) fn member_infos_with_key_all(
+/// Members with the given key of a prefix type under the given collection mode.
+///
+/// - `Effective`:  keeps the highest-priority layer's declarations: same-key declarations in later layers
+///   are shadowed, while repeated `@field` lines inside the winning layer stay as overloads.
+/// - `AllDefinitions`: keeps every definition site, including declarations shadowed by a higher layer.
+pub fn member_infos_with_key_mode(
     model: &SemanticModel,
     prefix_type: &LuaType,
     key: &LuaMemberKey,
+    mode: MemberCollectMode,
 ) -> Vec<MemberInfo> {
     let mut out = Vec::new();
     let mut visited = Vec::new();
@@ -431,6 +440,7 @@ pub(crate) fn member_infos_with_key_all(
         &mut visited,
         &mut out,
         Some(key),
+        mode,
     );
     out
 }
@@ -444,17 +454,22 @@ pub fn member_type(
     member_info(model, prefix_type, key).map(|info| info.typ)
 }
 
-/// Returns the second argument type of `setmetatable(t, mt)` for the given `t` table identity.
-/// Supports a table literal as the first argument, and also a local name indirection (`local t = {...}; setmetatable(t, mt)`).
-pub(crate) fn table_metatable_type(
+/// Use the reaching attachments when the read site is available. Type-only
+/// callers can still look up a metatable by the identity of its table literal.
+pub(crate) fn metatable_type(
     model: &SemanticModel,
-    table: &InFiled<rowan::TextRange>,
+    expr: Option<&LuaExpr>,
+    table: Option<&InFiled<rowan::TextRange>>,
 ) -> Option<LuaType> {
+    if let Some(metatable) = expr.and_then(|expr| flow::metatable_type_at(model, expr)) {
+        return Some(metatable);
+    }
+    let table = table?;
     // Cross-file: a diagnostic/consumer model's `type_of_expr` may return Unknown for expressions in the defining file,
     // so delegate to the model for the file containing the table.
     if model.file_id() != table.file_id {
         let foreign = model.model_for(table.file_id);
-        return table_metatable_type(&foreign, table);
+        return metatable_type(&foreign, None, Some(table));
     }
     let facts = model.file_facts_of(table.file_id)?;
     for &(first_range, first_syntax, metatable_syntax) in facts.setmetatable_calls() {
@@ -490,7 +505,7 @@ pub(crate) fn table_metatable_index_info(
     model: &SemanticModel,
     table: &InFiled<rowan::TextRange>,
 ) -> Option<MemberInfo> {
-    let metatable_ty = table_metatable_type(model, table)?;
+    let metatable_ty = metatable_type(model, None, Some(table))?;
     let key = LuaMemberKey::Name(SmolStr::new("__index"));
     member_info(model, &metatable_ty, &key)
 }
@@ -524,36 +539,6 @@ pub fn find_self_return_cast_member(model: &SemanticModel, name: &str) -> Option
     None
 }
 
-/// Test-only counter guarding the keyed member query against accidentally
-/// falling back to full-owner enumeration.
-///
-/// Thread-local, and test-only. The harness runs tests in parallel, so a
-/// process-global counter lets unrelated tests inflate the value between a
-/// `reset()` and the assertion, which made the `p4_5` guards fail intermittently
-/// (~2 failing runs in 4 with `cargo test -p emmylua_code_analysis --lib`). Test
-/// instrumentation has no business in shipped code, so this never reaches a
-/// production build.
-#[cfg(test)]
-pub(crate) mod query_metrics {
-    use std::cell::Cell;
-
-    thread_local! {
-        static FULL_OWNER_MEMBER_SCANS: Cell<u32> = const { Cell::new(0) };
-    }
-
-    pub(crate) fn record_full_owner_member_scan() {
-        FULL_OWNER_MEMBER_SCANS.with(|count| count.set(count.get() + 1));
-    }
-
-    pub(crate) fn reset() {
-        FULL_OWNER_MEMBER_SCANS.with(|count| count.set(0));
-    }
-
-    pub(crate) fn full_owner_member_scans() -> u32 {
-        FULL_OWNER_MEMBER_SCANS.with(Cell::get)
-    }
-}
-
 /// Owner member refs for a query.
 ///
 /// For a named key this uses the owner/name bucket (O(matches)); only unkeyed or
@@ -569,11 +554,7 @@ fn owner_member_refs(
             .iter()
             .cloned()
             .collect(),
-        _ => {
-            #[cfg(test)]
-            query_metrics::record_full_owner_member_scan();
-            model.members_of_owner(owner).iter().cloned().collect()
-        }
+        _ => model.members_of_owner(owner).iter().cloned().collect(),
     }
 }
 
@@ -581,6 +562,15 @@ fn push_member_info(out: &mut Vec<MemberInfo>, filter: Option<&LuaMemberKey>, in
     if filter.is_none_or(|key| &info.key == key) {
         out.push(info);
     }
+}
+
+/// How member collection treats same-key declarations from different layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberCollectMode {
+    /// Effective members: a declaration in an earlier layer shadows the same key in later layers.
+    Effective,
+    /// All definitions: shadowed declarations are kept so every definition site stays reachable.
+    AllDefinitions,
 }
 
 fn collect_members(
@@ -591,6 +581,7 @@ fn collect_members(
     visited: &mut Vec<SemanticId>,
     out: &mut Vec<MemberInfo>,
     filter: Option<&LuaMemberKey>,
+    mode: MemberCollectMode,
 ) {
     match prefix_type {
         // Named type: @field + inheritance + runtime value members.
@@ -607,6 +598,7 @@ fn collect_members(
                             visited,
                             out,
                             filter,
+                            mode,
                         );
                     });
                     return;
@@ -650,6 +642,7 @@ fn collect_members(
                             visited,
                             out,
                             filter,
+                            mode,
                         );
                         return;
                     }
@@ -662,6 +655,7 @@ fn collect_members(
                     visited,
                     out,
                     filter,
+                    mode,
                 );
             }
         }
@@ -671,7 +665,7 @@ fn collect_members(
                 && def.kind == TypeDefKind::Alias
             {
                 with_expanded_alias(model, prefix_type, |expanded| {
-                    collect_members(model, expanded, None, None, visited, out, filter);
+                    collect_members(model, expanded, None, None, visited, out, filter, mode);
                 });
                 return;
             }
@@ -704,6 +698,7 @@ fn collect_members(
                 visited,
                 out,
                 filter,
+                mode,
             );
         }
         // Anonymous table literal: field members of the synthesized owner (file, range).
@@ -780,6 +775,7 @@ fn collect_members(
                     visited,
                     out,
                     filter,
+                    mode,
                 );
             }
         }
@@ -787,16 +783,22 @@ fn collect_members(
         LuaType::Union(union) => {
             for component in union.iter() {
                 let mut component_members = Vec::new();
+                let mut component_visited = visited.clone();
                 collect_members(
                     model,
                     component,
                     bindings,
                     name_bindings,
-                    visited,
+                    &mut component_visited,
                     &mut component_members,
                     filter,
+                    mode,
                 );
                 for info in component_members {
+                    if mode == MemberCollectMode::AllDefinitions {
+                        push_declaration_info(out, filter, info);
+                        continue;
+                    }
                     if let Some(existing) = out.iter_mut().find(|existing| existing.key == info.key)
                     {
                         if existing.typ != info.typ {
@@ -887,6 +889,8 @@ fn expand_table_multi_return_member(
 }
 
 /// Named type members: this class's `@field` → parent type recursion → runtime value members.
+///
+/// Each layer shadows the layers before it by key, while overloads inside one layer stay complete.
 fn collect_type_def_members(
     model: &SemanticModel,
     def: &TypeDef,
@@ -895,22 +899,37 @@ fn collect_type_def_members(
     visited: &mut Vec<SemanticId>,
     out: &mut Vec<MemberInfo>,
     filter: Option<&LuaMemberKey>,
+    mode: MemberCollectMode,
 ) {
     if visited.contains(&def.id) || visited.len() >= MAX_MEMBER_INHERITANCE_DEPTH {
         return;
     }
     visited.push(def.id.clone());
+    let mut shadowed = HashSet::new();
+    let mut layer = Vec::new();
 
     // 1. This class's `@field` (workspace member index, cross-file).
     for member_ref in owner_member_refs(model, &def.id, filter) {
         if let Some(info) = member_info_of(model, &member_ref, bindings, name_bindings) {
-            push_member_info(out, filter, info);
+            push_member_info(&mut layer, filter, info);
         }
     }
+    push_member_layer(out, &mut shadowed, layer, mode);
 
     // 2. Parent types
     for super_type in inherited_base_types(model, def, bindings, name_bindings) {
-        collect_members(model, &super_type, None, None, visited, out, filter);
+        let mut layer = Vec::new();
+        collect_members(
+            model,
+            &super_type,
+            None,
+            None,
+            visited,
+            &mut layer,
+            filter,
+            mode,
+        );
+        push_member_layer(out, &mut shadowed, layer, mode);
     }
 
     // 3. Runtime value members: members of the type's runtime value decl (same-file same-name `local M = {}`) (`M.x = 1`).
@@ -918,11 +937,55 @@ fn collect_type_def_members(
         if owner == def.id {
             continue;
         }
+        let mut layer = Vec::new();
         for member_ref in owner_member_refs(model, &owner, filter) {
             if let Some(info) = member_info_of(model, &member_ref, bindings, name_bindings) {
-                push_member_info(out, filter, info);
+                push_member_info(&mut layer, filter, info);
             }
         }
+        push_member_layer(out, &mut shadowed, layer, mode);
+    }
+}
+
+fn push_member_layer(
+    out: &mut Vec<MemberInfo>,
+    shadowed: &mut HashSet<LuaMemberKey>,
+    layer: Vec<MemberInfo>,
+    mode: MemberCollectMode,
+) {
+    if mode == MemberCollectMode::AllDefinitions {
+        for info in layer {
+            push_declaration_info(out, None, info);
+        }
+        return;
+    }
+    let visible: Vec<_> = layer
+        .into_iter()
+        .filter(|info| !shadowed.contains(&info.key))
+        .collect();
+    shadowed.extend(visible.iter().map(|info| info.key.clone()));
+    out.extend(visible);
+}
+
+/// Appends a definition site, skipping declarations that are already collected.
+fn push_declaration_info(
+    out: &mut Vec<MemberInfo>,
+    filter: Option<&LuaMemberKey>,
+    info: MemberInfo,
+) {
+    if filter.is_some_and(|key| &info.key != key) {
+        return;
+    }
+    let duplicate = match (&info.id, info.file_id) {
+        (Some(id), Some(file_id)) => out
+            .iter()
+            .any(|existing| existing.file_id == Some(file_id) && existing.id.as_ref() == Some(id)),
+        _ => out.iter().any(|existing| {
+            existing.id.is_none() && existing.key == info.key && existing.typ == info.typ
+        }),
+    };
+    if !duplicate {
+        out.push(info);
     }
 }
 
@@ -1031,7 +1094,7 @@ pub(super) fn projected_member_type(
         if member_ref.file_id == model.file_id() {
             let expr_ty = model.type_of_expr(value_syntax);
             // Table literal closure fields need a callable real signature; class methods keep the original wide Function projection.
-            if model.is_initializer_table_field(&member_ref.id, &member)
+            if model.is_initializer_table_field(&member)
                 && let Some(fun) = model.type_of_signature_in_file(member_ref.file_id, value_syntax)
             {
                 typ = LuaType::DocFunction(Rc::new(fun));
@@ -1060,15 +1123,6 @@ pub(super) fn projected_member_type(
     {
         typ = LuaType::from_vec(vec![typ, LuaType::Nil]);
     }
-    // Function generics need separate IDs before class substitution, including
-    // functions inside lazy alias arguments.
-    typ = map_type(&typ, &mut |ty| match ty {
-        LuaType::DocFunction(fun) if !fun.get_generic_params().is_empty() => {
-            let fun = reassign_function_generics_to_func_ids(fun.as_ref().clone());
-            Some(LuaType::DocFunction(Rc::new(fun)))
-        }
-        _ => None,
-    });
     if let Some(bindings) = bindings {
         typ = unify::substitute(&typ, bindings);
     }
@@ -1112,8 +1166,7 @@ mod tests {
     use lsp_types::Uri;
 
     use crate::{
-        Emmyrc, EmmyrcLuaVersion, LuaGenericType, LuaType, LuaTypeDeclId, LuaUnionType,
-        SemanticDatabase,
+        Emmyrc, EmmyrcLuaVersion, LuaGenericType, LuaType, LuaTypeDeclId, SemanticDatabase,
     };
 
     use super::*;
@@ -1181,6 +1234,58 @@ mod tests {
         }
         assert!(found_randomseed, "未找到 math.randomseed");
         assert!(found_time, "未找到 os.time");
+    }
+
+    /// Workspace global classes extend matching stdlib modules even when the
+    /// stdlib declares the module class under a different name
+    /// (`---@class oslib` + `os = {}`); members merge by global name.
+    fn check_stdlib_global_class_extension(with_assignment: bool) {
+        let modules = [
+            ("os", "date"),
+            ("table", "insert"),
+            ("math", "abs"),
+            ("io", "open"),
+            ("package", "searchpath"),
+            ("coroutine", "create"),
+            ("debug", "traceback"),
+            ("utf8", "len"),
+            ("string", "format"),
+        ];
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut sources = Vec::new();
+        for (module, _) in modules {
+            let mut source =
+                format!("---@meta\n---@class {module}\n---@field custom_extra fun(): string\n");
+            if with_assignment {
+                source.push_str(&format!("\n---@type {module}\n{module} = {{}}\n"));
+            }
+            ws.def_file(&format!("{module}.lua"), &source);
+            sources.push((module, source));
+        }
+
+        for ((module, std_member), (_, source)) in modules.into_iter().zip(sources) {
+            for expected in [std_member, "custom_extra"] {
+                let expr = format!("{module}.{expected}");
+                let ty = ws.expr_ty(&expr);
+                assert!(
+                    ty.is_function(),
+                    "{expr} must resolve to a function type, got {ty:?} \
+                     (assignment: {with_assignment})\n{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_stdlib_global_class_extension_without_assignment() {
+        check_stdlib_global_class_extension(false);
+    }
+
+    /// The same extension with an explicit global declaration: workspace members
+    /// are added, but stdlib members must stay available.
+    #[test]
+    fn test_stdlib_global_class_extension_with_assignment() {
+        check_stdlib_global_class_extension(true);
     }
 
     /// LuaJIT workspace: set the runtime version before `init_std_lib`, because
@@ -1355,10 +1460,10 @@ mod tests {
             "---@class A\n---@field x number\n---@class B\n---@field y string\nlocal A = {}\nlocal B = {}",
         );
         let model = env.model();
-        let union = LuaType::Union(Rc::new(LuaUnionType::from_vec(vec![
+        let union = LuaType::union(vec![
             LuaType::Ref(LuaTypeDeclId::global("A")),
             LuaType::Ref(LuaTypeDeclId::global("B")),
-        ])));
+        ]);
         let infos = model.member_infos(&union);
         let map = member_map(&infos);
         assert_eq!(map.get("x"), Some(&LuaType::Number));

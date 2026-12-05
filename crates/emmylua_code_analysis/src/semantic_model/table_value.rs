@@ -1,13 +1,16 @@
-//! Supplied constructor values, or stable inferred fields of a table reference.
-//!
-//! Field flow affects field reads, not the structural type of the whole table.
+//! Constructor values and inferred field contracts for whole-table checks.
+
+use std::cell::OnceCell;
 
 use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaTableExpr};
 use hashbrown::HashSet;
 use rowan::TextRange;
 
 use super::SemanticModel;
-use super::member::{member_infos_all, member_infos_with_key_all, table_metatable_index_info};
+use super::flow::LocalTableFlow;
+use super::member::{
+    MemberCollectMode, member_infos_all, member_infos_with_key_mode, table_metatable_index_info,
+};
 use super::table_constructor::{ConstructorValue, TableConstructor, member_key};
 use super::type_check::TypeCheckFailReason;
 use super::type_eval::expand_alias_branches;
@@ -18,6 +21,8 @@ pub(crate) struct TableValue<'db> {
     identity: InFiled<TextRange>,
     constructor: TableConstructor,
     is_constructor: bool,
+    source: Option<(LuaTableExpr, TextRange)>,
+    local_flow: OnceCell<Option<LocalTableFlow<'db>>>,
 }
 
 impl<'db> TableValue<'db> {
@@ -45,11 +50,16 @@ impl<'db> TableValue<'db> {
                     .any(|call| expr.value.contains_range(call.get_range()))
         });
         let constructor = TableConstructor::new(&model, &table);
+        let source = expression
+            .filter(|expr| !is_constructor && expr.file_id == identity.file_id)
+            .map(|expr| (table, expr.value));
         Ok(Self {
             model,
             identity: identity.clone(),
             constructor,
             is_constructor,
+            source,
+            local_flow: OnceCell::new(),
         })
     }
 
@@ -60,6 +70,7 @@ impl<'db> TableValue<'db> {
     fn own_member_value(
         &self,
         key: &LuaMemberKey,
+        check_presence: bool,
     ) -> Result<Option<ConstructorValue<'_>>, TypeCheckFailReason> {
         let initial = self.constructor.member_value(key)?;
         if self.is_constructor {
@@ -71,10 +82,11 @@ impl<'db> TableValue<'db> {
         // Otherwise, use the assignment that adds the field to this table.
         let member = self.model.require_complete(|| {
             let facts = self.model.file_facts();
-            member_infos_with_key_all(
+            member_infos_with_key_mode(
                 &self.model,
                 &LuaType::TableConst(self.identity.clone()),
                 key,
+                MemberCollectMode::AllDefinitions,
             )
             .into_iter()
             .find(|info| {
@@ -109,6 +121,18 @@ impl<'db> TableValue<'db> {
             .model
             .require_complete(|| expand_alias_branches(&self.model, &typ))?
             .ok_or(TypeCheckFailReason::Unresolved)?;
+        let typ = if check_presence
+            && matches!(key, LuaMemberKey::Name(_))
+            && let Some((table, range)) = &self.source
+            && let Some(flow) = self
+                .local_flow
+                .get_or_init(|| LocalTableFlow::new(&self.model, table, *range))
+        {
+            self.model
+                .require_complete(|| flow.refine_field_type(&self.model, key, typ, has_initial))?
+        } else {
+            typ
+        };
         Ok(Some(ConstructorValue { typ, expr: None }))
     }
 
@@ -116,7 +140,7 @@ impl<'db> TableValue<'db> {
         &self,
         key: &LuaMemberKey,
     ) -> Result<Option<ConstructorValue<'_>>, TypeCheckFailReason> {
-        let actual = self.own_member_value(key)?;
+        let actual = self.own_member_value(key, true)?;
         if self.is_constructor
             || actual
                 .as_ref()
@@ -140,7 +164,7 @@ impl<'db> TableValue<'db> {
             match index.map(|info| info.typ) {
                 Some(LuaType::TableConst(table)) => {
                     let prototype = Self::new(&self.model, &table, None)?;
-                    let value = prototype.own_member_value(key)?;
+                    let value = prototype.own_member_value(key, false)?;
                     if let Some(value) = value {
                         push_present_types(&mut types, &value.typ);
                         if !value.typ.is_nullable() {
@@ -217,7 +241,7 @@ impl<'db> TableValue<'db> {
             Err(err) => values.push(Err(err)),
         }
         for key in keys {
-            match self.own_member_value(&key) {
+            match self.own_member_value(&key, false) {
                 Ok(Some(value)) if value.typ != LuaType::Nil => {
                     if let Some(key) = key.to_index_type() {
                         values.push(Ok((key, value)));

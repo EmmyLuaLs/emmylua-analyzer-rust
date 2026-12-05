@@ -13,7 +13,7 @@ use crate::semantic_db::def::SemanticId;
 use crate::semantic_model::SemanticModel;
 use crate::{
     LuaArrayType, LuaFunctionType, LuaGenericType, LuaMemberKey, LuaObjectType, LuaTupleStatus,
-    LuaTupleType, LuaType, LuaTypeDeclId, TypeDefKind, VariadicType,
+    LuaTupleType, LuaType, LuaTypeDeclId, LuaTypeNode, TypeDefKind, VariadicType,
 };
 
 use super::unify::{self, TplBindings};
@@ -169,8 +169,7 @@ fn expand_union_alias_members(model: &SemanticModel, ty: &mut LuaType) {
 
 /// Resolve the `self` type of a callable type.
 ///
-/// Mirrors the old `call_operator_self_type`: only `---@overload` /
-/// `---@operator call` on a `---@class` provides `self`; plain function types do not.
+/// Only `---@overload` / `---@operator call` on a `---@class` provides `self`; plain function types do not.
 /// A union keeps only callable members, aliases pass through to the real callable type,
 /// and if an intersection is callable as a whole, `self` is the whole intersection.
 pub(crate) fn call_operator_self_type(model: &SemanticModel, ty: &LuaType) -> Option<LuaType> {
@@ -231,8 +230,8 @@ fn call_operator_self_type_inner(
         }
         LuaType::Union(union) => {
             let mut callable = Vec::new();
-            for member in union.into_vec() {
-                if let Some(self_ty) = call_operator_self_type_inner(model, &member, visited) {
+            for member in union.iter() {
+                if let Some(self_ty) = call_operator_self_type_inner(model, member, visited) {
                     if !callable.contains(&self_ty) {
                         callable.push(self_ty);
                     }
@@ -392,7 +391,7 @@ fn type_contains_tpl_ref(ty: &LuaType) -> bool {
         TplRef(_) => true,
         Array(array) => type_contains_tpl_ref(array.get_base()),
         Tuple(tuple) => tuple.get_types().iter().any(type_contains_tpl_ref),
-        Union(union) => union.into_vec().iter().any(type_contains_tpl_ref),
+        Union(union) => union.iter().any(type_contains_tpl_ref),
         Intersection(intersection) => intersection.get_types().iter().any(type_contains_tpl_ref),
         Generic(generic) => generic.get_params().iter().any(type_contains_tpl_ref),
         TableGeneric(generic) => generic.iter().any(type_contains_tpl_ref),
@@ -423,6 +422,14 @@ fn type_contains_tpl_ref(ty: &LuaType) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a parameter type contains a named (`Ref`/`Def`/`Generic`) component that
+/// can accept a structurally compatible table literal. Optional named parameters are
+/// projected as `T | nil`, so the check must visit union/intersection members and any
+/// other nested type structure.
+fn has_named_type_component(ty: &LuaType) -> bool {
+    ty.any_type(|ty| matches!(ty, LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)))
 }
 
 fn match_call_candidate_impl(
@@ -623,12 +630,7 @@ fn match_call_candidate_impl(
             // default/constraint filling, otherwise `---@param a T?` returns would turn
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
-        } else if matches!(arg_ty, LuaType::Object(_))
-            && matches!(
-                raw_param_ty,
-                LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)
-            )
-        {
+        } else if matches!(arg_ty, LuaType::Object(_)) && has_named_type_component(&raw_param_ty) {
             // Named-type param + table-literal arg: structural matching is handled by type
             // checking/context inference, so accept here to avoid generic unification
             // rejecting `fnA({ hook = function(obj) ... end })`.
@@ -728,13 +730,16 @@ pub fn pcall_return_type(callback_ret: LuaType, include_error_string: bool) -> L
     }
 
     // Only Multi lists separate result slots. Keep a repeated tail as a sequence.
-    let callback_slots = if let LuaType::Variadic(variadic) = &callback_ret
+    let mut callback_slots = if let LuaType::Variadic(variadic) = &callback_ret
         && let VariadicType::Multi(types) = variadic.as_ref()
     {
         types.clone()
     } else {
         vec![callback_ret]
     };
+    if callback_slots.is_empty() && include_error_string {
+        callback_slots.push(LuaType::Nil);
+    }
     let mut slots = vec![LuaType::Boolean];
     for (index, ty) in callback_slots.into_iter().enumerate() {
         let slot = if index == 0 && include_error_string {
@@ -775,15 +780,15 @@ fn pcall_callback_ret_inner(
         LuaType::Any | LuaType::Unknown => Some((LuaType::Unknown, true)),
         LuaType::Union(union) => {
             let mut types = Vec::new();
-            for component in union.into_vec() {
-                if let LuaType::DocFunction(fun) = &component
+            for component in union.iter() {
+                if let LuaType::DocFunction(fun) = component
                     && !call_args.is_empty()
                     && match_call_candidate(model, fun, call_args, false, None).is_none()
                 {
                     continue;
                 }
                 if let Some((ret, _)) =
-                    pcall_callback_ret_inner(model, &component, owner, closure_syntax, call_args)
+                    pcall_callback_ret_inner(model, component, owner, closure_syntax, call_args)
                 {
                     if !types.contains(&ret) {
                         types.push(ret);

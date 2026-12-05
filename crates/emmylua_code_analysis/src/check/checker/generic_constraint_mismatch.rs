@@ -19,7 +19,7 @@ use crate::semantic_model::infer::unify;
 use crate::semantic_model::type_check::is_compatible;
 use crate::{
     FileId, GenericTpl, GenericTplId, LuaFunctionType, LuaIntersectionType, LuaStringTplType,
-    LuaType, LuaUnionType,
+    LuaType,
 };
 
 use super::param_count::first_param_is_self;
@@ -532,17 +532,10 @@ fn bind_owner_generic_type(
                 Some(ty.clone())
             }
         }
-        LuaType::Union(union) => {
-            let types = union
-                .into_vec()
-                .iter()
-                .map(|component| {
-                    bind_owner_generic_type(component, owner_constraints)
-                        .unwrap_or_else(|| component.clone())
-                })
-                .collect();
-            Some(LuaType::Union(Rc::new(LuaUnionType::from_vec(types))))
-        }
+        LuaType::Union(union) => Some(LuaType::union(union.iter().map(|component| {
+            bind_owner_generic_type(component, owner_constraints)
+                .unwrap_or_else(|| component.clone())
+        }))),
         _ => Some(ty.clone()),
     }
 }
@@ -655,8 +648,8 @@ fn collect_tpl_refs(ty: &LuaType, out: &mut Vec<Rc<GenericTpl>>, depth: usize) {
     match ty {
         LuaType::TplRef(tpl) => out.push(tpl.clone()),
         LuaType::Union(union) => {
-            for component in union.into_vec() {
-                collect_tpl_refs(&component, out, depth + 1);
+            for component in union.iter() {
+                collect_tpl_refs(component, out, depth + 1);
             }
         }
         LuaType::Intersection(intersection) => {
@@ -682,8 +675,8 @@ fn collect_str_tpl_refs(ty: &LuaType, out: &mut Vec<Rc<LuaStringTplType>>, depth
     match ty {
         LuaType::StrTplRef(str_tpl) => out.push(str_tpl.clone()),
         LuaType::Union(union) => {
-            for component in union.into_vec() {
-                collect_str_tpl_refs(&component, out, depth + 1);
+            for component in union.iter() {
+                collect_str_tpl_refs(component, out, depth + 1);
             }
         }
         _ => {}
@@ -711,18 +704,18 @@ fn project_doc_type_with(
     substitutions: &HashMap<String, LuaType>,
 ) -> LuaType {
     let Some(tree) = semantic_model.syntax_tree_of(file_id) else {
-        return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+        return semantic_model.project_doc_type(file_id, syntax, &[]);
     };
     let Some(node) = syntax.to_node_from_root(&tree.get_red_root()) else {
-        return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+        return semantic_model.project_doc_type(file_id, syntax, &[]);
     };
     let Some(doc_ty) = LuaDocType::cast(node) else {
-        return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+        return semantic_model.project_doc_type(file_id, syntax, &[]);
     };
     match &doc_ty {
         LuaDocType::Name(name_ty) => {
             let Some(name) = name_ty.get_name_text() else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             if let Some(bound) = substitutions.get(&name) {
                 return bound.clone();
@@ -741,23 +734,23 @@ fn project_doc_type_with(
                     None,
                 )));
             }
-            semantic_model.doc_type_lua_rich_in(file_id, syntax)
+            semantic_model.project_doc_type(file_id, syntax, &[])
         }
         LuaDocType::Unary(unary) => {
             if !unary
                 .get_op_token()
                 .is_some_and(|op| op.get_op() == emmylua_parser::LuaTypeUnaryOperator::Keyof)
             {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             }
             let Some(target) = unary.get_type() else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             let LuaDocType::Name(name_ty) = &target else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             let Some(name) = name_ty.get_name_text() else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             if let Some(bound) = substitutions.get(&name) {
                 return keyof_type(semantic_model, bound);
@@ -778,11 +771,11 @@ fn project_doc_type_with(
                 )));
             }
             keyof_name(semantic_model, file_id, &name)
-                .unwrap_or_else(|| semantic_model.doc_type_lua_rich_in(file_id, syntax))
+                .unwrap_or_else(|| semantic_model.project_doc_type(file_id, syntax, &[]))
         }
         LuaDocType::Binary(binary) => {
             let Some((left, right)) = binary.get_types() else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             let left_ty = project_doc_type_with(
                 semantic_model,
@@ -808,18 +801,18 @@ fn project_doc_type_with(
                     let mut types = Vec::new();
                     for ty in [left_ty, right_ty] {
                         match ty {
-                            LuaType::Union(union) => types.extend(union.into_vec()),
+                            LuaType::Union(union) => types.extend(union.iter().cloned()),
                             other => types.push(other),
                         }
                     }
-                    LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
+                    LuaType::union(types)
                 }
-                _ => semantic_model.doc_type_lua_rich_in(file_id, syntax),
+                _ => semantic_model.project_doc_type(file_id, syntax, &[]),
             }
         }
         LuaDocType::Conditional(conditional) => {
             let Some((condition, true_ty, false_ty)) = conditional.get_types() else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             let take_true = if let LuaDocType::Binary(condition_binary) = &condition {
                 condition_binary.get_types().is_some_and(|(left, right)| {
@@ -855,7 +848,7 @@ fn project_doc_type_with(
                 substitutions,
             )
         }
-        _ => semantic_model.doc_type_lua_rich_in(file_id, syntax),
+        _ => semantic_model.project_doc_type(file_id, syntax, &[]),
     }
 }
 
@@ -881,11 +874,10 @@ fn keyof_type_def(semantic_model: &SemanticModel<'_>, def: &TypeDef) -> LuaType 
     if keys.is_empty() {
         return LuaType::Unknown;
     }
-    let types = keys
-        .into_iter()
-        .map(|name| LuaType::StringConst(smol_str::SmolStr::new(name).into()))
-        .collect();
-    LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
+    LuaType::union(
+        keys.into_iter()
+            .map(|name| LuaType::StringConst(smol_str::SmolStr::new(name).into())),
+    )
 }
 
 fn collect_key_names(

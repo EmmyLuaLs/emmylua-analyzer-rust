@@ -5,6 +5,419 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
+    fn test_field_reads_follow_writes_and_rebinding() {
+        let source = r#"
+            ---@type {text?: string}
+            local value = {}
+            value.text = 'hello'
+            ---@type 'hello'
+            local _first = value.text
+            value.text = 'updated'
+            ---@type 'updated'
+            local _second = value.text
+
+            value = (value)
+            ---@type 'updated'
+            local _same_table = value.text
+
+            value = value or {}
+            ---@type 'updated'
+            local _same_truthy_table = value.text
+
+            value = true and value or {}
+            ---@type 'updated'
+            local _same_selected_table = value.text
+
+            value = {}
+            ---@type string
+            local _stale = value.text -- Error: the new table can have no text field.
+
+            value.text = 'new'
+            ---@type 'new'
+            local _after_write = value.text
+            "#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("value.text -- Error").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_field_reads_use_known_fields_from_the_replacement() {
+        let source = r#"
+            ---@class Replacement
+            ---@field text? string
+
+            ---@param flag boolean
+            local function read(flag)
+                ---@type Replacement
+                local value = {}
+                value.text = 'old'
+
+                value = {text = 'new'}
+                ---@type 'new'
+                local _present = value.text
+
+                local holder = {item = {text = 'old'}, text = 'old'}
+                holder.item = {text = 'current'}
+                holder.text = 'copied'
+                value = holder.item
+                ---@type 'current'
+                local _from_field = value.text
+
+                value = {text = holder.text}
+                ---@type 'copied'
+                local _from_initializer = value.text
+
+                value = flag and {text = 'maybe'} or {}
+                ---@type string
+                local _missing = value.text -- Error: one replacement has no text.
+            end
+            return read
+            "#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("value.text -- Error").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_parallel_field_write_can_change_the_replacement_value() {
+        let source = r#"
+            ---@type {text?: string}
+            local value = {}
+            value.text = 'old'
+            local replacement = {text = 'new'}
+            value, replacement.text = replacement, 'written'
+            ---@type 'written'
+            local _current = value.text
+            ---@type 'new'
+            local _invalid = value.text -- Error: the same assignment overwrites the field.
+            "#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("value.text -- Error").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_field_reads_ignore_rebinding_on_an_unreachable_branch() {
+        let diagnostics = check_source(
+            r#"
+            ---@param flag boolean
+            local function read(flag)
+                ---@type {text?: string}
+                local value = {}
+                value.text = 'set'
+                local _counter = 0
+                if false then
+                    if flag then _counter = 1 else _counter = 2 end
+                    value = {}
+                end
+                ---@type 'set'
+                local _actual = value.text
+            end
+            return read
+            "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            0,
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn test_replacement_from_multiple_reaching_field_writes_keeps_both_types() {
+        let source = r#"
+            ---@param flag boolean
+            local function read(flag)
+                local holder = {item = {text = 'initial'}}
+                if flag then
+                    holder.item = {text = 'first'}
+                else
+                    holder.item = {text = 'second'}
+                end
+
+                ---@type {text?: string}
+                local value = {}
+                value.text = 'previous'
+                value = holder.item
+                ---@type 'first'|'second'
+                local _actual = value.text
+                ---@type 'first'
+                local _too_narrow = value.text -- Error: the other branch writes 'second'.
+            end
+            return read
+            "#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("value.text -- Error").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_parallel_field_assignment_uses_the_correct_result_slot() {
+        let diagnostics = check_source(
+            r#"
+            ---@return integer, string
+            local function values()
+                return 3, 'after'
+            end
+
+            local value = {a = 1, b = 'before'}
+            value.a, value.b = values()
+            ---@type string
+            local _after_call = value.b
+
+            value.a, value.b = value.a
+            ---@type nil
+            local _missing_value = value.b
+            "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            0,
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn test_field_copy_preserves_the_stored_value_cast_rules() {
+        let diagnostics = check_source(
+            r#"
+            ---@type {a: number, b?: number|string}
+            local value = {a = 1}
+            value.a = 3
+            value.b = value.a --[[@cast +string]]
+            ---@type number
+            local _actual = value.b
+            "#,
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn test_assignment_rhs_reads_fields_before_any_target_is_written() {
+        let source = r#"
+            local value = {a = 1, b = 0}
+            value.a, value.b = 2, value.a
+            ---@type 1
+            local _before = value.b
+            ---@type 2
+            local _after = value.a
+
+            value.a = 3
+            value.a, value.b = 4, value.a
+            ---@type 3
+            local _previous = value.b
+            ---@type 4
+            local _current = value.a
+            ---@type 4
+            local _wrong = value.b -- Error: the RHS reads a before it becomes 4.
+
+            value.a = 5
+            value.a, value.b = 6, (value.a)
+            ---@type 5
+            local _parenthesized = value.b
+
+            value.a = 7
+            value.a, value.b = 10, value.a + 1
+            ---@type 8
+            local _compound = value.b
+
+            ---@return 2, string
+            local function offset()
+                return 2, 'second'
+            end
+            value.a, value.b = 11, value.a + offset()
+            ---@type 12
+            local _one_result = value.b
+
+            ---@type 12
+            local _grouped = (value.a + 1)
+            "#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("value.b -- Error").unwrap()
+        );
+    }
+
+    // 闭包整体的行内 cast 不影响闭包内部的操作数和后续变量读取.
+    #[test]
+    fn test_inline_cast_does_not_enter_closure_body() {
+        let diagnostics = check_source(
+            r#"
+            ---@type integer
+            local value = 1
+            local callback = (function()
+                ---@type integer
+                local result = value
+                return result
+            end)--[[@cast +string]]
+            ---@type integer
+            local after = value
+            return callback, after
+            "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            0,
+            "{diagnostics:#?}"
+        );
+    }
+
+    // 键枚举接受字符串键和整数键, 普通枚举仍按表值检查赋值.
+    #[test]
+    fn test_enum_key_assignment_uses_member_keys() {
+        for binding in ["local levels", "M.levels"] {
+            for (flag, value, expected) in [
+                ("(key)", "'debug'", 0),
+                ("(key)", "2", 0),
+                ("(key)", "1", 1),
+                ("(key)", "'warning'", 1),
+                ("(key)", "'missing'", 1),
+                ("", "1", 0),
+                ("", "'warning'", 0),
+                ("", "'debug'", 1),
+            ] {
+                let diagnostics = check_source(&format!(
+                    r#"
+                    local M = {{}}
+                    ---@enum {flag} Level
+                    {binding} = {{ debug = 1, [2] = 'warning' }}
+                    ---@type Level
+                    local level = {value}
+                    return level
+                    "#,
+                ));
+                assert_eq!(
+                    count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+                    expected,
+                    "{flag} / {binding} / {value}: {diagnostics:#?}"
+                );
+            }
+        }
+    }
+
+    // 变量上的行内 cast 应影响当前算术操作数, 后续未断言的读取仍保留可空类型.
+    #[test]
+    fn test_inline_variable_cast_in_arithmetic() {
+        let diagnostics = check_source(
+            r#"
+            ---@param value? integer
+            local function add(value)
+                ---@type integer
+                local result = value--[[@cast -?]] + 1
+                ---@type integer
+                local unchecked = value + 1
+                return result, unchecked
+            end
+            return add
+            "#,
+        );
+        // The unchecked read stays nullable: `value + 1` reports need-check-nil on `value` (as
+        // 0.25.1 does). Its result is an integer, so neither line is an assign mismatch.
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            0,
+            "{diagnostics:#?}"
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+            1,
+            "{diagnostics:#?}"
+        );
+    }
+
+    // 可选字段首次赋值给方法中的 self 成员时不应报告类型不匹配.
+    #[test]
+    fn test_optional_field_assignment_in_method() {
+        let diagnostics = check_source(
+            r#"
+            local M = {}
+
+            ---@class Optional
+            ---@field a? string
+
+            ---@param optional Optional
+            function M:__init(optional)
+                self.a = optional.a
+            end
+            "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            0,
+            "{diagnostics:#?}"
+        );
+    }
+
+    // 两种可选字段写法赋值给空表成员时应具有相同的类型行为.
+    #[test]
+    fn test_optional_field_assignment_to_table() {
+        for field in ["a string?", "a? string"] {
+            let source = format!(
+                r#"
+                local M = {{}}
+                ---@class Optional
+                ---@field {field}
+                ---@param optional Optional
+                local function init(optional)
+                    M.a = optional.a
+                end
+                "#
+            );
+            let diagnostics = check_source(&source);
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+                0,
+                "{field}: {diagnostics:#?}"
+            );
+        }
+    }
+
+    // 可选字段赋给明确声明为 string 的目标时仍需报告类型不匹配.
+    #[test]
+    fn test_optional_field_assignment_respects_required_member() {
+        let diagnostics = check_source(
+            r#"
+            ---@class Required
+            ---@field a string
+            local M = {}
+
+            ---@class Optional
+            ---@field a? string
+
+            ---@param optional Optional
+            function M:__init(optional)
+                self.a = optional.a
+            end
+            "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            1,
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn test_constructor_errors_point_to_the_invalid_value() {
         for (target, constructor, invalid_value) in [
             (
@@ -280,40 +693,45 @@ mod tests {
         }
     }
 
+    // 值枚举在赋值、参数和返回检查中使用同一值集合, 不接受字段名称.
     #[test]
     fn test_string_enum_values_across_assignment_argument_and_return() {
-        for (value, accepted, argument_accepted) in [
-            ("'a'", true, true),
-            ("'b'", true, true),
-            ("'first'", false, true),
-            ("'x'", false, false),
+        for (value, accepted) in [
+            ("'a'", true),
+            ("'b'", true),
+            ("'first'", false),
+            ("'x'", false),
         ] {
             for (code, usage) in [
                 (
                     DiagnosticCode::AssignTypeMismatch,
-                    format!("---@type Kind\nlocal value = {value}"),
+                    format!(
+                        r#"---@type Kind
+                        local value = {value}"#,
+                    ),
                 ),
                 (
                     DiagnosticCode::ParamTypeMismatch,
                     format!(
-                        "---@param value Kind\nlocal function consume(value) end\nconsume({value})"
+                        r#"---@param value Kind
+                        local function consume(value) end
+                        consume({value})"#
                     ),
                 ),
                 (
                     DiagnosticCode::ReturnTypeMismatch,
-                    format!("---@return Kind\nlocal function read() return {value} end"),
+                    format!(
+                        r#"---@return Kind
+                        local function read() return {value} end"#,
+                    ),
                 ),
             ] {
                 let mut ws = VirtualWorkspace::new();
                 let source = format!(
-                    "---@enum Kind\nlocal Kind = {{ first = 'a', second = ('b') }}\n{usage}"
+                    r#"---@enum Kind
+                    local Kind = {{ first = 'a', second = ('b') }}
+                    {usage}"#
                 );
-                // Arguments also accept enum member names.
-                let accepted = if code == DiagnosticCode::ParamTypeMismatch {
-                    argument_accepted
-                } else {
-                    accepted
-                };
                 assert_eq!(ws.has_no_diagnostic(code, &source), accepted, "{source}");
             }
         }
@@ -3177,6 +3595,41 @@ return t
                     "{prefix} / {write}"
                 );
             }
+        }
+    }
+
+    /// `integer? - 1` is `integer`: a nil operand raises, so a result is always an integer.
+    /// The nil is `need-check-nil`'s to report.
+    #[test]
+    fn test_arithmetic_on_optional_integer_is_integer() {
+        for (value, mismatches, nil_checks) in [
+            ("x - 1", 0, 1),
+            ("-x", 0, 1),
+            ("x // 2", 0, 1),
+            // The controls: a float or a non-number component still makes `number`.
+            ("(x or 1.5) - 1", 1, 0),
+            ("(x or '') - 1", 1, 0),
+        ] {
+            let source = format!(
+                r#"
+                ---@return integer?
+                local function g() end
+
+                local x = g()
+                ---@type integer
+                local y = {value}
+                return y
+                "#
+            );
+            let diagnostics = check_source(&source);
+            assert_eq!(
+                (
+                    count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+                    count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+                ),
+                (mismatches, nil_checks),
+                "{value}"
+            );
         }
     }
 }
