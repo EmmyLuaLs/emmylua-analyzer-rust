@@ -378,6 +378,7 @@ impl<'db> SemanticModel<'db> {
     pub fn global_decl(&self, name: &str) -> Option<SemanticId> {
         self.analysis().global_decl(name)
     }
+
     /// Same-workspace global declarations with this name (overload candidates).
     pub fn global_decls_named_for_file(&self, file_id: FileId, name: &str) -> Vec<SemanticId> {
         self.analysis().global_decls_named_for_file(file_id, name)
@@ -387,10 +388,12 @@ impl<'db> SemanticModel<'db> {
     pub fn global_decls_named_primary(&self, name: &str) -> Vec<SemanticId> {
         self.analysis().global_decls_named_primary(name)
     }
+
     pub fn decl_references(&self, decl: &SemanticId) -> Vec<LuaSyntaxId> {
         self.analysis()
             .decl_references(self.view.file_id(), decl.clone())
     }
+
     /// Syntax location -> semantic declaration (mirrors old `find_decl`; M0 supports Decl / Member / TypeDef):
     /// Definition name -> declaration name hit -> index member key -> doc name type -> name use point.
     pub fn find_decl(

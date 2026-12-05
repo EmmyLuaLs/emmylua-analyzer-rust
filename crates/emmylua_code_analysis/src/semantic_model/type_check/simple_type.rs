@@ -1,6 +1,10 @@
 //! Compatibility of base types and constants (fully ported from the old
 //! `semantic::type_check::simple_type`, with db access going through the semantic context).
 
+use super::RequiredChecks;
+use super::TypeCheckFailReason;
+use super::check_general_type_compact;
+use super::fail_reason;
 use crate::FileId;
 use crate::InFiled;
 use crate::TypeDefKind;
@@ -118,11 +122,7 @@ pub fn check_simple_type_compact(
         LuaType::Boolean => {
             // Both values must fit, possibly through different target union members.
             return check_all([true, false].into_iter().map(|value| {
-                super::check_general_type_compact(
-                    context,
-                    &LuaType::BooleanConst(value),
-                    compact_type,
-                )
+                check_general_type_compact(context, &LuaType::BooleanConst(value), compact_type)
             }));
         }
         LuaType::BooleanConst(value) | LuaType::DocBooleanConst(value) => match compact_type {
@@ -273,9 +273,9 @@ fn check_table_record(
         {
             return Ok(());
         }
-        let mut checks = super::RequiredChecks::default();
+        let mut checks = RequiredChecks::default();
         for (index, expected) in fields.get_index_access() {
-            match super::check_general_type_compact(&mut context, &key, index) {
+            match check_general_type_compact(&mut context, &key, index) {
                 Ok(()) => {
                     let expected = LuaType::from_vec(vec![expected.clone(), LuaType::Nil]);
                     return check_constructor_value(
@@ -301,13 +301,13 @@ fn check_constructor_value(
     expected: &LuaType,
 ) -> TypeCheckResult {
     let source = actual.as_ref().map_or(&LuaType::Nil, |value| &value.typ);
-    let result = super::check_general_type_compact(context, source, expected);
+    let result = check_general_type_compact(context, source, expected);
     if context.detail
         && let Some(expr) = actual.as_ref().and_then(|value| value.expr)
-        && let Err(super::TypeCheckFailReason::TypeNotMatchWithReason(reason)) = &result
+        && let Err(TypeCheckFailReason::TypeNotMatchWithReason(reason)) = &result
     {
-        return Err(super::TypeCheckFailReason::TypeNotMatchAtField(Box::new(
-            super::fail_reason::FieldMismatch {
+        return Err(TypeCheckFailReason::TypeNotMatchAtField(Box::new(
+            fail_reason::FieldMismatch {
                 location: InFiled::new(file_id, expr.get_range()),
                 source: source.clone(),
                 target: expected.clone(),
@@ -327,7 +327,7 @@ pub(crate) fn table_index_accepts(
     let mut context = TypeCheckContext::new(model, false);
     context.strict_literals = true;
     let result = key_type(model, key.clone())
-        .and_then(|key| super::check_general_type_compact(&mut context, &key, index));
+        .and_then(|key| check_general_type_compact(&mut context, &key, index));
     !result.is_err_and(|err| err.is_type_not_match())
 }
 
@@ -350,7 +350,7 @@ fn check_table_entries(
     let value_type = LuaType::from_vec(vec![value_type.clone(), LuaType::Nil]);
     check_all(table.field_entries().map(|entry| {
         let (key, actual) = entry?;
-        super::check_general_type_compact(&mut context, &key, key_type)?;
+        check_general_type_compact(&mut context, &key, key_type)?;
         check_constructor_value(&mut context, table_file, Some(actual), &value_type)
     }))
 }
@@ -399,7 +399,7 @@ pub(super) fn check_variadic_type_compact(
     let LuaType::Variadic(target_results) = compact_type else {
         // A single-value context uses only the first result.
         let first = source.get_result_slot_type(0).unwrap_or(LuaType::Nil);
-        return super::check_general_type_compact(context, &first, compact_type);
+        return check_general_type_compact(context, &first, compact_type);
     };
     let (source_max, source_count) = match source {
         LuaType::Variadic(results) => (
@@ -416,7 +416,7 @@ pub(super) fn check_variadic_type_compact(
     let count = target_results
         .get_max_len()
         .unwrap_or_else(|| source_count.max(target_min + 1));
-    let mut checks = super::RequiredChecks::default();
+    let mut checks = RequiredChecks::default();
     for index in 0..count {
         if index >= target_min && source_max.is_some_and(|len| index >= len) {
             break;
@@ -425,9 +425,7 @@ pub(super) fn check_variadic_type_compact(
         let expected = compact_type
             .get_result_slot_type(index)
             .unwrap_or(LuaType::Nil);
-        checks.require(super::check_general_type_compact(
-            context, &actual, &expected,
-        ))?;
+        checks.require(check_general_type_compact(context, &actual, &expected))?;
     }
     checks.finish()
 }
