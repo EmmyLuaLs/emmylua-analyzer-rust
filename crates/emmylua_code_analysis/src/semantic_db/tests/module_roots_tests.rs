@@ -1,11 +1,13 @@
 //! Caller-root and alias regressions ported from the retired LuaModuleIndex tests.
 use crate::semantic_db::SemanticDatabase;
+use crate::semantic_db::tests::portable_test_root;
 use crate::{Emmyrc, EmmyrcWorkspaceModuleMap, FileId, WorkspaceFolder};
 use std::{path::PathBuf, sync::Arc};
 
 fn root() -> PathBuf {
-    crate::semantic_db::tests::portable_test_root()
+    portable_test_root()
 }
+
 fn setup(roots: &[&str], mapping: Option<(&str, &str)>) -> SemanticDatabase {
     let mut db = SemanticDatabase::new();
     let mut config = Emmyrc::default();

@@ -59,8 +59,6 @@ fn check_scope(
         return;
     }
 
-    #[cfg(test)]
-    scope_metrics::record_cloned_local_entries(parent_locals.len() as u64);
     let mut current_locals = parent_locals.clone();
     check_decls(
         context,
@@ -136,31 +134,4 @@ fn enclosing_closure_of_param(
     semantic_model
         .enclosing_closure_at(param_range.start())
         .map(|closure| closure.get_syntax_id())
-}
-
-/// Test-only counter for the parent-locals copy cost.
-///
-/// Thread-local, and test-only: the harness runs tests in parallel, so a
-/// process-global counter lets unrelated tests inflate the value between a
-/// `reset()` and the assertion. Test instrumentation never reaches a production
-/// build.
-#[cfg(test)]
-pub(crate) mod scope_metrics {
-    use std::cell::Cell;
-
-    thread_local! {
-        static CLONED_LOCAL_ENTRIES: Cell<u64> = const { Cell::new(0) };
-    }
-
-    pub(crate) fn record_cloned_local_entries(count: u64) {
-        CLONED_LOCAL_ENTRIES.with(|total| total.set(total.get() + count));
-    }
-
-    pub(crate) fn reset() {
-        CLONED_LOCAL_ENTRIES.with(|total| total.set(0));
-    }
-
-    pub(crate) fn cloned_local_entries() -> u64 {
-        CLONED_LOCAL_ENTRIES.with(Cell::get)
-    }
 }

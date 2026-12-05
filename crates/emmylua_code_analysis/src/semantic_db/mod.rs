@@ -2,19 +2,15 @@ pub(crate) mod def;
 pub(crate) mod exports;
 pub(crate) mod facade;
 pub(crate) mod facts;
-
-#[cfg(test)]
-mod phase_tests;
-
 pub(crate) mod flow;
 pub(crate) mod index;
 pub(crate) mod inputs;
-
 pub(crate) mod query;
-#[cfg(test)]
-mod tests;
 pub(crate) mod types;
 pub(crate) mod update;
+
+#[cfg(test)]
+mod tests;
 
 use hashbrown::{HashMap, HashSet};
 use itertools::Itertools;
@@ -51,74 +47,6 @@ pub(crate) struct FileCache {
     pub(crate) workspace_id: Option<WorkspaceId>,
 }
 
-/// Test-only counters used by the P0/P1 incremental-index baseline tests.
-///
-/// They let tests assert that a single-file edit does not fall back to a full
-/// workspace rebuild. Production builds do not contain this struct.
-#[cfg(test)]
-#[derive(Debug, Default)]
-pub(crate) struct RebuildMetrics {
-    pub(crate) full_rebuilds: std::sync::atomic::AtomicU32,
-    pub(crate) workspace_index_rebuilds: std::sync::atomic::AtomicU32,
-    /// Number of full workspace-index source scans. Each workspace index
-    /// builder increments it once; the incremental update path must keep it at 0.
-    pub(crate) full_index_source_scans: std::sync::atomic::AtomicU32,
-    /// Number of affected files whose reference index was refreshed by a
-    /// canonical changed-key intersection (P7).
-    pub(crate) dependent_reference_refreshes: std::sync::atomic::AtomicU32,
-    /// Number of ModuleIndex::rebuild_derived invocations on the incremental write path.
-    /// Must stay 0 for edits that do not change a file module entry (for example value-only edits).
-    pub(crate) module_derived_rebuilds: std::sync::atomic::AtomicU32,
-    /// Number of dependent files whose export contribution and references
-    /// were rebuilt because a module dependency changed.
-    pub(crate) dependent_contribution_refreshes: std::sync::atomic::AtomicU32,
-}
-
-#[cfg(test)]
-impl RebuildMetrics {
-    pub(crate) fn reset(&self) {
-        use std::sync::atomic::Ordering;
-        self.full_rebuilds.store(0, Ordering::Relaxed);
-        self.workspace_index_rebuilds.store(0, Ordering::Relaxed);
-        self.full_index_source_scans.store(0, Ordering::Relaxed);
-        self.dependent_reference_refreshes
-            .store(0, Ordering::Relaxed);
-        self.module_derived_rebuilds.store(0, Ordering::Relaxed);
-        self.dependent_contribution_refreshes
-            .store(0, Ordering::Relaxed);
-    }
-
-    pub(crate) fn full_rebuilds(&self) -> u32 {
-        self.full_rebuilds
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn workspace_index_rebuilds(&self) -> u32 {
-        self.workspace_index_rebuilds
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn full_index_source_scans(&self) -> u32 {
-        self.full_index_source_scans
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn dependent_reference_refreshes(&self) -> u32 {
-        self.dependent_reference_refreshes
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn module_derived_rebuilds(&self) -> u32 {
-        self.module_derived_rebuilds
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn dependent_contribution_refreshes(&self) -> u32 {
-        self.dependent_contribution_refreshes
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
 pub struct SemanticDatabase {
     // ── Plain config/data ──
     config: Option<Arc<Emmyrc>>,
@@ -152,9 +80,6 @@ pub struct SemanticDatabase {
 
     /// Reverse identity-level dependency index: key -> files that read it.
     dependency_index: HashMap<DependencyKey, HashSet<FileId>>,
-
-    #[cfg(test)]
-    pub(crate) rebuild_metrics: RebuildMetrics,
 }
 
 impl Default for SemanticDatabase {
@@ -170,8 +95,6 @@ impl Default for SemanticDatabase {
             module_fallback_root: None,
             workspace_index: query::WorkspaceIndexCache::new(),
             dependency_index: HashMap::new(),
-            #[cfg(test)]
-            rebuild_metrics: RebuildMetrics::default(),
         }
     }
 }

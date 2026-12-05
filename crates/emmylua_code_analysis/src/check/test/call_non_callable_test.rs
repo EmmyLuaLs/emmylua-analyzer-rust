@@ -1,12 +1,13 @@
 #[cfg(test)]
 mod test {
+    use crate::check;
     use crate::{DiagnosticCode, VirtualWorkspace};
     use lsp_types::NumberOrString;
     use tokio_util::sync::CancellationToken;
 
     #[test]
     fn test_vararg_first_function_is_callable() {
-        let diagnostics = crate::check::test::check_source(
+        let diagnostics = check::test::check_source(
             r#"
             ---@param ... fun(value: integer): integer
             local function apply(...)
@@ -20,7 +21,7 @@ mod test {
 
     #[test]
     fn test_vararg_first_function_checks_arguments() {
-        let diagnostics = crate::check::test::check_source(
+        let diagnostics = check::test::check_source(
             r#"
             ---@param ... fun(value: integer): integer
             local function apply(...)
@@ -30,18 +31,18 @@ mod test {
         "#,
         );
         assert_eq!(
-            crate::check::test::count_by_code(&diagnostics, DiagnosticCode::ParamTypeMismatch),
+            check::test::count_by_code(&diagnostics, DiagnosticCode::ParamTypeMismatch),
             1
         );
         assert_eq!(
-            crate::check::test::count_by_code(&diagnostics, DiagnosticCode::CallNonCallable),
+            check::test::count_by_code(&diagnostics, DiagnosticCode::CallNonCallable),
             0
         );
     }
 
     #[test]
     fn test_vararg_first_number_is_not_callable() {
-        let diagnostics = crate::check::test::check_source(
+        let diagnostics = check::test::check_source(
             r#"
             ---@param ... integer
             local function apply(...)
@@ -51,7 +52,7 @@ mod test {
         "#,
         );
         assert_eq!(
-            crate::check::test::count_by_code(&diagnostics, DiagnosticCode::CallNonCallable),
+            check::test::count_by_code(&diagnostics, DiagnosticCode::CallNonCallable),
             1
         );
     }
@@ -442,6 +443,52 @@ mod test {
             a()
             "#
         ));
+    }
+
+    #[test]
+    fn test_recursive_callable_alias_checks_every_alternative() {
+        let source = r#"
+            ---@alias RecursiveCallback<T> (fun(): T) | RecursiveCallback<T>
+            ---@alias MixedCallback<T> RecursiveCallback<T> | integer
+            ---@param callback RecursiveCallback<string>
+            ---@param mixed MixedCallback<string>
+            local function invoke(callback, mixed)
+                callback()
+                mixed()
+            end
+            return invoke
+        "#;
+
+        let diagnostics = check::test::check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::CallNonCallable);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("mixed()").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_recursive_intersection_requires_a_callable_member() {
+        let source = r#"
+            ---@alias RecursiveNumber<T> integer & RecursiveNumber<T>
+            ---@alias RecursiveFunction<T> (fun(): T) & RecursiveFunction<T>
+            ---@param value RecursiveNumber<string>
+            ---@param callback RecursiveFunction<string>
+            local function invoke(value, callback)
+                value()
+                callback()
+            end
+            return invoke
+        "#;
+
+        let diagnostics = check::test::check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::CallNonCallable);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("value()").unwrap()
+        );
     }
 
     #[test]
