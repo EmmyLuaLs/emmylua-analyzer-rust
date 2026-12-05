@@ -2,19 +2,15 @@ pub(crate) mod def;
 pub(crate) mod exports;
 pub(crate) mod facade;
 pub(crate) mod facts;
-
-#[cfg(test)]
-mod phase_tests;
-
 pub(crate) mod flow;
 pub(crate) mod index;
 pub(crate) mod inputs;
-
 pub(crate) mod query;
-#[cfg(test)]
-mod tests;
 pub(crate) mod types;
 pub(crate) mod update;
+
+#[cfg(test)]
+mod tests;
 
 use hashbrown::{HashMap, HashSet};
 use itertools::Itertools;
@@ -22,7 +18,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use emmylua_parser::{LineIndex, LuaVersionNumber};
+use emmylua_parser::{LineIndex, LuaSyntaxTree, LuaVersionNumber};
 use lsp_types::Uri;
 
 use crate::vfs::file_path_to_uri;
@@ -51,74 +47,6 @@ pub(crate) struct FileCache {
     pub(crate) workspace_id: Option<WorkspaceId>,
 }
 
-/// Test-only counters used by the P0/P1 incremental-index baseline tests.
-///
-/// They let tests assert that a single-file edit does not fall back to a full
-/// workspace rebuild. Production builds do not contain this struct.
-#[cfg(test)]
-#[derive(Debug, Default)]
-pub(crate) struct RebuildMetrics {
-    pub(crate) full_rebuilds: std::sync::atomic::AtomicU32,
-    pub(crate) workspace_index_rebuilds: std::sync::atomic::AtomicU32,
-    /// Number of full workspace-index source scans. Each workspace index
-    /// builder increments it once; the incremental update path must keep it at 0.
-    pub(crate) full_index_source_scans: std::sync::atomic::AtomicU32,
-    /// Number of affected files whose reference index was refreshed by a
-    /// canonical changed-key intersection (P7).
-    pub(crate) dependent_reference_refreshes: std::sync::atomic::AtomicU32,
-    /// Number of ModuleIndex::rebuild_derived invocations on the incremental write path.
-    /// Must stay 0 for edits that do not change a file module entry (for example value-only edits).
-    pub(crate) module_derived_rebuilds: std::sync::atomic::AtomicU32,
-    /// Number of dependent files whose export contribution and references
-    /// were rebuilt because a module dependency changed.
-    pub(crate) dependent_contribution_refreshes: std::sync::atomic::AtomicU32,
-}
-
-#[cfg(test)]
-impl RebuildMetrics {
-    pub(crate) fn reset(&self) {
-        use std::sync::atomic::Ordering;
-        self.full_rebuilds.store(0, Ordering::Relaxed);
-        self.workspace_index_rebuilds.store(0, Ordering::Relaxed);
-        self.full_index_source_scans.store(0, Ordering::Relaxed);
-        self.dependent_reference_refreshes
-            .store(0, Ordering::Relaxed);
-        self.module_derived_rebuilds.store(0, Ordering::Relaxed);
-        self.dependent_contribution_refreshes
-            .store(0, Ordering::Relaxed);
-    }
-
-    pub(crate) fn full_rebuilds(&self) -> u32 {
-        self.full_rebuilds
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn workspace_index_rebuilds(&self) -> u32 {
-        self.workspace_index_rebuilds
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn full_index_source_scans(&self) -> u32 {
-        self.full_index_source_scans
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn dependent_reference_refreshes(&self) -> u32 {
-        self.dependent_reference_refreshes
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn module_derived_rebuilds(&self) -> u32 {
-        self.module_derived_rebuilds
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn dependent_contribution_refreshes(&self) -> u32 {
-        self.dependent_contribution_refreshes
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
 pub struct SemanticDatabase {
     // ── Plain config/data ──
     config: Option<Arc<Emmyrc>>,
@@ -128,7 +56,7 @@ pub struct SemanticDatabase {
     workspace_roots: Arc<[WorkspaceRoot]>,
 
     /// Cached workspace ids derived from `workspace_roots` (always includes
-    /// `REMOTE`, or `MAIN` when no roots are registered).
+    /// `Main`, which also owns files outside every root).
     ///
     /// Refreshed only when roots change, so hot query paths do not allocate a
     /// fresh `Vec`/sort on every call.
@@ -150,11 +78,8 @@ pub struct SemanticDatabase {
     /// Plain merged workspace indexes (type/member/decl/module/reference).
     workspace_index: query::WorkspaceIndexCache,
 
-    /// Reverse identity-level dependency index (P7): key -> files that read it.
+    /// Reverse identity-level dependency index: key -> files that read it.
     dependency_index: HashMap<DependencyKey, HashSet<FileId>>,
-
-    #[cfg(test)]
-    pub(crate) rebuild_metrics: RebuildMetrics,
 }
 
 impl Default for SemanticDatabase {
@@ -163,24 +88,18 @@ impl Default for SemanticDatabase {
             config: None,
             main_root: None,
             workspace_roots: Arc::from(Vec::<WorkspaceRoot>::new()),
-            all_workspace_ids: Arc::from(vec![WorkspaceId::MAIN, WorkspaceId::REMOTE]),
-            workspace_lookup_order: Arc::from(vec![WorkspaceId::MAIN, WorkspaceId::REMOTE]),
+            all_workspace_ids: Arc::from(vec![WorkspaceId::Main]),
+            workspace_lookup_order: Arc::from(vec![WorkspaceId::Main]),
             vfs: Vfs::new(),
             files: HashMap::new(),
             module_fallback_root: None,
             workspace_index: query::WorkspaceIndexCache::new(),
             dependency_index: HashMap::new(),
-            #[cfg(test)]
-            rebuild_metrics: RebuildMetrics::default(),
         }
     }
 }
 
 impl SemanticDatabase {
-    pub(crate) fn file_data_id(&self, file_id: FileId) -> Option<FileId> {
-        self.vfs.file(file_id).map(|_| file_id)
-    }
-
     pub(crate) fn file_data(&self, file_id: FileId) -> Option<&FileData> {
         self.vfs.file(file_id)
     }
@@ -225,27 +144,32 @@ impl SemanticDatabase {
     pub(crate) fn file_facts_of(&self, file_id: FileId) -> Option<&facts::FileFacts> {
         self.file_cache(file_id).map(|cache| &cache.facts)
     }
-    pub(crate) fn flow_tree_of(&self, file_id: FileId) -> &flow::FlowTree {
-        &self
-            .file_cache(file_id)
-            .expect("flow tree must be built before read")
-            .flow
+
+    pub(crate) fn flow_tree_of(&self, file_id: FileId) -> Option<&flow::FlowTree> {
+        self.file_cache(file_id).map(|f| &f.flow)
     }
 
-    pub(crate) fn file_exports_of(&self, file_id: FileId) -> &exports::FileExportContribution {
-        self.file_cache(file_id)
-            .expect("file exports must be built before read")
-            .exports
-            .as_ref()
+    pub(crate) fn file_exports_of(
+        &self,
+        file_id: FileId,
+    ) -> Option<&exports::FileExportContribution> {
+        match self.file_cache(file_id) {
+            Some(cache) => Some(cache.exports.as_ref()),
+            None => None,
+        }
     }
 
-    #[cfg(test)]
+    pub(crate) fn syntax_tree_of(&self, file_id: FileId) -> Option<&LuaSyntaxTree> {
+        self.vfs.get_syntax_tree(&file_id)
+    }
+
+    #[allow(unused)]
     pub(crate) fn file_module_entry_of(&self, file_id: FileId) -> Option<&query::ModuleEntry> {
         self.file_cache(file_id)
             .and_then(|cache| cache.module_entry.as_ref())
     }
 
-    #[cfg(test)]
+    #[allow(unused)]
     pub(crate) fn file_deprecated_of(&self, file_id: FileId) -> Option<&query::DeprecatedFileData> {
         self.file_cache(file_id)
             .map(|cache| cache.deprecated.as_ref())
@@ -255,16 +179,13 @@ impl SemanticDatabase {
         &self.workspace_index
     }
 }
+
 fn compute_workspace_ids(roots: &[WorkspaceRoot]) -> Vec<WorkspaceId> {
-    let mut ids: Vec<WorkspaceId> = if roots.is_empty() {
-        vec![WorkspaceId::MAIN]
-    } else {
-        // Several roots can belong to the same logical workspace (notably MAIN).
-        // Aggregate each workspace index once, preserving registration order.
-        roots.iter().map(|root| root.id).unique().collect()
-    };
-    if !ids.contains(&WorkspaceId::REMOTE) {
-        ids.push(WorkspaceId::REMOTE);
+    // Several roots can belong to the same logical workspace (notably MAIN).
+    // Aggregate each workspace index once, preserving registration order.
+    let mut ids: Vec<WorkspaceId> = roots.iter().map(|root| root.id).unique().collect();
+    if !ids.contains(&WorkspaceId::Main) {
+        ids.push(WorkspaceId::Main);
     }
     ids
 }
@@ -313,12 +234,6 @@ impl SemanticDatabase {
 
     pub(crate) fn all_workspace_ids(&self) -> &[WorkspaceId] {
         &self.all_workspace_ids
-    }
-
-    /// Shared handle to the cached workspace id list, used by mutation paths that
-    /// need to read the list while mutating another field of the database.
-    pub(crate) fn all_workspace_ids_arc(&self) -> Arc<[WorkspaceId]> {
-        Arc::clone(&self.all_workspace_ids)
     }
 
     pub(crate) fn workspace_lookup_order(&self) -> &[WorkspaceId] {
@@ -446,7 +361,7 @@ impl SemanticDatabase {
         let mut roots = self.workspace_roots.to_vec();
         roots.retain(|root_entry| !root_entry.id.is_std());
         roots.push(WorkspaceRoot {
-            id: WorkspaceId::STD,
+            id: WorkspaceId::Std,
             root,
             import: WorkspaceImport::All,
         });
@@ -465,7 +380,7 @@ impl SemanticDatabase {
             return;
         }
         roots.push(WorkspaceRoot {
-            id: WorkspaceId::MAIN,
+            id: WorkspaceId::Main,
             root,
             import: WorkspaceImport::All,
         });
@@ -476,9 +391,15 @@ impl SemanticDatabase {
     /// Register a library workspace (allocates a new `WorkspaceId`).
     pub(crate) fn add_library_workspace(&mut self, workspace: &WorkspaceFolder) {
         let mut roots = self.workspace_roots.to_vec();
-        let id = WorkspaceId {
-            id: self.next_library_workspace_id(&roots),
-        };
+        let mut last_lib_id = 0;
+        for root in &roots {
+            if let WorkspaceId::Library(id) = root.id {
+                if id > last_lib_id {
+                    last_lib_id = id;
+                }
+            }
+        }
+        let id = WorkspaceId::Library(last_lib_id + 1);
         roots.push(WorkspaceRoot {
             id,
             root: workspace.root.clone(),
@@ -500,15 +421,6 @@ impl SemanticDatabase {
         self.reset_file_facts_cache();
     }
 
-    fn next_library_workspace_id(&self, roots: &[WorkspaceRoot]) -> u32 {
-        let used: HashSet<u32> = roots.iter().map(|root_entry| root_entry.id.id).collect();
-        let mut candidate = WorkspaceId::LIBRARY_START.id;
-        while used.contains(&candidate) {
-            candidate += 1;
-        }
-        candidate
-    }
-
     /// Add paths that workspace reload must preserve (e.g. bundled std lib).
     pub(crate) fn add_protected_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let mut set = self.vfs.protected_paths().clone();
@@ -527,8 +439,6 @@ impl SemanticDatabase {
             .as_ref()
             .map(|config| language_level_to_version(config.get_language_level()))
     }
-
-    // ---- URI / FileId mapping ----
 
     pub(crate) fn allocate_file_id(&mut self) -> FileId {
         self.vfs.allocate_file_id()
@@ -724,8 +634,8 @@ impl SemanticDatabase {
 
     pub fn clear(&mut self) {
         self.workspace_roots = Arc::from(Vec::<WorkspaceRoot>::new());
-        self.all_workspace_ids = Arc::from(vec![WorkspaceId::MAIN, WorkspaceId::REMOTE]);
-        self.workspace_lookup_order = Arc::from(vec![WorkspaceId::MAIN, WorkspaceId::REMOTE]);
+        self.all_workspace_ids = Arc::from(vec![WorkspaceId::Main]);
+        self.workspace_lookup_order = Arc::from(vec![WorkspaceId::Main]);
         self.main_root = None;
         self.vfs = Vfs::new();
         self.files = HashMap::new();
@@ -797,7 +707,7 @@ impl SemanticDatabase {
 
     // ── Input accessors (for tracked layer / facade) ──
 
-    pub(crate) fn config_input(&self) -> Option<&Emmyrc> {
+    pub(crate) fn config(&self) -> Option<&Emmyrc> {
         self.config.as_deref()
     }
 
@@ -831,11 +741,11 @@ impl SemanticDatabase {
 
     /// All use sites of a declaration (Decl) (cross-file, aggregated through sharded reference index).
     pub fn decl_reference_ranges(&self, decl: &SemanticId) -> Vec<(FileId, rowan::TextRange)> {
-        let Some(_config) = self.config_input() else {
+        let Some(_config) = self.config() else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for &ws_id in query::all_workspace_ids(self) {
+        for &ws_id in self.all_workspace_ids() {
             let index = query::workspace_reference_index_for(self, ws_id);
             if let Some(ranges) = index.decl_refs.get(decl) {
                 out.extend(ranges.iter().copied());
@@ -846,11 +756,11 @@ impl SemanticDatabase {
 
     /// All use sites of a member (Member) (cross-file, aggregated through sharded reference index).
     pub fn member_reference_ranges(&self, member: &SemanticId) -> Vec<(FileId, rowan::TextRange)> {
-        let Some(_config) = self.config_input() else {
+        let Some(_config) = self.config() else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for &ws_id in query::all_workspace_ids(self) {
+        for &ws_id in self.all_workspace_ids() {
             let index = query::workspace_reference_index_for(self, ws_id);
             if let Some(ranges) = index.member_refs.get(member) {
                 out.extend(ranges.iter().copied());
@@ -861,11 +771,11 @@ impl SemanticDatabase {
 
     /// All definition sites of a member (Member) (cross-file, aggregated through sharded reference index).
     pub fn member_definition_ranges(&self, member: &SemanticId) -> Vec<(FileId, rowan::TextRange)> {
-        let Some(_config) = self.config_input() else {
+        let Some(_config) = self.config() else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for &ws_id in query::all_workspace_ids(self) {
+        for &ws_id in self.all_workspace_ids() {
             let index = query::workspace_reference_index_for(self, ws_id);
             if let Some(ranges) = index.member_defs.get(member) {
                 out.extend(ranges.iter().copied());
@@ -894,8 +804,7 @@ impl SemanticDatabase {
 
     /// File → semantic module info (equivalent to ModuleIndex).
     pub fn module_info_of(&self, file_id: FileId) -> Option<ModuleInfo> {
-        let _config = self.config_input()?;
-        let ws_id = query::file_workspace_id(self, file_id).unwrap_or(WorkspaceId::REMOTE);
+        let ws_id = query::file_workspace_id(self, file_id).unwrap_or(WorkspaceId::Main);
         let index = query::workspace_module_index_for(self, ws_id);
         let mut info = index.module_info(file_id)?;
         if let Some(shell) = self.analysis().module_export_type(file_id) {
@@ -906,8 +815,7 @@ impl SemanticDatabase {
 
     /// Module path → module tree node id (empty path returns the root node).
     pub fn module_node(&self, module_path: &str) -> Option<ModuleNodeId> {
-        let _config = self.config_input()?;
-        for &ws_id in query::all_workspace_ids(self) {
+        for &ws_id in self.all_workspace_ids() {
             let index = query::workspace_module_index_for(self, ws_id);
             if let Some(node_id) = index.find_module_node(module_path) {
                 return Some(node_id);
@@ -918,14 +826,14 @@ impl SemanticDatabase {
 
     /// Module tree node details.
     pub fn module_node_info(&self, node_id: ModuleNodeId) -> Option<ModuleNode> {
-        let _config = self.config_input()?;
+        let _config = self.config()?;
         let index = query::workspace_module_index_for(self, node_id.workspace_id);
         index.module_node(node_id).cloned()
     }
 
     /// File id list under a module tree node.
     pub fn module_node_file_ids(&self, node_id: ModuleNodeId) -> Vec<FileId> {
-        let Some(_config) = self.config_input() else {
+        let Some(_config) = self.config() else {
             return Vec::new();
         };
         let index = query::workspace_module_index_for(self, node_id.workspace_id);

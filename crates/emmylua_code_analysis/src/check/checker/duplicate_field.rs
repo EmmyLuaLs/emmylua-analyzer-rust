@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 
 use emmylua_parser::{
-    LuaAssignStat, LuaAstNode, LuaClosureExpr, LuaExpr, LuaIndexExpr, LuaSyntaxId, LuaSyntaxNode,
-    LuaSyntaxTree, LuaVarExpr, PathTrait,
+    LuaAssignStat, LuaAstNode, LuaClosureExpr, LuaSyntaxId, LuaSyntaxNode, LuaSyntaxTree,
+    LuaVarExpr,
 };
 
 use crate::DiagnosticCode;
@@ -33,22 +33,23 @@ impl Checker for DuplicateFieldChecker {
         let Some(facts) = semantic_model.file_facts() else {
             return;
         };
-        let tree = semantic_model.syntax_tree();
-        let root = tree.map(|tree| tree.get_red_root());
-        if let Some(root) = &root {
-            check_cross_file_member_assign(context, semantic_model, root);
+        if let Some(tree) = semantic_model.syntax_tree() {
+            let root = tree.get_red_root();
+            check_cross_file_member_assign(context, semantic_model, &root);
         }
 
-        // Also group by the table a key is set on: a member set through a local root is owned by
-        // that root, so `M.A:init` and `M.B:init` share the owner `M`.
         let mut by_owner: HashMap<
-            (&SemanticId, Option<LuaSyntaxId>, Option<String>),
+            (&SemanticId, &[LuaMemberKey], Option<LuaSyntaxId>),
             Vec<&Member>,
         > = HashMap::new();
         for member in &facts.members {
-            let table_path = root.as_ref().and_then(|root| set_table_path(root, member));
+            let (owner, path) = match facts.member_receiver(member) {
+                Some(receiver) if receiver.is_exact() => (&receiver.root, receiver.keys.as_slice()),
+                Some(_) => continue,
+                None => (&member.owner, &[][..]),
+            };
             by_owner
-                .entry((&member.owner, member.implicit_self, table_path))
+                .entry((owner, path, member.implicit_self))
                 .or_default()
                 .push(member);
         }
@@ -87,9 +88,9 @@ impl Checker for DuplicateFieldChecker {
                     if dupes.len() <= 1 {
                         continue;
                     }
-                    let all_function = dupes
-                        .iter()
-                        .all(|member| is_function_like(semantic_model, tree, member));
+                    let all_function = dupes.iter().all(|member| {
+                        is_function_like(semantic_model, semantic_model.syntax_tree(), member)
+                    });
                     // `@field a fun()` may be declared repeatedly (function overloads);
                     // ordinary repeated non-function field writes are also intentional
                     // (for example a global config table assigning the same key twice).
@@ -154,10 +155,24 @@ fn check_cross_file_member_assign(
             };
             // A field set to `nil` in the module (`{ to = nil }`) holds no function to reimplement.
             let module_tree = semantic_model.syntax_tree_of(module_file);
-            if !module_facts
-                .members_named(resolved.name.as_str())
-                .any(|member| is_function_like(semantic_model, module_tree, member))
-            {
+            let same_path = resolved.receiver.as_ref().is_some_and(|receiver| {
+                semantic_model
+                    .members_of_receiver_key(receiver, &resolved.key)
+                    .iter()
+                    .any(|member| {
+                        member.file_id == module_file
+                            && module_facts.member_by_id(&member.id).is_some_and(|member| {
+                                is_function_like(semantic_model, module_tree, member)
+                            })
+                    })
+            });
+            let original_definition = resolved.file_id == Some(module_file)
+                && resolved
+                    .member_id
+                    .as_ref()
+                    .and_then(|id| module_facts.member_by_id(id))
+                    .is_some_and(|member| is_function_like(semantic_model, module_tree, member));
+            if !same_path && !original_definition {
                 continue;
             }
             // Only function/closure right-hand sides count as "reimplementing an existing method"; plain field writes are not reported.
@@ -184,8 +199,11 @@ fn check_cross_file_member_assign(
 }
 
 /// require local variable -> module file (`local A = require("mod")`).
-fn required_module_file(semantic_model: &SemanticModel<'_>, prefix: &LuaExpr) -> Option<FileId> {
-    let LuaExpr::NameExpr(name_expr) = prefix else {
+fn required_module_file(
+    semantic_model: &SemanticModel<'_>,
+    prefix: &emmylua_parser::LuaExpr,
+) -> Option<FileId> {
+    let emmylua_parser::LuaExpr::NameExpr(name_expr) = prefix else {
         return None;
     };
     let decl = semantic_model.resolve_name(name_expr.get_position())?;
@@ -202,22 +220,6 @@ fn required_module_file(semantic_model: &SemanticModel<'_>, prefix: &LuaExpr) ->
         _ => return None,
     };
     semantic_model.module_file_of(&module_name)
-}
-
-/// The access path of the table a member is set on (`M.A` for `function M.A:init()`), or `None`
-/// for a table-constructor field.
-fn set_table_path(root: &LuaSyntaxNode, member: &Member) -> Option<String> {
-    let key_range = member.id.member_key_range()?;
-    let token = root.token_at_offset(key_range.start()).right_biased()?;
-    let index_expr = token.parent_ancestors().find_map(LuaIndexExpr::cast)?;
-    if index_expr.get_index_key()?.get_range()? != key_range {
-        return None;
-    }
-    match index_expr.get_prefix_expr()? {
-        LuaExpr::NameExpr(name) => name.get_access_path(),
-        LuaExpr::IndexExpr(prefix) => prefix.get_access_path(),
-        _ => None,
-    }
 }
 
 /// Whether a member resolves to a function or has a closure value. `tree` is the syntax tree of
