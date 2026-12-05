@@ -44,41 +44,41 @@ pub struct SignatureKey {
 /// Global semantic identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SemanticId {
-    Decl(ArcIntern<DeclKey>),
-    Member(ArcIntern<MemberDeclKey>),
+    Decl(DeclKey),
+    Member(MemberDeclKey),
     TypeDef(ArcIntern<TypeDefKey>),
-    Signature(ArcIntern<SignatureKey>),
+    Signature(SignatureKey),
     /// Unresolved global name reference (phase 2 associates it with the real definition).
-    Name(ArcIntern<SmolStr>),
+    Name(SmolStr),
 }
 
 impl SemanticId {
     pub fn decl(file_id: FileId, name_range: TextRange) -> Self {
-        SemanticId::Decl(ArcIntern::new(DeclKey {
+        SemanticId::Decl(DeclKey {
             file_id,
             name_range,
-        }))
+        })
     }
 
     /// Member declaration identity (file + member-key position). The lookup key is the file-independent `LuaMemberKey`.
     pub fn member(file_id: FileId, key_range: TextRange) -> Self {
-        SemanticId::Member(ArcIntern::new(MemberDeclKey { file_id, key_range }))
+        SemanticId::Member(MemberDeclKey { file_id, key_range })
     }
 
     pub fn type_def(scope: TypeScope, full_name: SmolStr) -> Self {
-        SemanticId::TypeDef(ArcIntern::new(TypeDefKey { scope, full_name }))
+        SemanticId::TypeDef(TypeDefKey { scope, full_name }.into())
     }
 
     pub fn signature(file_id: FileId, closure_syntax: LuaSyntaxId) -> Self {
-        SemanticId::Signature(ArcIntern::new(SignatureKey {
+        SemanticId::Signature(SignatureKey {
             file_id,
             closure_syntax,
-        }))
+        })
     }
 
     /// Unresolved global name reference.
     pub fn name(name: SmolStr) -> Self {
-        SemanticId::Name(ArcIntern::new(name))
+        SemanticId::Name(name)
     }
 
     /// `Member` identity's declaration position (member-key range); returns `None` for non-members.
