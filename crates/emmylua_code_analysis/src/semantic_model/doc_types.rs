@@ -166,6 +166,25 @@ impl<'db> SemanticModel<'db> {
             templates: self.generic_tpls_with_metadata(file_id, params),
         }
     }
+
+    /// Keep declared return values in annotation order.
+    pub(crate) fn project_return_types_in_scope(
+        &self,
+        returns: &[LuaSyntaxId],
+        scope: &DocTypeScope<'_>,
+    ) -> LuaType {
+        match returns {
+            [] => LuaType::Unknown,
+            [single] => self.project_doc_type_in_scope(*single, scope),
+            _ => LuaType::Variadic(Rc::new(VariadicType::Multi(
+                returns
+                    .iter()
+                    .map(|syntax| self.project_doc_type_in_scope(*syntax, scope))
+                    .collect(),
+            ))),
+        }
+    }
+
     /// Projects a complete doc type with the given file and generic scope.
     pub fn project_doc_type(
         &self,
@@ -377,11 +396,11 @@ impl<'db> SemanticModel<'db> {
                         let mut types = Vec::new();
                         for ty in [left_ty, right_ty] {
                             match ty {
-                                LuaType::Union(union) => types.extend(union.into_vec()),
+                                LuaType::Union(union) => types.extend(union.iter().cloned()),
                                 other => types.push(other),
                             }
                         }
-                        LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
+                        LuaType::union(types)
                     }
                     _ => self.analysis().doc_type_node_lua(file_id, doc_ty, generics),
                 }
@@ -390,14 +409,7 @@ impl<'db> SemanticModel<'db> {
                 .get_type()
                 .map(|inner| {
                     let ty = self.project_doc_type_impl(&inner, scope);
-                    let mut types = match ty {
-                        LuaType::Union(union) => union.into_vec(),
-                        ty => vec![ty],
-                    };
-                    if !types.contains(&LuaType::Nil) {
-                        types.push(LuaType::Nil);
-                    }
-                    LuaType::from_vec(types)
+                    LuaType::optional(ty)
                 })
                 .unwrap_or(LuaType::Unknown),
             LuaDocType::Literal(literal) => match literal.get_literal() {
@@ -443,7 +455,7 @@ impl<'db> SemanticModel<'db> {
                 if members.is_empty() {
                     self.analysis().doc_type_node_lua(file_id, doc_ty, generics)
                 } else {
-                    LuaType::Union(Rc::new(LuaUnionType::from_vec(members)))
+                    LuaType::union(members)
                 }
             }
             LuaDocType::MultiLineUnion(multi) => {
@@ -457,14 +469,14 @@ impl<'db> SemanticModel<'db> {
                         continue;
                     }
                     match ty {
-                        LuaType::Union(union) => types.extend(union.into_vec()),
+                        LuaType::Union(union) => types.extend(union.iter().cloned()),
                         other => types.push(other),
                     }
                 }
                 if types.is_empty() {
                     self.analysis().doc_type_node_lua(file_id, doc_ty, generics)
                 } else {
-                    LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
+                    LuaType::union(types)
                 }
             }
             LuaDocType::Variadic(variadic) => variadic
@@ -578,11 +590,11 @@ impl<'db> SemanticModel<'db> {
                         let mut types = Vec::new();
                         for ty in [left_ty, right_ty] {
                             match ty {
-                                LuaType::Union(union) => types.extend(union.into_vec()),
+                                LuaType::Union(union) => types.extend(union.iter().cloned()),
                                 other => types.push(other),
                             }
                         }
-                        LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
+                        LuaType::union(types)
                     }
                     Some(LuaTypeBinaryOperator::Intersection) => {
                         LuaType::Intersection(Rc::new(LuaIntersectionType::new(vec![

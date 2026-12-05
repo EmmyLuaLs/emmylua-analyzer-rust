@@ -1,3 +1,4 @@
+use crate::ModuleInfo;
 use std::cell::LazyCell;
 
 use super::prelude::*;
@@ -206,7 +207,7 @@ impl<'db> SemanticModel<'db> {
     pub fn module_names_of(&self, file_id: FileId) -> Vec<String> {
         self.db().module_names_of(file_id)
     }
-    pub fn module_info_of(&self, file_id: FileId) -> Option<crate::ModuleInfo> {
+    pub fn module_info_of(&self, file_id: FileId) -> Option<ModuleInfo> {
         self.db().module_info_of(file_id)
     }
     pub fn workspace_id_of(&self, file_id: FileId) -> Option<WorkspaceId> {
@@ -377,6 +378,7 @@ impl<'db> SemanticModel<'db> {
     pub fn global_decl(&self, name: &str) -> Option<SemanticId> {
         self.analysis().global_decl(name)
     }
+
     /// Same-workspace global declarations with this name (overload candidates).
     pub fn global_decls_named_for_file(&self, file_id: FileId, name: &str) -> Vec<SemanticId> {
         self.analysis().global_decls_named_for_file(file_id, name)
@@ -386,10 +388,12 @@ impl<'db> SemanticModel<'db> {
     pub fn global_decls_named_primary(&self, name: &str) -> Vec<SemanticId> {
         self.analysis().global_decls_named_primary(name)
     }
+
     pub fn decl_references(&self, decl: &SemanticId) -> Vec<LuaSyntaxId> {
         self.analysis()
             .decl_references(self.view.file_id(), decl.clone())
     }
+
     /// Syntax location -> semantic declaration (mirrors old `find_decl`; M0 supports Decl / Member / TypeDef):
     /// Definition name -> declaration name hit -> index member key -> doc name type -> name use point.
     pub fn find_decl(

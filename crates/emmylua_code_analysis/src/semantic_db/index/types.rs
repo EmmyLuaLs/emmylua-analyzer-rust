@@ -94,11 +94,6 @@ pub(crate) fn build_workspace_type_index(
     db: &SemanticDatabase,
     ws_id: WorkspaceId,
 ) -> WorkspaceTypeIndex {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .full_index_source_scans
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     let mut by_scope_name: HashMap<(TypeScope, SmolStr), Vec<TypeDef>> = HashMap::new();
     let mut by_file = HashMap::new();
     for file_id in db.vfs().file_ids() {
@@ -241,11 +236,6 @@ pub(crate) fn build_workspace_deprecated_index(
     db: &SemanticDatabase,
     ws_id: WorkspaceId,
 ) -> DeprecatedIndex {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .full_index_source_scans
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     let mut index = DeprecatedIndex::default();
     for file_id in db.vfs().file_ids() {
         let Some(cache) = db.file_cache(file_id) else {

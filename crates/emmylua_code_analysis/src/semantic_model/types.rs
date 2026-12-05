@@ -1,3 +1,4 @@
+use super::flow::DeferredMemberRead;
 use super::prelude::*;
 use crate::LuaTypeIdentifier;
 use crate::semantic_db::TypeDefList;
@@ -496,30 +497,27 @@ impl<'db> SemanticModel<'db> {
             .position(|var| var.get_name_text() == decl.name.as_str())?;
         let iter_expr = stat.get_expr_list().next()?;
 
-        // Standard `pairs(x)` / `ipairs(x)` / `next(x)`.
-        if let LuaExpr::CallExpr(call) = &iter_expr
-            && let LuaExpr::NameExpr(name_expr) = call.get_prefix_expr()?
-            && let Some(name) = name_expr.get_name_text()
-            && matches!(name.as_str(), "pairs" | "ipairs" | "next")
-        {
-            let arg = call.get_args_list()?.get_args().next()?;
-            let arg_ty = self.type_of_expr(arg.get_syntax_id());
-            let member = if name.as_str() == "ipairs" {
-                "__ipairs"
-            } else {
-                "__pairs"
-            };
-            // 1. Custom `__pairs` / `__ipairs`.
-            if let Some(gen_ty) =
-                self.member_type(&arg_ty, &LuaMemberKey::Name(SmolStr::new(member)))
-                && let LuaType::DocFunction(generator) = gen_ty
-            {
-                if let Some(slot) = generator.get_ret().get_result_slot_type(index) {
+        if let LuaExpr::CallExpr(call) = &iter_expr {
+            let callee = call.get_prefix_expr()?;
+            if self.resolves_to_builtin(callee.clone(), "pairs").is_some() {
+                let table = call.get_args_list()?.get_args().next()?;
+                return self.infer_pairs_slot(&table, index);
+            }
+
+            if self.resolves_to_builtin(callee, "ipairs").is_some() {
+                let arg = call.get_args_list()?.get_args().next()?;
+                let arg_ty = self.type_of_expr_node(&arg);
+                let key = LuaMemberKey::Name(SmolStr::new("__ipairs"));
+                if let Some(LuaType::DocFunction(generator)) = self.member_type(&arg_ty, &key)
+                    && let Some(slot) = generator.get_ret().get_result_slot_type(index)
+                {
                     return Some(slot);
                 }
+                let callee = self.global_decl("ipairs").filter(
+                    |decl| matches!(decl, SemanticId::Decl(key) if self.is_std_file(key.file_id)),
+                );
+                return self.infer_standard_iter_slot(callee, &arg_ty, index);
             }
-            // 2. Standard global pairs/ipairs: bind K/V from the parameter structure, then take the return function slot.
-            return self.infer_standard_iter_slot(call.get_prefix_expr()?.clone(), &arg_ty, index);
         }
 
         // Generic iterator functions: `for k in test()` / `for k in iter_fn`.
@@ -579,27 +577,127 @@ impl<'db> SemanticModel<'db> {
         } else {
             iter_fun.get_ret().clone()
         };
-        let slot = ret.get_result_slot_type(index)?;
+        let mut slot = ret.get_result_slot_type(index)?;
+        // A custom `pairs` signature can leave K/V unbound for an indexed table.
+        if slot.contain_tpl()
+            && let LuaExpr::CallExpr(call) = &iter_expr
+            && let LuaExpr::NameExpr(callee) = call.get_prefix_expr()?
+            && callee.get_name_text().as_deref() == Some("pairs")
+            && let Some(table) = call.get_args_list()?.get_args().next()
+        {
+            let table_ty = self.type_of_expr(table.get_syntax_id());
+            let callee = self.resolve_name(callee.get_position());
+            if let Some(bound) = self.infer_standard_iter_slot(callee, &table_ty, index) {
+                slot = bound;
+            }
+        }
+        let slot = type_eval::expand_alias_head(self, &slot)?;
         if index == 0 {
             Some(remove_nil_from_type(slot))
         } else {
             Some(slot)
         }
     }
-    /// Standard `pairs(x)` / `ipairs(x)`: take the type from the inner slot of the global function signature's return function.
-    pub(crate) fn infer_standard_iter_slot(
+    fn infer_pairs_slot(&self, table: &LuaExpr, index: usize) -> Option<LuaType> {
+        let table_ty = self.type_of_expr_node(table);
+        let literal = match &table_ty {
+            LuaType::TableConst(literal) => Some(literal),
+            _ => None,
+        };
+        let metatable = member::metatable_type(self, Some(table), literal);
+        if let Some(LuaType::Union(alternatives)) = &metatable {
+            let slots = alternatives
+                .iter()
+                .map(|meta| self.infer_pairs_slot_with_metatable(&table_ty, Some(meta), index))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(LuaType::from_vec(slots));
+        }
+        self.infer_pairs_slot_with_metatable(&table_ty, metatable.as_ref(), index)
+    }
+
+    fn infer_pairs_slot_with_metatable(
         &self,
-        callee: LuaExpr,
+        table_ty: &LuaType,
+        metatable: Option<&LuaType>,
+        index: usize,
+    ) -> Option<LuaType> {
+        let key = LuaMemberKey::Name(SmolStr::new("__pairs"));
+        let receiver =
+            metatable.or_else(|| (!matches!(table_ty, LuaType::TableConst(_))).then_some(table_ty));
+        let generator = receiver
+            .and_then(|ty| match ty {
+                // Lua reads the metatable's stored field directly.
+                LuaType::TableConst(_) => member::direct_member_info(self, ty, &key),
+                _ => self.member_info(ty, &key),
+            })
+            .filter(|info| !info.typ.is_nil());
+        if let (Some(receiver), Some(generator)) = (receiver, &generator) {
+            let slot = self.infer_pairs_metamethod_slot(receiver, generator, index);
+            if slot.is_some() || metatable.is_none() {
+                return slot;
+            }
+        }
+
+        let callee = self
+            .global_decl("pairs")
+            .filter(|decl| matches!(decl, SemanticId::Decl(key) if self.is_std_file(key.file_id)));
+        let slot = self.infer_standard_iter_slot(callee, table_ty, index)?;
+        // The default iterator visits stored entries. Assigning nil removes an entry.
+        let default_iterator = generator.is_none()
+            && matches!(
+                metatable,
+                None | Some(LuaType::Nil | LuaType::TableConst(_) | LuaType::Object(_))
+            );
+        Some(if index == 1 && default_iterator {
+            remove_nil_from_type(slot)
+        } else {
+            slot
+        })
+    }
+
+    fn infer_pairs_metamethod_slot(
+        &self,
+        receiver: &LuaType,
+        generator: &member::MemberInfo,
+        index: usize,
+    ) -> Option<LuaType> {
+        let ret = match &generator.typ {
+            LuaType::DocFunction(fun) => fun.get_ret().clone(),
+            LuaType::Function => {
+                let file = generator.file_id?;
+                let member = self
+                    .file_facts_of(file)?
+                    .member_by_id(generator.id.as_ref()?)?;
+                let ret = self
+                    .type_of_signature_in_file(file, member.value_syntax?)?
+                    .get_ret()
+                    .clone();
+                type_eval::class_generic_map(self, receiver)
+                    .map(|bindings| substitute_named_refs(&ret, &bindings))
+                    .unwrap_or(ret)
+            }
+            _ => return None,
+        };
+        // The first result is the iterator. Its second result can be nil.
+        let iterator = type_eval::expand_alias_head(self, &ret.get_result_slot_type(0)?)?;
+        let LuaType::DocFunction(iterator) = iterator else {
+            return None;
+        };
+        let slot = iterator.get_ret().get_result_slot_type(index)?;
+        Some(if index == 0 {
+            remove_nil_from_type(slot)
+        } else {
+            slot
+        })
+    }
+
+    /// Take a slot from the iterator returned by the standard function signature.
+    fn infer_standard_iter_slot(
+        &self,
+        callee: Option<SemanticId>,
         arg_ty: &LuaType,
         index: usize,
     ) -> Option<LuaType> {
-        let LuaExpr::NameExpr(name_expr) = callee else {
-            return None;
-        };
-        let name = name_expr.get_name_text()?;
-        if !matches!(name.as_str(), "pairs" | "ipairs" | "next") {
-            return None;
-        }
         // Integer-index members of named types (`@field [integer] string` / `@field [1] string`)
         // do not need global pairs/ipairs signatures; infer directly from the type definition.
         if let LuaType::Ref(id) | LuaType::Def(id) = &arg_ty {
@@ -607,7 +705,7 @@ impl<'db> SemanticModel<'db> {
                 return Some(ty);
             }
         }
-        let callee_decl = self.resolve_name(name_expr.get_position())?;
+        let callee_decl = callee?;
         let decl_file = match &callee_decl {
             SemanticId::Decl(key) => key.file_id,
             _ => self.view.file_id(),
@@ -715,14 +813,14 @@ impl<'db> SemanticModel<'db> {
                 } else if keys.len() == 1 {
                     keys.pop()?
                 } else {
-                    LuaType::Union(Rc::new(LuaUnionType::from_vec(keys)))
+                    LuaType::union(keys)
                 };
                 let value_ty = if values.is_empty() {
                     LuaType::Unknown
                 } else if values.len() == 1 {
                     values.pop()?
                 } else {
-                    LuaType::Union(Rc::new(LuaUnionType::from_vec(values)))
+                    LuaType::union(values)
                 };
                 (key_ty, value_ty)
             }
@@ -808,7 +906,7 @@ impl<'db> SemanticModel<'db> {
         let value_ty = if values.len() == 1 {
             values.pop()?
         } else {
-            LuaType::Union(Rc::new(LuaUnionType::from_vec(values)))
+            LuaType::union(values)
         };
         Some(if index == 0 {
             LuaType::Integer
@@ -1381,19 +1479,8 @@ impl<'db> SemanticModel<'db> {
         expr_syntax: LuaSyntaxId,
         offset: TextSize,
     ) -> LuaType {
-        // Flow reads must not turn a long binary/member chain into native
-        // recursion. Evaluate each prefix/operand before its parent, as the VM does.
-        enum Task {
-            Enter(LuaExpr, TextSize),
-            Finish(LuaExpr, TextSize, u64),
-        }
-        let file_id = self.view.file_id();
-        let root_key = (file_id, expr_syntax, offset);
-        {
-            let cache = self.cache.borrow();
-            if let Some(entry) = cache.expr_type_at.get(&root_key) {
-                return entry.get(&cache).cloned().unwrap_or(LuaType::Unknown);
-            }
+        if let Some(ty) = self.cached_flow_expr(expr_syntax, offset, flow::ExprCastMode::All) {
+            return ty;
         }
         let Some(expr) = self
             .syntax_tree()
@@ -1402,12 +1489,55 @@ impl<'db> SemanticModel<'db> {
         else {
             return self.type_of_expr(expr_syntax);
         };
+        self.evaluate_flow_expr(expr, offset, flow::ExprCastMode::All)
+    }
+
+    pub(super) fn type_of_member_rhs(&self, expr: LuaExpr) -> LuaType {
+        let offset = expr.get_position();
+        self.evaluate_flow_expr(expr, offset, flow::ExprCastMode::AsOnly)
+    }
+
+    pub(super) fn cached_member_rhs_type(&self, syntax: LuaSyntaxId) -> Option<LuaType> {
+        self.cached_flow_expr(
+            syntax,
+            syntax.get_range().start(),
+            flow::ExprCastMode::AsOnly,
+        )
+    }
+
+    fn cached_flow_expr(
+        &self,
+        syntax: LuaSyntaxId,
+        offset: TextSize,
+        casts: flow::ExprCastMode,
+    ) -> Option<LuaType> {
+        let cache = self.cache.borrow();
+        let entry = cache
+            .expr_type_at
+            .get(&(self.view.file_id(), syntax, offset, casts))?;
+        Some(entry.get(&cache).cloned().unwrap_or(LuaType::Unknown))
+    }
+
+    fn evaluate_flow_expr(
+        &self,
+        expr: LuaExpr,
+        offset: TextSize,
+        casts: flow::ExprCastMode,
+    ) -> LuaType {
+        // Evaluate prefixes, operands and reaching field values on the work stack.
+        // A chain of field copies can otherwise add a native frame per assignment.
+        enum Task {
+            Enter(LuaExpr, TextSize, flow::ExprCastMode),
+            Finish(LuaExpr, TextSize, flow::ExprCastMode, u64),
+        }
+        let file_id = self.view.file_id();
+        let root_syntax = expr.get_syntax_id();
         let _query = cache::QueryCacheScope::new(&self.cache);
-        let mut pending = vec![Task::Enter(expr, offset)];
+        let mut pending = vec![Task::Enter(expr, offset, casts)];
         while let Some(task) = pending.pop() {
             match task {
-                Task::Enter(expr, at) => {
-                    let key = (file_id, expr.get_syntax_id(), at);
+                Task::Enter(expr, at, casts) => {
+                    let key = (file_id, expr.get_syntax_id(), at, casts);
                     if self.cache.borrow().expr_type_at.contains_key(&key) {
                         continue;
                     }
@@ -1418,6 +1548,7 @@ impl<'db> SemanticModel<'db> {
                     pending.push(Task::Finish(
                         expr.clone(),
                         at,
+                        casts,
                         self.cache.borrow().revision(),
                     ));
                     match expr {
@@ -1425,22 +1556,42 @@ impl<'db> SemanticModel<'db> {
                             if let Some((left, right)) = binary.get_exprs() {
                                 let right_pos = right.get_position();
                                 let left_pos = left.get_position();
-                                pending.push(Task::Enter(right, right_pos));
-                                pending.push(Task::Enter(left, left_pos));
+                                pending.push(Task::Enter(right, right_pos, casts));
+                                pending.push(Task::Enter(left, left_pos, casts));
                             }
                         }
                         LuaExpr::IndexExpr(index) => {
                             if let Some(prefix) = index.get_prefix_expr() {
-                                pending.push(Task::Enter(prefix, at));
+                                pending.push(Task::Enter(prefix, at, flow::ExprCastMode::All));
+                            }
+                        }
+                        LuaExpr::ParenExpr(paren) => {
+                            if let Some(inner) = paren.get_expr() {
+                                let inner_pos = inner.get_position();
+                                pending.push(Task::Enter(inner, inner_pos, casts));
+                            }
+                        }
+                        LuaExpr::UnaryExpr(unary) if casts == flow::ExprCastMode::AsOnly => {
+                            if let Some(inner) = unary.get_expr() {
+                                let inner_pos = inner.get_position();
+                                pending.push(Task::Enter(inner, inner_pos, casts));
                             }
                         }
                         _ => {}
                     }
                 }
-                Task::Finish(expr, at, revision) => {
+                Task::Finish(expr, at, casts, revision) => {
                     let syntax = expr.get_syntax_id();
                     let is_index = matches!(expr, LuaExpr::IndexExpr(_));
-                    let ty = flow::type_of_expr_at_node(self, expr, at);
+                    let ty = match flow::type_of_expr_at_node(self, &expr, at, casts) {
+                        Ok(ty) => ty,
+                        Err(DeferredMemberRead(rhs)) => {
+                            let rhs_pos = rhs.get_position();
+                            pending.push(Task::Finish(expr, at, casts, revision));
+                            pending.push(Task::Enter(rhs, rhs_pos, flow::ExprCastMode::AsOnly));
+                            continue;
+                        }
+                    };
                     let ty = if is_index {
                         let ty = type_eval::expand_alias_generic(self, &ty);
                         type_eval::eval_conditionals(self, &ty)
@@ -1449,16 +1600,13 @@ impl<'db> SemanticModel<'db> {
                     };
                     let mut cache = self.cache.borrow_mut();
                     let entry = cache::CacheEntry::finish(ty, cache.is_complete(revision));
-                    cache.expr_type_at.insert((file_id, syntax, at), entry);
+                    cache
+                        .expr_type_at
+                        .insert((file_id, syntax, at, casts), entry);
                 }
             }
         }
-        let cache = self.cache.borrow();
-        cache
-            .expr_type_at
-            .get(&root_key)
-            .and_then(|entry| entry.get(&cache))
-            .cloned()
+        self.cached_flow_expr(root_syntax, offset, casts)
             .unwrap_or(LuaType::Unknown)
     }
     /// Operator-overload return type: when operand is a named type with `---@operator`, look up the return type by operator name.
@@ -1566,7 +1714,7 @@ impl<'db> SemanticModel<'db> {
                     continue;
                 }
                 LuaType::Union(union) => {
-                    pending.extend(union.into_vec().into_iter().rev());
+                    pending.extend(union.iter().rev().cloned());
                     continue;
                 }
                 _ => continue,
@@ -1594,10 +1742,10 @@ fn project_base_type(model: &SemanticModel<'_>, def: &TypeDef, doc_type: LuaDocT
                 ])));
             }
             Some(LuaTypeBinaryOperator::Union) => {
-                return LuaType::Union(Rc::new(LuaUnionType::from_vec(vec![
+                return LuaType::union(vec![
                     project_base_type(model, def, left),
                     project_base_type(model, def, right),
-                ])));
+                ]);
             }
             _ => {}
         }
@@ -1610,9 +1758,7 @@ fn project_base_type(model: &SemanticModel<'_>, def: &TypeDef, doc_type: LuaDocT
 
 fn widen_assignment_type(ty: LuaType) -> LuaType {
     match ty {
-        LuaType::Union(union) => {
-            LuaType::from_vec(union.iter().cloned().map(widen_assignment_type).collect())
-        }
+        LuaType::Union(union) => LuaType::union(union.iter().cloned().map(widen_assignment_type)),
         LuaType::FloatConst(_) => LuaType::Number,
         _ => infer::vm::widen_variadic_const(&ty),
     }
@@ -1620,21 +1766,14 @@ fn widen_assignment_type(ty: LuaType) -> LuaType {
 
 /// Removes nil from a type (used for generic for loop keys: the loop stops when the first value is nil).
 fn remove_nil_from_type(ty: LuaType) -> LuaType {
-    match ty {
-        LuaType::Union(union) => {
-            let types: Vec<LuaType> = union
-                .into_vec()
-                .into_iter()
-                .filter(|t| !t.is_nil())
-                .collect();
-            match types.len() {
-                0 => LuaType::Unknown,
-                1 => types.into_iter().next().expect("len checked"),
-                _ => LuaType::Union(Rc::new(LuaUnionType::from_vec(types))),
-            }
-        }
-        LuaType::Nil => LuaType::Unknown,
-        other => other,
+    if ty.is_never() {
+        return ty;
+    }
+    let filtered = ty.filter_components(|component| !component.is_nil());
+    if filtered.is_never() {
+        LuaType::Unknown
+    } else {
+        filtered
     }
 }
 
