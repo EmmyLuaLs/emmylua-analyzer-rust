@@ -147,7 +147,8 @@ impl<'db> LocalTableFlow<'db> {
         field: &LuaMemberKey,
         initial: FieldPresence,
     ) -> FieldPresence {
-        let target = (self.decl, std::slice::from_ref(field));
+        // A literal-key access: no dynamic keys.
+        let target: super::IndexTarget = ((self.decl.clone(), vec![field.clone()]), Vec::new());
         let mut result = None;
         let mut visited = 0;
         let mut local_guard_writes = HashMap::new();
@@ -189,7 +190,7 @@ impl<'db> LocalTableFlow<'db> {
                         return Some(false);
                     }
                     if path.presence.is_none()
-                        && narrow_index_condition(model, target, None, cond, truthy).is_some()
+                        && narrow_index_condition(model, &target, None, cond, truthy).is_some()
                     {
                         path.presence = Some(FieldPresence::Present);
                     }
