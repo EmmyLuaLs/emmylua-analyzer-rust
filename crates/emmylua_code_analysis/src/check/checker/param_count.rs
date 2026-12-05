@@ -4,6 +4,7 @@
 //! if any candidate count is compatible, don't report; otherwise pick the smallest mismatch candidate and report Missing/Redundant (on equal
 //! mismatch, Missing wins). Exact variadic expansion and multi-return expansion are left for later.
 
+use crate::semantic_model;
 use emmylua_parser::{
     LuaAstNode, LuaCallArgList, LuaCallExpr, LuaClosureExpr, LuaDocType, LuaExpr, LuaIndexExpr,
     LuaIndexKey, LuaSyntaxId, LuaTableExpr, LuaTableField, LuaTypeBinaryOperator,
@@ -14,9 +15,10 @@ use crate::check::checker::param_type_check;
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::infer::unify::{self, TplBindings};
 use crate::semantic_model::infer::vm::InferVm;
+use crate::semantic_model::type_eval::with_expanded_alias;
 use crate::{
-    AsyncState, FileId, GenericTplId, LuaFunctionType, LuaGenericType, LuaMemberKey, LuaType,
-    SemanticId, TypeDef, VariadicType,
+    AsyncState, FileId, LuaFunctionType, LuaGenericType, LuaMemberKey, LuaType, SemanticId,
+    TypeDef, VariadicType,
 };
 use crate::{LuaTypeDeclId, TypeDefKind};
 
@@ -848,7 +850,7 @@ pub(crate) fn callable_functions(
             // forwards to the constructor method, exactly as VM call inference does.
             if out.is_empty()
                 && let Some(candidate) =
-                    crate::semantic_model::infer::vm::constructor_call_candidate(semantic_model, ty)
+                    semantic_model::infer::vm::constructor_call_candidate(semantic_model, ty)
             {
                 out.push(candidate);
             }
@@ -869,16 +871,10 @@ pub(crate) fn callable_functions(
                 return Vec::new();
             };
             if def.kind == TypeDefKind::Alias {
-                if let Some(target) = semantic_model.alias_target(&def) {
-                    let bindings: TplBindings = generic
-                        .get_params()
-                        .iter()
-                        .enumerate()
-                        .map(|(index, ty)| (GenericTplId::Type(index as u32), ty.clone()))
-                        .collect();
-                    let instantiated = unify::substitute(&target, &bindings);
-                    return callable_functions(semantic_model, &instantiated);
-                }
+                return with_expanded_alias(semantic_model, ty, |target| {
+                    callable_functions(semantic_model, target)
+                })
+                .unwrap_or_default();
             }
             // Non-alias generics (classes etc.): fall back to call overload / operator call candidates.
             let mut out = Vec::new();

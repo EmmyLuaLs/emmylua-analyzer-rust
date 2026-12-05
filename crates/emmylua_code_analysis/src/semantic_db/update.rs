@@ -82,36 +82,21 @@ pub(crate) fn apply_file_to_workspace_indexes(
         }
     }
 
-    // Module index: replace the entry in place when the workspace is unchanged,
-    // otherwise remove from the old workspace and add to the new one. Each
-    // apply_file_change is a no-op when the module entry did not change.
-    let mut module_derived_rebuilds = 0u32;
     match old_workspace {
         Some(old_workspace) if old_workspace != target_ws => {
             if let Some(index) = db.workspace_index.modules.get_mut(&old_workspace) {
-                module_derived_rebuilds += u32::from(index.apply_file_change(file_id, None));
+                index.apply_file_change(file_id, None);
             }
             if let Some(index) = db.workspace_index.modules.get_mut(&target_ws) {
-                module_derived_rebuilds +=
-                    u32::from(index.apply_file_change(file_id, module_entry));
+                index.apply_file_change(file_id, module_entry);
             }
         }
         _ => {
             if let Some(index) = db.workspace_index.modules.get_mut(&target_ws) {
-                module_derived_rebuilds +=
-                    u32::from(index.apply_file_change(file_id, module_entry));
+                index.apply_file_change(file_id, module_entry);
             }
         }
     }
-    let _ = module_derived_rebuilds;
-    #[cfg(test)]
-    if module_derived_rebuilds > 0 {
-        db.rebuild_metrics.module_derived_rebuilds.fetch_add(
-            module_derived_rebuilds,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-
     if let Some(exports) = new_exports {
         if let Some(index) = db.workspace_index.types.get_mut(&target_ws) {
             index.add_file(target_ws, file_id, exports);
@@ -297,11 +282,8 @@ pub(crate) fn rebuild_file_after_remove(
         false,
     );
 }
+
 pub(crate) fn rebuild_all_caches(db: &mut SemanticDatabase) {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .full_rebuilds
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     db.refresh_module_fallback_root();
     if db.config().is_none() {
         db.files.clear();
@@ -431,10 +413,6 @@ pub(crate) fn rebuild_module_indexes(db: &mut SemanticDatabase) {
 }
 
 fn rebuild_workspace_indexes(db: &mut SemanticDatabase) {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .workspace_index_rebuilds
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ws_ids = db.all_workspace_ids();
     let workspace_types = ws_ids
         .iter()
@@ -582,10 +560,6 @@ pub(crate) fn refresh_dependent_references(
 }
 
 fn refresh_file_reference_index(db: &mut SemanticDatabase, file_id: FileId) {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .dependent_reference_refreshes
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let old_references = db
         .files
         .get(&file_id)
@@ -627,11 +601,6 @@ fn refresh_file_contribution_and_references(
         return ChangedKeys::default();
     };
     let old_workspace = db.files.get(&file_id).and_then(|cache| cache.workspace_id);
-
-    #[cfg(test)]
-    db.rebuild_metrics
-        .dependent_contribution_refreshes
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let module_entry = build_module_entry(db, file_id);
     let deprecated = build_deprecated_file(db, file_id);
     let exports = Arc::new(build_file_exports(db, file_id, file_id));
@@ -661,6 +630,7 @@ fn refresh_file_contribution_and_references(
 
     changed_keys(Some(old_exports.as_ref()), Some(exports.as_ref()))
 }
+
 /// Canonical ModuleName keys published when a file module entry changes.
 ///
 /// Both the full module name and the last path segment are published: the
