@@ -147,8 +147,7 @@ impl<'db> LocalTableFlow<'db> {
         field: &LuaMemberKey,
         initial: FieldPresence,
     ) -> FieldPresence {
-        // A literal-key access: no dynamic keys.
-        let target: super::IndexTarget = ((self.decl.clone(), vec![field.clone()]), Vec::new());
+        let target = super::IndexTarget::of_path((self.decl.clone(), vec![field.clone()]));
         let mut result = None;
         let mut visited = 0;
         let mut local_guard_writes = HashMap::new();
