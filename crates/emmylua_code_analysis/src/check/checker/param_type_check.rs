@@ -4,6 +4,8 @@
 //! otherwise report type and field errors from the candidate with the fewest mismatches. Colon calls:
 //! strip one slot for the self parameter; plain functions treat the receiver as the first argument.
 
+use super::check_field;
+use super::param_count;
 use crate::semantic_model::type_check::{TypeCheckContext, integer_index_applies};
 use std::rc::Rc;
 
@@ -308,7 +310,7 @@ fn candidates_for_arg_count<'a>(
     colon_call: bool,
 ) -> Vec<&'a LuaFunctionType> {
     if candidates.len() > 1 {
-        let range = super::param_count::expanded_arg_range(semantic_model, args);
+        let range = param_count::expanded_arg_range(semantic_model, args);
         let matching = candidates
             .iter()
             .filter(|candidate| range.accepts(semantic_model, candidate, colon_call))
@@ -875,14 +877,22 @@ fn table_argument_mismatches(
     if !matches!(actual, LuaType::TableConst(_)) {
         return None;
     }
-    let mut mismatches = table_expr(arg).map_or_else(Vec::new, |table| {
-        super::check_field::table_literal_mismatches(model, expected, &table)
+    let constructor = table_expr(arg);
+    let mut mismatches = constructor.as_ref().map_or_else(Vec::new, |table| {
+        check_field::table_literal_mismatches(model, expected, table)
     });
-    if check_type_at(model, actual, expected, arg.get_range(), false).is_err() {
+    let detail =
+        constructor.is_none() && matches!(arg, LuaExpr::NameExpr(_) | LuaExpr::ParenExpr(_));
+    if let Err(failure) = check_type_at(model, actual, expected, arg.get_range(), detail) {
+        let message = mismatch_message(model, actual, expected, "");
+        let message = match failure.reason() {
+            Some(reason) => format!("{}\n  {reason}", message.trim_end()),
+            None => message,
+        };
         mismatches.push(Mismatch {
             code: DiagnosticCode::ParamTypeMismatch,
             range: arg.get_range(),
-            message: mismatch_message(model, actual, expected, ""),
+            message,
         });
     }
     Some(mismatches)
@@ -956,9 +966,9 @@ fn call_argument_type(
                 return LuaType::DocFunction(func);
             }
             if let LuaType::Union(union) = &ty {
-                for component in union.into_vec() {
+                for component in union.iter() {
                     if let LuaType::DocFunction(func) = component {
-                        return LuaType::DocFunction(func);
+                        return LuaType::DocFunction(func.clone());
                     }
                 }
             }
@@ -971,7 +981,7 @@ fn call_argument_type(
 fn is_function_like_type(ty: &LuaType) -> bool {
     match ty {
         LuaType::DocFunction(_) | LuaType::Signature(_) => true,
-        LuaType::Union(union) => union.into_vec().iter().any(is_function_like_type),
+        LuaType::Union(union) => union.iter().any(is_function_like_type),
         LuaType::Intersection(intersection) => {
             intersection.get_types().iter().any(is_function_like_type)
         }
@@ -1092,7 +1102,7 @@ fn contains_mapped(ty: &LuaType) -> bool {
         Mapped(_) => true,
         Array(array) => contains_mapped(array.get_base()),
         Tuple(tuple) => tuple.get_types().iter().any(contains_mapped),
-        Union(union) => union.into_vec().iter().any(contains_mapped),
+        Union(union) => union.iter().any(contains_mapped),
         Intersection(intersection) => intersection.get_types().iter().any(contains_mapped),
         Object(object) => {
             object.get_fields().values().any(contains_mapped)

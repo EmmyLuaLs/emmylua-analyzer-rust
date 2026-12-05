@@ -5,15 +5,16 @@ use emmylua_parser::{LuaAstNode, LuaIndexExpr};
 use rowan::{TextRange, TextSize};
 use smol_str::SmolStr;
 
-use super::SemanticDatabase;
-use super::def::{
+use crate::SemanticDatabase;
+use crate::check::{CheckConfig, check_file};
+use crate::def::{
     ConstructorReturnMode, DeclKind, LuaMemberKey, MemberSource, MemberUse, ModuleExport,
     SemanticId, TypeDefKind, TypeVisibility,
 };
-use super::facts::FileFacts;
-use super::flow::{FlowId, FlowNodeKind};
-use super::types::{PrimitiveType, TypeCandidate, TypeShell};
-use crate::check::{CheckConfig, check_file};
+use crate::facts::FileFacts;
+use crate::flow::{FlowId, FlowNodeKind};
+use crate::semantic_db::tests::portable_test_root;
+use crate::types::{PrimitiveType, TypeCandidate, TypeShell};
 use crate::{
     DiagnosticCode, Emmyrc, EmmyrcWorkspaceModuleMap, FileId, LuaType, LuaTypeDeclId,
     SemanticModel, VirtualWorkspace, WorkspaceFolder, WorkspaceId, file_path_to_uri,
@@ -52,16 +53,6 @@ fn set_test_file(db: &mut SemanticDatabase, file_id: u32, path: &str, source: &s
 /// while passing on Windows.
 pub(crate) fn portable_test_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(name)
-}
-
-/// The main workspace root the phase tests register, absolute on every platform.
-///
-/// Beyond the URI problem above, `best_workspace_root` decides ownership with
-/// `Path::strip_prefix` against each registered root. A relative `C:/ws` root
-/// therefore stops containing the test files on Unix and workspace lookups return
-/// `None`, even though the identical code passes on Windows.
-pub(crate) fn portable_test_root() -> PathBuf {
-    std::env::temp_dir().join("emmylua_phase_ws")
 }
 
 /// [`set_test_file`] but with a platform-independent absolute path.

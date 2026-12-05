@@ -1,8 +1,9 @@
 use serde::Serialize;
 
+use crate::doc_links::LinkContext;
 use crate::markdown_generator::markdown_types;
 
-use super::markdown::render_markdown;
+use super::markdown::render_markdown_with_links;
 use super::render::html_escape;
 
 /// A navigation entry pointing to a generated page.
@@ -95,6 +96,12 @@ pub struct HtmlMember {
     /// Full name including the owner prefix (e.g. `buffer.put`); used as the
     /// in-page anchor id so deep links stay unique.
     pub name: String,
+    /// DOM id for this member. The HTML template and the search index both use
+    /// it, so anchor links cannot drift apart.
+    ///
+    /// TODO: sanitize / percent-encode anchors for non-name keys (e.g.
+    /// `["a#b"]`); currently they mirror `name` verbatim.
+    pub anchor: String,
     /// Bare member name (e.g. `put`); shown in the TOC, rustdoc-style.
     pub short_name: String,
     /// Rendered `<pre>` code block.
@@ -137,11 +144,19 @@ pub struct HtmlDoc {
 impl HtmlDoc {
     /// Stores rendered doc fields. Description / see / other are rendered as
     /// markdown HTML; deprecated is escaped plain text.
-    pub fn set_property(&mut self, property: markdown_types::Property) {
-        self.description = property.description.map(|s| render_markdown(&s));
+    pub fn set_property(
+        &mut self,
+        property: markdown_types::Property,
+        links: Option<&LinkContext>,
+    ) {
+        self.description = property
+            .description
+            .map(|s| render_markdown_with_links(&s, links));
         self.deprecated = property.deprecated.map(|s| html_escape(&s));
-        self.see = property.see.map(|s| render_markdown(&s));
-        self.other = property.other.map(|s| render_markdown(&s));
+        self.see = property.see.map(|s| render_markdown_with_links(&s, links));
+        self.other = property
+            .other
+            .map(|s| render_markdown_with_links(&s, links));
     }
 
     pub fn set_namespace(&mut self, namespace: &str) {
@@ -159,8 +174,11 @@ impl HtmlMember {
         short_name: String,
         display: String,
         property: markdown_types::Property,
+        links: Option<&LinkContext>,
     ) -> HtmlMember {
-        let description = property.description.map(|s| render_markdown(&s));
+        let description = property
+            .description
+            .map(|s| render_markdown_with_links(&s, links));
         // The summary is the rendered first paragraph of the description.
         let summary = description.as_deref().and_then(|html| {
             let end = html.find("</p>").map(|i| i + 4).unwrap_or(0);
@@ -171,14 +189,17 @@ impl HtmlMember {
             }
         });
         HtmlMember {
+            anchor: name.clone(),
             name,
             short_name,
             display,
             summary,
             description,
             deprecated: property.deprecated.map(|s| html_escape(&s)),
-            see: property.see.map(|s| render_markdown(&s)),
-            other: property.other.map(|s| render_markdown(&s)),
+            see: property.see.map(|s| render_markdown_with_links(&s, links)),
+            other: property
+                .other
+                .map(|s| render_markdown_with_links(&s, links)),
             params: Vec::new(),
             returns: Vec::new(),
             overloads: Vec::new(),
