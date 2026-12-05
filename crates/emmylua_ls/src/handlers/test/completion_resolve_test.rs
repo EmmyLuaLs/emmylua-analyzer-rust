@@ -159,6 +159,26 @@ mod tests {
         Ok(())
     }
 
+    #[gtest]
+    fn test_quoted_field_description() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_completion_resolve(
+            r#"
+                ---@class tarantool
+                ---@field ["package"] string The package name.
+
+                ---@type tarantool
+                local t = {}
+                t.<??>
+            "#,
+            VirtualCompletionResolveItem {
+                detail: "(field) package: string".to_string(),
+                documentation: Some("\nThe package name.".to_string()),
+            },
+        ));
+        Ok(())
+    }
+
     /// #1318: completing a `Partial<T>` field shows `T`'s field docs. Resolve renders the
     /// declaration site, so the detail is `T`'s declared field type.
     #[gtest]

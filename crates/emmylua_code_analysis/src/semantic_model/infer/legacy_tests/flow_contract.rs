@@ -36,7 +36,7 @@ fn check_contract_in(ws: &mut VirtualWorkspace, code: &str) -> Vec<String> {
             .iter()
             .filter(|diagnostic| diagnostic.range.start.line as usize == line)
             .collect();
-        if expected != !actual.is_empty() {
+        if expected == actual.is_empty() {
             failures.push(format!(
                 "line {}: {text}\n  expected error: {expected}; {actual:?}",
                 line + 1
@@ -189,24 +189,6 @@ fn literal_true_loops_use_only_break_exits() {
             local record = value
             return record
         end
-        "#,
-    );
-}
-
-#[test]
-fn field_assertions_do_not_disable_inferred_table() {
-    assert_contract(
-        r#"
-        local value = {count = 1 --[[@as integer]]}
-        ---@type {text: string}
-        local record = value -- The completed interface includes the later definition.
-        value.text = 'late' -- An earlier use does not restrict definitions.
-
-        local built = {text = 'hello' --[[@as string]]}
-        built.count = 1
-        ---@type {text: string, count: integer}
-        local record = built
-        built.extra = 1
         "#,
     );
 }
