@@ -2,6 +2,7 @@
 //!
 //! Node-keyed derived queries plus plain workspace indexes. Recursive cycles converge via the native `cycle_fn`.
 
+use super::facts;
 use hashbrown::{HashMap, HashSet};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -910,11 +911,6 @@ pub(crate) fn build_workspace_decl_index(
     db: &SemanticDatabase,
     ws_id: WorkspaceId,
 ) -> WorkspaceDeclIndex {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .full_index_source_scans
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     let mut index = WorkspaceDeclIndex::default();
     for file_id in db.vfs().file_ids() {
         let Some(cache) = db.file_cache(file_id) else {
@@ -1126,11 +1122,6 @@ pub(crate) fn build_workspace_module_index(
     db: &SemanticDatabase,
     ws_id: WorkspaceId,
 ) -> ModuleIndex {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .full_index_source_scans
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     let roots = db.workspace_roots();
     let ws_roots: Vec<PathBuf> = roots
         .iter()
@@ -2703,18 +2694,7 @@ pub(crate) fn decl_references(
     let Some(decl) = facts.decl_by_id(&decl) else {
         return Vec::new();
     };
-    facts
-        .name_uses
-        .iter()
-        .filter(|use_| use_.name == decl.name)
-        .filter(|use_| {
-            let offset = use_.syntax.get_range().start();
-            facts
-                .find_visible_decl_before_offset(&use_.name, offset)
-                .is_some_and(|candidate| candidate.id == decl.id)
-        })
-        .map(|use_| use_.syntax)
-        .collect()
+    facts.references_to(decl).collect()
 }
 
 // ──────────────────────────────────────────────
@@ -2847,7 +2827,7 @@ pub(crate) fn closure_can_fall_through(
     file: FileId,
     closure: &LuaClosureExpr,
 ) -> bool {
-    super::facts::closure_can_fall_through(closure, &|call| {
+    facts::closure_can_fall_through(closure, &|call| {
         let Some(LuaExpr::NameExpr(name)) = call.get_prefix_expr() else {
             return false;
         };

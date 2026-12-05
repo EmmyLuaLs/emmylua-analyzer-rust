@@ -5,15 +5,16 @@ use emmylua_parser::{LuaAstNode, LuaIndexExpr};
 use rowan::{TextRange, TextSize};
 use smol_str::SmolStr;
 
-use super::SemanticDatabase;
-use super::def::{
+use crate::SemanticDatabase;
+use crate::check::{CheckConfig, check_file};
+use crate::def::{
     ConstructorReturnMode, DeclKind, LuaMemberKey, MemberSource, MemberUse, ModuleExport,
     SemanticId, TypeDefKind, TypeVisibility,
 };
-use super::facts::FileFacts;
-use super::flow::{FlowId, FlowNodeKind};
-use super::types::{PrimitiveType, TypeCandidate, TypeShell};
-use crate::check::{CheckConfig, check_file};
+use crate::facts::FileFacts;
+use crate::flow::{FlowId, FlowNodeKind};
+use crate::semantic_db::tests::portable_test_root;
+use crate::types::{PrimitiveType, TypeCandidate, TypeShell};
 use crate::{
     DiagnosticCode, Emmyrc, EmmyrcWorkspaceModuleMap, FileId, LuaType, LuaTypeDeclId,
     SemanticModel, VirtualWorkspace, WorkspaceFolder, WorkspaceId, file_path_to_uri,
@@ -52,16 +53,6 @@ fn set_test_file(db: &mut SemanticDatabase, file_id: u32, path: &str, source: &s
 /// while passing on Windows.
 pub(crate) fn portable_test_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(name)
-}
-
-/// The main workspace root the phase tests register, absolute on every platform.
-///
-/// Beyond the URI problem above, `best_workspace_root` decides ownership with
-/// `Path::strip_prefix` against each registered root. A relative `C:/ws` root
-/// therefore stops containing the test files on Unix and workspace lookups return
-/// `None`, even though the identical code passes on Windows.
-pub(crate) fn portable_test_root() -> PathBuf {
-    std::env::temp_dir().join("emmylua_phase_ws")
 }
 
 /// [`set_test_file`] but with a platform-independent absolute path.
@@ -2848,4 +2839,55 @@ local result = M.value
     expected.push((file, usage.key_range));
     assert_eq!(expected.len(), 2);
     assert_eq!(ws.analysis.db.member_reference_ranges(&member), expected);
+}
+
+/// `resolve_member_id` reads the by-name bucket for a name key on the claim that it is the full
+/// member list filtered by that name, in the same order. Pinned here for a module owner (whose
+/// canonical bucket `merge_canonical_members` merges in), with repeated names, an `@field`
+/// beside a runtime member of one name, and a member another file adds through `require`.
+#[test]
+fn test_named_members_are_the_full_list_filtered_by_name() {
+    use crate::semantic_db::query;
+
+    let mut db = setup();
+    db.add_main_workspace(portable_test_root());
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "m.lua",
+        "---@class C\n---@field x integer\nlocal C = {}\nfunction C:f() end\nfunction C:f(a) end\nC.x = 1\nC[1] = true\nreturn C\n",
+    );
+    set_test_file(
+        &mut db,
+        2,
+        "n.lua",
+        "local C = require('m')\nfunction C:g() end\nfunction C:f(b) end\n",
+    );
+    let owner = db
+        .file_facts_of(fid)
+        .and_then(|facts| facts.decl_named("C"))
+        .map(|decl| decl.id.clone())
+        .expect("local C");
+    let all = query::members_of_owner(&db, owner.clone());
+    assert!(
+        all.iter().any(|member| member.file_id == FileId::new(2)),
+        "n.lua's members reach the owner through the canonical module bucket: {all:?}"
+    );
+    for name in ["f", "g", "x"] {
+        let filtered: Vec<_> = all
+            .iter()
+            .filter(|member| member.name == name)
+            .map(|member| (member.file_id, member.id.clone()))
+            .collect();
+        let named: Vec<_> = query::members_of_owner_named(&db, owner.clone(), SmolStr::new(name))
+            .iter()
+            .map(|member| (member.file_id, member.id.clone()))
+            .collect();
+        assert_eq!(named, filtered, "members named {name}");
+    }
+    let f = query::members_of_owner_named(&db, owner.clone(), SmolStr::new("f"));
+    assert!(
+        f.len() >= 2,
+        "repeated `f` declarations are all listed: {f:?}"
+    );
 }

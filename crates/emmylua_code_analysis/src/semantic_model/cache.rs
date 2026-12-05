@@ -3,6 +3,10 @@
 //! A root model and its `model_for` views share one cache. Recursion state is
 //! represented by `CacheEntry::InProgress` so re-entry checks stay O(1).
 
+use super::LazyCache;
+use super::SemanticModel;
+use super::flow;
+use super::type_check;
 use hashbrown::{HashMap, HashSet};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -32,21 +36,21 @@ pub(crate) enum BuiltinKey {
     InitialGlobal(SmolStr),
 }
 
-impl super::SemanticModel<'_> {
+impl SemanticModel<'_> {
     /// An unfinished semantic dependency cannot prove either outcome.
     pub(crate) fn require_complete<T>(
         &self,
         query: impl FnOnce() -> T,
-    ) -> Result<T, super::type_check::TypeCheckFailReason> {
+    ) -> Result<T, type_check::TypeCheckFailReason> {
         let revision = self.cache.borrow().revision();
         let result = query();
         let cache = self.cache.borrow();
         if cache.evaluation_exhausted {
-            Err(super::type_check::TypeCheckFailReason::TooComplex)
+            Err(type_check::TypeCheckFailReason::TooComplex)
         } else if cache.is_complete(revision) {
             Ok(result)
         } else {
-            Err(super::type_check::TypeCheckFailReason::Unresolved)
+            Err(type_check::TypeCheckFailReason::Unresolved)
         }
     }
 }
@@ -55,12 +59,12 @@ impl super::SemanticModel<'_> {
 /// Discard them at the outer query boundary so the next query can retry.
 #[must_use = "keep the scope alive until the query finishes"]
 pub(super) struct QueryCacheScope<'a> {
-    cache: &'a super::LazyCache,
+    cache: &'a LazyCache,
     revision: u64,
 }
 
 impl<'a> QueryCacheScope<'a> {
-    pub(super) fn new(cache: &'a super::LazyCache) -> Self {
+    pub(super) fn new(cache: &'a LazyCache) -> Self {
         let mut state = cache.borrow_mut();
         if state.query_depth == 0 {
             state.evaluation_work = 0;
@@ -83,7 +87,7 @@ pub(super) struct TypeEvaluationScope<'a> {
 }
 
 impl<'a> TypeEvaluationScope<'a> {
-    pub(super) fn new(cache: &'a super::LazyCache) -> Option<Self> {
+    pub(super) fn new(cache: &'a LazyCache) -> Option<Self> {
         let query = QueryCacheScope::new(cache);
         let mut state = cache.borrow_mut();
         const MAX_EVALUATION_DEPTH: usize = 64;
@@ -282,7 +286,8 @@ pub(crate) struct SemanticLocalCache {
     pub(crate) decl_type: HashMap<(FileId, SemanticId), CacheEntry<Option<LuaType>>>,
     pub(crate) member_type: HashMap<(FileId, SemanticId), CacheEntry<Option<LuaType>>>,
     pub(crate) resolve_member: HashMap<(FileId, LuaSyntaxId), Option<ResolvedMember>>,
-    pub(crate) expr_type_at: HashMap<(FileId, LuaSyntaxId, TextSize), CacheEntry<LuaType>>,
+    pub(crate) expr_type_at:
+        HashMap<(FileId, LuaSyntaxId, TextSize, flow::ExprCastMode), CacheEntry<LuaType>>,
     /// Cast-bearing flow bindings on the node and its ancestors, nearest first.
     pub(crate) expr_cast_flows: HashMap<(FileId, LuaSyntaxId), Rc<Vec<FlowId>>>,
     pub(crate) resolve_name: HashMap<(FileId, TextSize), Option<SemanticId>>,
@@ -294,6 +299,10 @@ pub(crate) struct SemanticLocalCache {
     pub(crate) resolve_owner_set: HashMap<SemanticId, Vec<SemanticId>>,
     pub(crate) member_type_at: HashMap<(FileId, SemanticId, TextSize), LuaType>,
     pub(crate) flow_decl: HashMap<(FileId, SemanticId, FlowId), LuaType>,
+    pub(super) assignment_reachable: HashMap<(FileId, FlowId), CacheEntry<bool>>,
+    /// The replacement type when it can be used to project fields.
+    pub(super) receiver_replacement:
+        HashMap<(FileId, FlowId, SemanticId), CacheEntry<Option<LuaType>>>,
     /// Whole-function, syntax-only check for the local-table last-element proof.
     pub(crate) array_length_stable: HashMap<(FileId, SemanticId), bool>,
     /// Memoized declaration/member-trace states for flow nodes outside a cycle. See
@@ -302,7 +311,7 @@ pub(crate) struct SemanticLocalCache {
     pub(crate) correlated_narrowing:
         HashMap<(FileId, SemanticId, LuaSyntaxId, bool, FlowId), Vec<TraceCorrelation>>,
     pub(super) return_overload_rows:
-        HashMap<(FileId, LuaSyntaxId), CacheEntry<Option<Rc<super::flow::ReturnOverloadRows>>>>,
+        HashMap<(FileId, LuaSyntaxId), CacheEntry<Option<Rc<flow::ReturnOverloadRows>>>>,
     /// Fast negative/positive cache for `---@return_cast` lookup by call syntax.
     /// Most calls do not have `return_cast`, so caching the `None` result avoids
     /// repeatedly resolving callees and scanning signatures for the same call.
@@ -340,6 +349,10 @@ impl SemanticLocalCache {
         self.index_infos.retain(|_, entry| entry.is_ready());
         self.member_type.retain(|_, entry| entry.is_ready());
         self.expr_type_at.retain(|_, entry| entry.is_ready());
+        self.assignment_reachable
+            .retain(|_, entry| entry.is_ready());
+        self.receiver_replacement
+            .retain(|_, entry| entry.is_ready());
         self.trace_state.retain(|_, entry| entry.is_ready());
         self.return_overload_rows
             .retain(|_, entry| entry.is_ready());

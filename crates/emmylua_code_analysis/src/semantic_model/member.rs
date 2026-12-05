@@ -1,3 +1,4 @@
+use super::flow;
 use std::rc::Rc;
 
 use emmylua_parser::{LuaAstNode, LuaExpr, LuaTableExpr, LuaTableField};
@@ -460,7 +461,7 @@ pub(crate) fn metatable_type(
     expr: Option<&LuaExpr>,
     table: Option<&InFiled<rowan::TextRange>>,
 ) -> Option<LuaType> {
-    if let Some(metatable) = expr.and_then(|expr| super::flow::metatable_type_at(model, expr)) {
+    if let Some(metatable) = expr.and_then(|expr| flow::metatable_type_at(model, expr)) {
         return Some(metatable);
     }
     let table = table?;
@@ -538,36 +539,6 @@ pub fn find_self_return_cast_member(model: &SemanticModel, name: &str) -> Option
     None
 }
 
-/// Test-only counter guarding the keyed member query against accidentally
-/// falling back to full-owner enumeration.
-///
-/// Thread-local, and test-only. The harness runs tests in parallel, so a
-/// process-global counter lets unrelated tests inflate the value between a
-/// `reset()` and the assertion, which made the `p4_5` guards fail intermittently
-/// (~2 failing runs in 4 with `cargo test -p emmylua_code_analysis --lib`). Test
-/// instrumentation has no business in shipped code, so this never reaches a
-/// production build.
-#[cfg(test)]
-pub(crate) mod query_metrics {
-    use std::cell::Cell;
-
-    thread_local! {
-        static FULL_OWNER_MEMBER_SCANS: Cell<u32> = const { Cell::new(0) };
-    }
-
-    pub(crate) fn record_full_owner_member_scan() {
-        FULL_OWNER_MEMBER_SCANS.with(|count| count.set(count.get() + 1));
-    }
-
-    pub(crate) fn reset() {
-        FULL_OWNER_MEMBER_SCANS.with(|count| count.set(0));
-    }
-
-    pub(crate) fn full_owner_member_scans() -> u32 {
-        FULL_OWNER_MEMBER_SCANS.with(Cell::get)
-    }
-}
-
 /// Owner member refs for a query.
 ///
 /// For a named key this uses the owner/name bucket (O(matches)); only unkeyed or
@@ -583,11 +554,7 @@ fn owner_member_refs(
             .iter()
             .cloned()
             .collect(),
-        _ => {
-            #[cfg(test)]
-            query_metrics::record_full_owner_member_scan();
-            model.members_of_owner(owner).iter().cloned().collect()
-        }
+        _ => model.members_of_owner(owner).iter().cloned().collect(),
     }
 }
 
@@ -1199,8 +1166,7 @@ mod tests {
     use lsp_types::Uri;
 
     use crate::{
-        Emmyrc, EmmyrcLuaVersion, LuaGenericType, LuaType, LuaTypeDeclId, LuaUnionType,
-        SemanticDatabase,
+        Emmyrc, EmmyrcLuaVersion, LuaGenericType, LuaType, LuaTypeDeclId, SemanticDatabase,
     };
 
     use super::*;
@@ -1494,10 +1460,10 @@ mod tests {
             "---@class A\n---@field x number\n---@class B\n---@field y string\nlocal A = {}\nlocal B = {}",
         );
         let model = env.model();
-        let union = LuaType::Union(Rc::new(LuaUnionType::from_vec(vec![
+        let union = LuaType::union(vec![
             LuaType::Ref(LuaTypeDeclId::global("A")),
             LuaType::Ref(LuaTypeDeclId::global("B")),
-        ])));
+        ]);
         let infos = model.member_infos(&union);
         let map = member_map(&infos);
         assert_eq!(map.get("x"), Some(&LuaType::Number));
