@@ -1,11 +1,13 @@
 use emmylua_code_analysis::LuaType;
 
+use crate::doc_links::{DocLinkIndex, DocPageRef, LinkContext};
 use crate::doc_model::{DocGlobal, DocMember, DocModel, DocModule, DocType, DocTypeKind};
 use crate::html_generator::html_type::{self, TypeLinker};
 use crate::html_generator::types::{HtmlDoc, HtmlMember, HtmlParam};
 use crate::markdown_generator::generator::collect_property;
 
 use super::html_type::{render_const_type_html, render_function_signature_html, render_type_html};
+use super::markdown::render_markdown_with_links;
 use super::render::{html_escape, signature_pre};
 
 /// Rendering context shared by page generators.
@@ -14,7 +16,11 @@ pub struct GenContext<'a> {
     /// Maps a type declaration id to a page href (prefixed relative to the
     /// page being generated).
     pub linker: &'a TypeLinker<'a>,
+    /// Symbol index used to resolve intra-doc links in descriptions.
+    pub links: &'a DocLinkIndex,
 }
+
+const ROOT_PREFIX: &str = "../";
 
 pub fn build_type_doc(ctx: &GenContext, doc_type: &DocType) -> Option<HtmlDoc> {
     let typ_name = doc_type.full_name.clone();
@@ -22,23 +28,24 @@ pub fn build_type_doc(ctx: &GenContext, doc_type: &DocType) -> Option<HtmlDoc> {
         name: typ_name,
         ..Default::default()
     };
+    let links = LinkContext::new(ctx.links, DocPageRef::for_type(doc_type), ROOT_PREFIX);
 
     match doc_type.kind {
-        DocTypeKind::Class => build_class_doc(ctx, doc_type, &mut doc),
-        DocTypeKind::Enum => build_enum_doc(ctx, doc_type, &mut doc),
-        DocTypeKind::Alias => build_alias_doc(ctx, doc_type, &mut doc),
+        DocTypeKind::Class => build_class_doc(ctx, doc_type, &mut doc, &links),
+        DocTypeKind::Enum => build_enum_doc(ctx, doc_type, &mut doc, &links),
+        DocTypeKind::Alias => build_alias_doc(ctx, doc_type, &mut doc, &links),
     }
     Some(doc)
 }
 
-fn build_class_doc(ctx: &GenContext, doc_type: &DocType, doc: &mut HtmlDoc) {
+fn build_class_doc(ctx: &GenContext, doc_type: &DocType, doc: &mut HtmlDoc, links: &LinkContext) {
     let model = ctx.model;
     doc.kind = "class".to_string();
     doc.title = format!("class {}", doc.name);
     if let Some(index) = doc_type.full_name.rfind('.') {
         doc.set_namespace(&doc_type.full_name[..index]);
     }
-    doc.set_property(collect_property(&doc_type.property));
+    doc.set_property(collect_property(&doc_type.property), Some(links));
 
     if !doc_type.bases.is_empty() {
         let super_texts: Vec<String> = doc_type
@@ -49,31 +56,31 @@ fn build_class_doc(ctx: &GenContext, doc_type: &DocType, doc: &mut HtmlDoc) {
         doc.set_supers(super_texts.join(", "));
     }
 
-    let (methods, fields) = collect_members(ctx, &doc_type.members, &doc_type.name);
+    let (methods, fields) = collect_members(ctx, &doc_type.members, &doc_type.name, links);
     doc.methods = methods;
     doc.fields = fields;
 }
 
-fn build_enum_doc(ctx: &GenContext, doc_type: &DocType, doc: &mut HtmlDoc) {
+fn build_enum_doc(ctx: &GenContext, doc_type: &DocType, doc: &mut HtmlDoc, links: &LinkContext) {
     doc.kind = "enum".to_string();
     doc.title = format!("enum {}", doc.name);
     if let Some(index) = doc_type.full_name.rfind('.') {
         doc.set_namespace(&doc_type.full_name[..index]);
     }
-    doc.set_property(collect_property(&doc_type.property));
+    doc.set_property(collect_property(&doc_type.property), Some(links));
 
-    let (_, fields) = collect_members(ctx, &doc_type.members, &doc_type.name);
+    let (_, fields) = collect_members(ctx, &doc_type.members, &doc_type.name, links);
     doc.fields = fields;
 }
 
-fn build_alias_doc(ctx: &GenContext, doc_type: &DocType, doc: &mut HtmlDoc) {
+fn build_alias_doc(ctx: &GenContext, doc_type: &DocType, doc: &mut HtmlDoc, links: &LinkContext) {
     let model = ctx.model;
     doc.kind = "alias".to_string();
     doc.title = format!("alias {}", doc.name);
     if let Some(index) = doc_type.full_name.rfind('.') {
         doc.set_namespace(&doc_type.full_name[..index]);
     }
-    doc.set_property(collect_property(&doc_type.property));
+    doc.set_property(collect_property(&doc_type.property), Some(links));
 
     if let Some(origin_typ) = &doc_type.alias_type {
         let is_union = matches!(origin_typ, LuaType::Union(_) | LuaType::MultiLineUnion(_));
@@ -100,10 +107,11 @@ pub fn build_module_doc(ctx: &GenContext, module: &DocModule) -> Option<HtmlDoc>
         title: format!("module {}", module.name),
         ..Default::default()
     };
-    doc.set_property(collect_property(&module.property));
+    let links = LinkContext::new(ctx.links, DocPageRef::for_module(&module.name), ROOT_PREFIX);
+    doc.set_property(collect_property(&module.property), Some(&links));
 
-    let members = ctx.model.members_of_type(&module.export_type);
-    let (methods, fields) = collect_members(ctx, &members, "M");
+    let members = ctx.model.members_for_module(module);
+    let (methods, fields) = collect_members(ctx, &members, &module.name, &links);
     doc.methods = methods;
     doc.fields = fields;
     Some(doc)
@@ -117,12 +125,13 @@ pub fn build_global_doc(ctx: &GenContext, global: &DocGlobal) -> Option<HtmlDoc>
         title: format!("global {}", name),
         ..Default::default()
     };
-    doc.set_property(collect_property(&global.property));
+    let links = LinkContext::new(ctx.links, DocPageRef::for_global(&name), ROOT_PREFIX);
+    doc.set_property(collect_property(&global.property), Some(&links));
 
     match &global.ty {
         LuaType::TableConst(_) | LuaType::Instance(_) => {
-            let members = ctx.model.members_of_type(&global.ty);
-            let (methods, fields) = collect_members(ctx, &members, &name);
+            let members = ctx.model.members_for_global(global);
+            let (methods, fields) = collect_members(ctx, &members, &name, &links);
             doc.methods = methods;
             doc.fields = fields;
         }
@@ -137,7 +146,12 @@ fn build_simple_global(ctx: &GenContext, global: &DocGlobal, doc: &mut HtmlDoc) 
     let ty = &global.ty;
     if model.function_info(ty, global.signature.as_ref()).is_some() {
         doc.display = Some(signature_pre(render_function_signature_html(
-            model, ty, name, false, ctx.linker,
+            model,
+            ty,
+            global.signature.as_ref(),
+            name,
+            false,
+            ctx.linker,
         )));
     } else if ty.is_const() {
         let typ_display = render_const_type_html(model, ty, ctx.linker);
@@ -176,6 +190,7 @@ pub fn collect_members(
     ctx: &GenContext,
     members: &[DocMember],
     owner_name: &str,
+    links: &LinkContext,
 ) -> (Vec<HtmlMember>, Vec<HtmlMember>) {
     let model = ctx.model;
     let mut methods = Vec::new();
@@ -197,6 +212,7 @@ pub fn collect_members(
             let display = signature_pre(render_function_signature_html(
                 model,
                 &member.ty,
+                member.signature.as_ref(),
                 &title_name,
                 false,
                 ctx.linker,
@@ -206,29 +222,40 @@ pub fn collect_members(
                 member.name.clone(),
                 display,
                 property,
+                Some(links),
             );
-            html_member.params = func
-                .params
-                .iter()
-                .map(|param| HtmlParam {
-                    name: param.name.clone(),
-                    type_html: param
-                        .ty
-                        .as_ref()
-                        .map(|ty| render_type_html(model, ty, ctx.linker))
-                        .unwrap_or_default(),
-                    description: None,
-                })
-                .collect();
-            html_member.returns = func
-                .returns
-                .iter()
-                .map(|ty| HtmlParam {
-                    name: String::new(),
-                    type_html: render_type_html(model, ty, ctx.linker),
-                    description: None,
-                })
-                .collect();
+            if let Some(details) = model.function_details(&member.ty, member.signature.as_ref()) {
+                html_member.params = details
+                    .params
+                    .iter()
+                    .map(|param| HtmlParam {
+                        name: param.name.clone(),
+                        type_html: param
+                            .ty
+                            .as_ref()
+                            .map(|ty| render_type_html(model, ty, ctx.linker))
+                            .unwrap_or_default(),
+                        description: param.description.as_deref().map(|description| {
+                            render_markdown_with_links(description, Some(links))
+                        }),
+                    })
+                    .collect();
+                html_member.returns = details
+                    .returns
+                    .iter()
+                    .map(|ret| HtmlParam {
+                        name: ret.name.clone(),
+                        type_html: ret
+                            .ty
+                            .as_ref()
+                            .map(|ty| render_type_html(model, ty, ctx.linker))
+                            .unwrap_or_default(),
+                        description: ret.description.as_deref().map(|description| {
+                            render_markdown_with_links(description, Some(links))
+                        }),
+                    })
+                    .collect();
+            }
             html_member.overloads = html_type::signature_overloads_html(
                 model,
                 &func.overloads,
@@ -251,6 +278,7 @@ pub fn collect_members(
                 member.name.clone(),
                 display,
                 property,
+                Some(links),
             ));
         } else {
             let typ_display = render_type_html(model, &member.ty, ctx.linker);
@@ -264,9 +292,13 @@ pub fn collect_members(
                 member.name.clone(),
                 display,
                 property,
+                Some(links),
             ));
         }
     }
+
+    methods.sort_by(|a, b| a.short_name.cmp(&b.short_name));
+    fields.sort_by(|a, b| a.short_name.cmp(&b.short_name));
 
     (methods, fields)
 }
