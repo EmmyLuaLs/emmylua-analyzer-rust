@@ -582,6 +582,11 @@ fn merge_canonical_members(
     if extra.is_empty() {
         return raw;
     }
+    // A module's own file defines it; a write from another file (a test's mock) comes after,
+    // so a first-match read takes the module's definition whatever the file ids' order.
+    if let OwnerId::Module(module_file) = owner_id {
+        extra.sort_by_key(|member| member.file_id != module_file);
+    }
     let mut out = Vec::with_capacity(raw.len() + extra.len());
     out.extend(raw.iter().cloned());
     out.extend(extra);
