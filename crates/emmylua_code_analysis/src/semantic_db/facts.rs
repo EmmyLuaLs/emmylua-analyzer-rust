@@ -547,6 +547,30 @@ impl FileFacts {
         None
     }
 
+    pub(crate) fn references_to<'a>(
+        &'a self,
+        decl: &'a Decl,
+    ) -> impl Iterator<Item = LuaSyntaxId> + 'a {
+        let start = visible_from(&self.scopes, decl);
+        let end = visibility_end(&self.scopes, decl.scope_id);
+        let first = self
+            .name_use_by_start
+            .partition_point(|(pos, _)| *pos < start);
+        let last = self
+            .name_use_by_start
+            .partition_point(|(pos, _)| *pos <= end);
+        self.name_use_by_start[first..last]
+            .iter()
+            .filter_map(move |&(offset, index)| {
+                let usage = &self.name_uses[index];
+                (usage.name == decl.name
+                    && self
+                        .find_visible_decl_before_offset(&usage.name, offset)
+                        .is_some_and(|candidate| candidate.id == decl.id))
+                .then_some(usage.syntax)
+            })
+    }
+
     /// All declarations lexically visible at `offset` (used by completion env provider).
     pub fn visible_decls_at_offset(&self, offset: TextSize) -> Vec<&Decl> {
         self.decls

@@ -11,9 +11,6 @@ use crate::semantic_db::exports::FileExports;
 use crate::semantic_db::query::file_matches_workspace_id;
 use crate::{FileId, WorkspaceId};
 
-// Phase 2: workspace member association (after full analysis)
-// ──────────────────────────────────────────────
-
 /// Workspace-level member index: owner -> member references.
 ///
 /// Each owner bucket keeps the declarations in source order, so overloads stay
@@ -325,11 +322,6 @@ pub(crate) fn build_workspace_member_index(
     db: &SemanticDatabase,
     ws_id: WorkspaceId,
 ) -> WorkspaceMemberIndex {
-    #[cfg(test)]
-    db.rebuild_metrics
-        .full_index_source_scans
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     let mut index = WorkspaceMemberIndex::default();
     let mut touched_raw: HashSet<SemanticId> = HashSet::new();
     let mut touched_canonical: HashSet<OwnerId> = HashSet::new();
