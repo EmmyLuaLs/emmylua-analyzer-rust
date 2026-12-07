@@ -1,6 +1,6 @@
-use emmylua_code_analysis::{LuaType, LuaTypeDeclId, RenderLevel};
+use emmylua_code_analysis::{LuaType, LuaTypeDeclId, RenderLevel, VariadicType};
 
-use crate::doc_model::{DocModel, DocSignature, DocTypeKey};
+use crate::doc_model::{DocModel, DocSignature, DocTypeKey, expand_returns};
 
 use super::render::html_escape;
 
@@ -149,12 +149,31 @@ pub fn render_type_style(
                 html_escape(tpl.get_name())
             )
         }
-        LuaType::Variadic(variadic) => match variadic.get_type(0) {
-            Some(inner) => format!(
-                "...{}",
-                render_type_style(model, inner, linker, TypeStyle::Inline)
-            ),
-            None => "...".to_string(),
+        LuaType::Variadic(variadic) => match variadic.as_ref() {
+            // A `Multi` pack holds one entry per declared return slot. In type
+            // position it is parenthesized so a nested function type such as
+            // `fun(): (string, integer)` stays unambiguous. Top-level return
+            // lists use `render_return_list_html`, which drops the parentheses.
+            // An empty pack holds no values at all, so it renders nothing.
+            VariadicType::Multi(types) => {
+                if types.is_empty() {
+                    String::new()
+                } else {
+                    let parts = types
+                        .iter()
+                        .map(|ty| render_type_style(model, ty, linker, TypeStyle::Inline))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("({parts})")
+                }
+            }
+            VariadicType::Base(_) | VariadicType::Repeat(_) => match variadic.get_type(0) {
+                Some(inner) => format!(
+                    "...{}",
+                    render_type_style(model, inner, linker, TypeStyle::Inline)
+                ),
+                None => "...".to_string(),
+            },
         },
         LuaType::Instance(instance) => {
             render_type_style(model, instance.get_base(), linker, TypeStyle::Inline)
@@ -222,6 +241,19 @@ fn param_name(text: &str) -> String {
     format!("<span class=\"hl-var\">{}</span>", html_escape(text))
 }
 
+/// Renders a function's return list. A `Multi` pack is the list of return
+/// slots itself, so its expanded entries are comma-separated without
+/// parentheses. A nested `Multi` rendered in type position keeps the
+/// parentheses added by `render_type_style`, so `fun(): (string, integer)`
+/// stays unambiguous.
+fn render_return_list_html(model: &DocModel, ret: &LuaType, linker: &TypeLinker) -> String {
+    expand_returns(ret)
+        .iter()
+        .map(|ty| render_type_style(model, ty, linker, TypeStyle::Inline))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Renders a compact `function Name(params) -> ret` signature with linked and
 /// highlighted types.
 ///
@@ -286,7 +318,7 @@ pub fn render_function_signature_html(
                     None => param_name(pname),
                 })
                 .collect();
-            let ret = render_type_html(model, func.get_ret(), linker);
+            let ret = render_return_list_html(model, func.get_ret(), linker);
             let ret_suffix = if ret.is_empty() {
                 String::new()
             } else {
