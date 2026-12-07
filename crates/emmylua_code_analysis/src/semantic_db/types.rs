@@ -141,6 +141,9 @@ impl TypeShell {
         matches!(self, TypeShell::None)
     }
 
+    /// Union merge: flatten nested unions, remove `None`, deduplicate, and
+    /// collapse one/zero-member unions. This is the canonicalizing constructor
+    /// for `TypeShell::Union`.
     pub fn merge(&mut self, shell: TypeShell) {
         if shell.is_unknown() {
             return;
@@ -149,11 +152,11 @@ impl TypeShell {
             return;
         }
 
-        if let TypeShell::Union(u) = self {
-            u.push(shell);
-        } else {
-            *self = TypeShell::Union(vec![self.clone(), shell]);
-        }
+        let current = std::mem::replace(self, TypeShell::None);
+        let mut members = Vec::new();
+        collect_union_members(current, &mut members);
+        collect_union_members(shell, &mut members);
+        *self = type_shell_from_union_members(members);
     }
 
     pub fn from_function(
@@ -178,15 +181,32 @@ impl TypeShell {
         }))
     }
 
+    /// First value produced by this shell in a single-value context.
+    ///
+    /// `Multi` rows contribute their first slot; a union of rows contributes the
+    /// union of each row's first slot. `Repeat` values and non-row shells are
+    /// returned unchanged (matching the pre-tree candidate-set behavior). A
+    /// finite row with no slots yields `nil`.
     pub fn first_result(self) -> TypeShell {
         match self {
-            TypeShell::Multi(slots) => {
-                if !slots.is_empty() {
-                    slots[0].clone()
-                } else {
-                    TypeShell::None
+            TypeShell::None => TypeShell::None,
+            TypeShell::Multi(slots) => slots
+                .into_iter()
+                .next()
+                .map(TypeShell::first_result)
+                .unwrap_or(TypeShell::Primitive(PrimitiveType::Nil)),
+            TypeShell::Union(members) => {
+                let mut result = TypeShell::None;
+                for member in members {
+                    result.merge(member.first_result());
                 }
+                result
             }
+            TypeShell::Variadic(base) => match unwrap_shell_arc(base) {
+                TypeShell::Tuple(types) => types.into_iter().next().unwrap_or(TypeShell::None),
+                other => other,
+            },
+            TypeShell::Repeat(base) => unwrap_shell_arc(base),
             other => other,
         }
     }
@@ -195,9 +215,14 @@ impl TypeShell {
     where
         F: FnMut(&mut TypeShell) -> bool,
     {
-        if let TypeShell::Union(u) = self {
-            u.retain_mut(|candidate| f(candidate));
-        }
+        let current = std::mem::replace(self, TypeShell::None);
+        *self = match current {
+            TypeShell::Union(mut members) => {
+                members.retain_mut(|candidate| f(candidate));
+                type_shell_from_union_members(members)
+            }
+            other => other,
+        };
     }
 
     pub fn any<F>(&self, mut f: F) -> bool
@@ -209,5 +234,33 @@ impl TypeShell {
         } else {
             f(self)
         }
+    }
+}
+
+fn unwrap_shell_arc(shell: Arc<TypeShell>) -> TypeShell {
+    Arc::try_unwrap(shell).unwrap_or_else(|arc| (*arc).clone())
+}
+
+fn collect_union_members(shell: TypeShell, members: &mut Vec<TypeShell>) {
+    match shell {
+        TypeShell::None => {}
+        TypeShell::Union(nested) => {
+            for member in nested {
+                collect_union_members(member, members);
+            }
+        }
+        other => {
+            if !members.contains(&other) {
+                members.push(other);
+            }
+        }
+    }
+}
+
+fn type_shell_from_union_members(mut members: Vec<TypeShell>) -> TypeShell {
+    match members.len() {
+        0 => TypeShell::None,
+        1 => members.pop().expect("len checked"),
+        _ => TypeShell::Union(members),
     }
 }

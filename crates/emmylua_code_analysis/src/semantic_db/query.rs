@@ -2799,6 +2799,11 @@ pub(crate) fn signature_returns(
             return expected;
         }
     }
+    // Reaching the end returns no values. Keep this row through forwarded
+    // calls; a single-value read then fills the missing result with nil.
+    if !facts.is_meta && closure_can_fall_through(db, file, &closure) {
+        rows.merge(TypeShell::Multi(Vec::new()));
+    }
 
     vec![rows]
 }
@@ -3252,6 +3257,26 @@ fn expr_type_node(
             match op {
                 Some(BinaryOperator::OpOr) | Some(BinaryOperator::OpAnd) => {
                     if let Some((left, right)) = binary.get_exprs() {
+                        // Literal booleans decide the branch statically:
+                        // `true and x` / `false or x` are x; `false and x` /
+                        // `true or x` are boolean. Keeping this at the syntax
+                        // level preserves the coarse primitive type of boolean
+                        // expressions elsewhere.
+                        if let Some(value) = literal_bool_value(&left) {
+                            match (op, value) {
+                                (Some(BinaryOperator::OpAnd), true)
+                                | (Some(BinaryOperator::OpOr), false) => {
+                                    return expr_type(db, facts, file, config, right)
+                                        .first_result();
+                                }
+                                (Some(BinaryOperator::OpAnd), false)
+                                | (Some(BinaryOperator::OpOr), true) => {
+                                    return TypeShell::Primitive(PrimitiveType::Boolean);
+                                }
+                                _ => {}
+                            }
+                        }
+
                         let mut shell = expr_type(db, facts, file, config, left).first_result();
                         if op == Some(BinaryOperator::OpOr) {
                             // or 的左侧只保留真值, 右侧继续参与固定点合并.
@@ -3469,13 +3494,40 @@ fn expr_type_index(
     index_expr: LuaIndexExpr,
     prefix_shell: TypeShell,
 ) -> TypeShell {
+    // A union prefix may carry several identities for the same value (for
+    // example `require` returns a table literal plus the exported name). Resolve
+    // the member against every alternative and merge the results.
+    if let TypeShell::Union(members) = prefix_shell {
+        let mut result = TypeShell::None;
+        for member in members {
+            result.merge(expr_type_index(
+                db,
+                facts,
+                file,
+                config,
+                index_expr.clone(),
+                member,
+            ));
+        }
+        return result;
+    }
+
     let Some(member_use) = facts.member_use(index_expr.get_syntax_id()) else {
         return TypeShell::None;
     };
     if let Some(member_id) = resolve_member_id(db, facts, member_use)
         && let SemanticId::Member(location) = &member_id
     {
-        return member_type(db, location.file_id, config, member_id);
+        let shell = member_type(db, location.file_id, config, member_id);
+        if let TypeShell::GenericInstance(instance) = &prefix_shell
+            && let Some(def) = resolve_type_def(db, file, SmolStr::new(instance.name.as_str()))
+        {
+            let substituted = substitute_generics(&shell, &def.generic_params, &instance.args);
+            if !substituted.is_unknown() {
+                return substituted;
+            }
+        }
+        return shell;
     }
     let name = member_use.key.to_path();
     // 3. If the prefix type is a named class/export name -> cross-file owner members (@field + runtime), then inherited @fields.
@@ -3676,6 +3728,14 @@ fn substitute_generics(
                     .collect(),
             ));
         }
+        TypeShell::Union(members) => {
+            out.merge(TypeShell::Union(
+                members
+                    .iter()
+                    .map(|member| substitute_generics(member, params, args))
+                    .collect(),
+            ));
+        }
         TypeShell::Tuple(types) => {
             out.merge(TypeShell::Tuple(
                 types
@@ -3711,6 +3771,16 @@ fn substitute_generics(
     }
 
     out
+}
+
+fn literal_bool_value(expr: &LuaExpr) -> Option<bool> {
+    let LuaExpr::LiteralExpr(literal) = expr else {
+        return None;
+    };
+    match literal.get_literal()? {
+        LuaLiteralToken::Bool(token) => Some(token.is_true()),
+        _ => None,
+    }
 }
 
 fn literal_type(literal: &LuaLiteralExpr) -> TypeShell {
