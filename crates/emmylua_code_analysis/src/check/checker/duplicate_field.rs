@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 
 use emmylua_parser::{
-    LuaAssignStat, LuaAstNode, LuaClosureExpr, LuaSyntaxId, LuaSyntaxNode, LuaVarExpr,
+    LuaAssignStat, LuaAstNode, LuaClosureExpr, LuaSyntaxId, LuaSyntaxNode, LuaSyntaxTree,
+    LuaVarExpr,
 };
 
 use crate::DiagnosticCode;
@@ -87,9 +88,9 @@ impl Checker for DuplicateFieldChecker {
                     if dupes.len() <= 1 {
                         continue;
                     }
-                    let all_function = dupes
-                        .iter()
-                        .all(|member| is_function_like(semantic_model, member));
+                    let all_function = dupes.iter().all(|member| {
+                        is_function_like(semantic_model, semantic_model.syntax_tree(), member)
+                    });
                     // `@field a fun()` may be declared repeatedly (function overloads);
                     // ordinary repeated non-function field writes are also intentional
                     // (for example a global config table assigning the same key twice).
@@ -152,15 +153,17 @@ fn check_cross_file_member_assign(
             let Some(module_facts) = semantic_model.file_facts_of(module_file) else {
                 continue;
             };
+            // A field set to `nil` in the module (`{ to = nil }`) holds no function to reimplement.
+            let module_tree = semantic_model.syntax_tree_of(module_file);
             let same_path = resolved.receiver.as_ref().is_some_and(|receiver| {
                 semantic_model
                     .members_of_receiver_key(receiver, &resolved.key)
                     .iter()
                     .any(|member| {
                         member.file_id == module_file
-                            && module_facts
-                                .member_by_id(&member.id)
-                                .is_some_and(|member| member.value_syntax.is_some())
+                            && module_facts.member_by_id(&member.id).is_some_and(|member| {
+                                is_function_like(semantic_model, module_tree, member)
+                            })
                     })
             });
             let original_definition = resolved.file_id == Some(module_file)
@@ -168,7 +171,7 @@ fn check_cross_file_member_assign(
                     .member_id
                     .as_ref()
                     .and_then(|id| module_facts.member_by_id(id))
-                    .is_some_and(|member| member.value_syntax.is_some());
+                    .is_some_and(|member| is_function_like(semantic_model, module_tree, member));
             if !same_path && !original_definition {
                 continue;
             }
@@ -219,10 +222,15 @@ fn required_module_file(
     semantic_model.module_file_of(&module_name)
 }
 
-/// Whether a member resolves to a function or has a closure value.
-fn is_function_like(semantic_model: &SemanticModel<'_>, member: &Member) -> bool {
+/// Whether a member resolves to a function or has a closure value. `tree` is the syntax tree of
+/// the file declaring `member`.
+fn is_function_like(
+    semantic_model: &SemanticModel<'_>,
+    tree: Option<&LuaSyntaxTree>,
+    member: &Member,
+) -> bool {
     if let Some(value_syntax) = member.value_syntax
-        && let Some(tree) = semantic_model.syntax_tree()
+        && let Some(tree) = tree
         && let Some(node) = value_syntax.to_node_from_root(&tree.get_red_root())
         && LuaClosureExpr::cast(node).is_some()
     {
