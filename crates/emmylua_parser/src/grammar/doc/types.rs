@@ -138,33 +138,61 @@ pub fn parse_binary_operator(
         && bop != LuaTypeBinaryOperator::Extends
         && bop.get_priority().left > limit
     {
-        let range = p.current_token_range();
-        let m = cm.precede(p, LuaSyntaxKind::TypeBinary);
+        // Union is associative and can contain thousands of alternatives. Build
+        // one flat node instead of nesting a `TypeBinary` per `|`; a left-deep
+        // tree would overflow the stack when dropped or recursively visited.
+        if bop == LuaTypeBinaryOperator::Union {
+            let m = cm.precede(p, LuaSyntaxKind::TypeUnion);
+            loop {
+                let range = p.current_token_range();
+                p.bump();
+                parse_binary_operand(p, bop, range)?;
 
-        p.bump();
-        if p.current_token() != LuaTokenKind::TkDocQuestion {
-            match parse_sub_type(p, bop.get_priority().right) {
-                Ok(_) => {}
-                Err(err) => {
-                    p.push_error(LuaParseError::doc_error_from(
-                        &t!("binary operator not followed by type"),
-                        range,
-                    ));
-
-                    return Err(err);
+                if LuaOpKind::to_parse_binary_operator(p.current_token())
+                    != LuaTypeBinaryOperator::Union
+                {
+                    break;
                 }
             }
-        } else {
-            let m2 = p.mark(LuaSyntaxKind::TypeLiteral);
-            p.bump();
-            m2.complete(p);
+            *cm = m.complete(p);
+            bop = LuaOpKind::to_parse_binary_operator(p.current_token());
+            continue;
         }
+
+        let range = p.current_token_range();
+        let m = cm.precede(p, LuaSyntaxKind::TypeBinary);
+        p.bump();
+        parse_binary_operand(p, bop, range)?;
 
         *cm = m.complete(p);
         bop = LuaOpKind::to_parse_binary_operator(p.current_token());
     }
 
     Ok(())
+}
+
+fn parse_binary_operand(
+    p: &mut LuaDocParser,
+    bop: LuaTypeBinaryOperator,
+    operator_range: crate::text::SourceRange,
+) -> Result<(), LuaParseError> {
+    if p.current_token() != LuaTokenKind::TkDocQuestion {
+        match parse_sub_type(p, bop.get_priority().right) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                p.push_error(LuaParseError::doc_error_from(
+                    &t!("binary operator not followed by type"),
+                    operator_range,
+                ));
+                Err(err)
+            }
+        }
+    } else {
+        let m = p.mark(LuaSyntaxKind::TypeLiteral);
+        p.bump();
+        m.complete(p);
+        Ok(())
+    }
 }
 
 pub fn parse_type_list(p: &mut LuaDocParser) -> DocParseResult {

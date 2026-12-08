@@ -2419,17 +2419,14 @@ pub(crate) fn lower_doc_type_node(
                 is_variadic,
             )
         }
-        LuaDocType::Binary(binary) => {
-            let op = binary.get_op_token().map(|token| token.get_op());
-            if op == Some(LuaTypeBinaryOperator::Union) {
-                if let Some((left, right)) = binary.get_types() {
-                    let mut shell = lower_doc_type_node(db, file, generics, &left);
-                    shell.merge(lower_doc_type_node(db, file, generics, &right));
-                    return shell;
-                }
+        LuaDocType::Union(union) => {
+            let mut shell = TypeShell::None;
+            for ty in union.get_types() {
+                shell.merge(lower_doc_type_node(db, file, generics, &ty));
             }
-            TypeShell::None
+            shell
         }
+        LuaDocType::Binary(_) => TypeShell::None,
         LuaDocType::Nullable(nullable) => nullable
             .get_type()
             .map(|inner| {
@@ -2636,11 +2633,16 @@ fn local_base_type_defs<'a>(
         let Some(doc_type) = syntax.to_node_from_root(&root).and_then(LuaDocType::cast) else {
             continue;
         };
+        if let LuaDocType::Union(union) = doc_type {
+            let members: Vec<_> = union.get_types().collect();
+            for member in members.into_iter().rev() {
+                pending.push(member.get_syntax_id());
+            }
+            continue;
+        }
         if let LuaDocType::Binary(binary) = doc_type
-            && matches!(
-                binary.get_op_token().map(|op| op.get_op()),
-                Some(LuaTypeBinaryOperator::Intersection | LuaTypeBinaryOperator::Union)
-            )
+            && binary.get_op_token().map(|op| op.get_op())
+                == Some(LuaTypeBinaryOperator::Intersection)
             && let Some((left, right)) = binary.get_types()
         {
             pending.push(right.get_syntax_id());

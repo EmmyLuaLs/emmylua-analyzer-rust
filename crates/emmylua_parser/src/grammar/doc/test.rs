@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::{LuaParseErrorKind, LuaParser, parser::ParserConfig};
+    use crate::{LuaParseErrorKind, LuaParser, LuaSyntaxKind, parser::ParserConfig};
 
     macro_rules! assert_ast_eq {
         ($lua_code:expr, $expected:expr) => {
@@ -887,15 +887,14 @@ Syntax(Chunk)@0..40
       Syntax(DocTagType)@13..31
         Token(TkTagType)@13..17 "type"
         Token(TkWhitespace)@17..18 " "
-        Syntax(TypeBinary)@18..31
-          Syntax(TypeBinary)@18..23
-            Syntax(TypeName)@18..19
-              Token(TkName)@18..19 "A"
-            Token(TkWhitespace)@19..20 " "
-            Token(TkDocOr)@20..21 "|"
-            Token(TkWhitespace)@21..22 " "
-            Syntax(TypeName)@22..23
-              Token(TkName)@22..23 "B"
+        Syntax(TypeUnion)@18..31
+          Syntax(TypeName)@18..19
+            Token(TkName)@18..19 "A"
+          Token(TkWhitespace)@19..20 " "
+          Token(TkDocOr)@20..21 "|"
+          Token(TkWhitespace)@21..22 " "
+          Syntax(TypeName)@22..23
+            Token(TkName)@22..23 "B"
           Token(TkWhitespace)@23..24 " "
           Token(TkDocOr)@24..25 "|"
           Token(TkWhitespace)@25..26 " "
@@ -912,6 +911,39 @@ Syntax(Chunk)@0..40
         "#;
 
         assert_ast_eq!(code, result);
+    }
+
+    /// A long union must be one flat `TypeUnion` node. A left-deep
+    /// `TypeBinary` chain overflows the stack when the tree is dropped or
+    /// recursively visited.
+    #[test]
+    fn test_long_union_is_flat() {
+        const MEMBERS: usize = 5_000;
+        let mut code = String::from("---@alias Big ");
+        for index in 0..MEMBERS {
+            if index > 0 {
+                code.push_str(" | ");
+            }
+            code.push_str(&format!("\"{index}\""));
+        }
+        code.push('\n');
+
+        let tree = LuaParser::parse(&code, ParserConfig::default());
+        assert_eq!(tree.get_errors(), &[]);
+        let root = tree.get_red_root();
+
+        let unions: Vec<_> = root
+            .descendants()
+            .filter(|node| node.kind().to_syntax() == LuaSyntaxKind::TypeUnion)
+            .collect();
+        assert_eq!(unions.len(), 1, "expected one flat union node");
+        assert_eq!(
+            unions[0]
+                .children()
+                .filter(|node| node.kind().to_syntax() == LuaSyntaxKind::TypeLiteral)
+                .count(),
+            MEMBERS
+        );
     }
 
     #[test]
@@ -1396,7 +1428,7 @@ Syntax(Chunk)@0..110
       Syntax(DocTagAs)@82..100
         Token(TkTagAs)@82..84 "as"
         Token(TkWhitespace)@84..85 " "
-        Syntax(TypeBinary)@85..100
+        Syntax(TypeUnion)@85..100
           Syntax(TypeName)@85..91
             Token(TkName)@85..91 "string"
           Token(TkWhitespace)@91..92 " "
@@ -2760,7 +2792,7 @@ Syntax(Chunk)@0..58
           Token(TkWhitespace)@19..20 " "
           Syntax(DocObjectField)@20..47
             Token(TkLeftBracket)@20..21 "["
-            Syntax(TypeBinary)@21..38
+            Syntax(TypeUnion)@21..38
               Syntax(TypeLiteral)@21..29
                 Token(TkString)@21..29 "\"string\""
               Token(TkDocOr)@29..30 "|"
@@ -3365,7 +3397,7 @@ Syntax(Chunk)@0..60
           Syntax(DocTagCallGeneric)@26..43
             Token(TkCallGeneric)@26..27 "<"
             Syntax(DocTypeList)@27..42
-              Syntax(TypeBinary)@27..42
+              Syntax(TypeUnion)@27..42
                 Syntax(TypeName)@27..33
                   Token(TkName)@27..33 "number"
                 Token(TkWhitespace)@33..34 " "

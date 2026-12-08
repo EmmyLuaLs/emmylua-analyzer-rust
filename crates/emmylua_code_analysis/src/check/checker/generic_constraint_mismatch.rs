@@ -773,6 +773,23 @@ fn project_doc_type_with(
             keyof_name(semantic_model, file_id, &name)
                 .unwrap_or_else(|| semantic_model.project_doc_type(file_id, syntax, &[]))
         }
+        LuaDocType::Union(union) => {
+            let mut types = Vec::new();
+            for ty in union.get_types() {
+                let projected = project_doc_type_with(
+                    semantic_model,
+                    file_id,
+                    ty.get_syntax_id(),
+                    generics,
+                    substitutions,
+                );
+                match projected {
+                    LuaType::Union(inner) => types.extend(inner.iter().cloned()),
+                    other => types.push(other),
+                }
+            }
+            LuaType::union(types)
+        }
         LuaDocType::Binary(binary) => {
             let Some((left, right)) = binary.get_types() else {
                 return semantic_model.project_doc_type(file_id, syntax, &[]);
@@ -796,16 +813,6 @@ fn project_doc_type_with(
                     LuaType::Intersection(Rc::new(LuaIntersectionType::new(vec![
                         left_ty, right_ty,
                     ])))
-                }
-                Some(emmylua_parser::LuaTypeBinaryOperator::Union) => {
-                    let mut types = Vec::new();
-                    for ty in [left_ty, right_ty] {
-                        match ty {
-                            LuaType::Union(union) => types.extend(union.iter().cloned()),
-                            other => types.push(other),
-                        }
-                    }
-                    LuaType::union(types)
                 }
                 _ => semantic_model.project_doc_type(file_id, syntax, &[]),
             }

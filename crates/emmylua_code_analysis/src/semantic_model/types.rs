@@ -1730,24 +1730,23 @@ impl<'db> SemanticModel<'db> {
 }
 
 fn project_base_type(model: &SemanticModel<'_>, def: &TypeDef, doc_type: LuaDocType) -> LuaType {
+    if let LuaDocType::Union(union) = &doc_type {
+        return LuaType::union(
+            union
+                .get_types()
+                .map(|ty| project_base_type(model, def, ty)),
+        );
+    }
     if let LuaDocType::Binary(binary) = &doc_type {
         let Some((left, right)) = binary.get_types() else {
             return LuaType::Unknown;
         };
-        match binary.get_op_token().map(|op| op.get_op()) {
-            Some(LuaTypeBinaryOperator::Intersection) => {
-                return LuaType::Intersection(Rc::new(LuaIntersectionType::new(vec![
-                    project_base_type(model, def, left),
-                    project_base_type(model, def, right),
-                ])));
-            }
-            Some(LuaTypeBinaryOperator::Union) => {
-                return LuaType::union(vec![
-                    project_base_type(model, def, left),
-                    project_base_type(model, def, right),
-                ]);
-            }
-            _ => {}
+        if binary.get_op_token().map(|op| op.get_op()) == Some(LuaTypeBinaryOperator::Intersection)
+        {
+            return LuaType::Intersection(Rc::new(LuaIntersectionType::new(vec![
+                project_base_type(model, def, left),
+                project_base_type(model, def, right),
+            ])));
         }
     }
     if matches!(doc_type, LuaDocType::Object(_)) {
