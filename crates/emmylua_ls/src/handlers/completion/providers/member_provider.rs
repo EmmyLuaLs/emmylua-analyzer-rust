@@ -2,7 +2,7 @@
 
 use emmylua_code_analysis::{
     DeclKind, FileId, LuaAliasCallKind, LuaFunctionType, LuaGenericType, LuaMemberKey, LuaType,
-    LuaTypeDeclId, MemberInfo, SemanticId, SemanticModel, TypeDef, TypeDefKind,
+    LuaTypeDeclId, MemberCollectMode, MemberInfo, SemanticId, SemanticModel, TypeDef, TypeDefKind,
 };
 use emmylua_parser::{LuaAstNode, LuaAstToken, LuaIndexExpr, LuaStringToken};
 use lsp_types::{CompletionItem, CompletionItemKind, CompletionItemLabelDetails, InsertTextFormat};
@@ -143,6 +143,19 @@ fn complete_provider(builder: &mut CompletionBuilder) -> Option<()> {
             }
             _ => associated_type_member_infos(&builder.semantic_model, &prefix_expr),
         };
+    }
+    // Module/class-table access (`local M = require("m"); M.` or `---@class M` +
+    // `local M = {}`): a same-key runtime definition is the value actually reachable
+    // at runtime, so its declaration/docs win over a matching class `@field`.
+    // Instances (`local m: M`) keep the declared field precedence.
+    let prefer_runtime = completion_status == CompletionTriggerStatus::Dot
+        && (builder.semantic_model.is_require_module_access(&index_expr)
+            || is_class_table_prefix(&builder.semantic_model, &prefix_expr));
+    if prefer_runtime {
+        members = members
+            .into_iter()
+            .map(|info| prefer_runtime_member(&builder.semantic_model, &prefix_type, info))
+            .collect();
     }
 
     // `emmyrc.doc.private_name` (e.g. `_*`): hide private members when accessing through
@@ -365,6 +378,65 @@ fn associated_type_member_infos(
     let mut seen = HashSet::new();
     owners.retain(|owner| seen.insert(owner.clone()));
     member_infos_of_owners(model, owners)
+}
+
+/// Whether the prefix names the class table itself (`---@class M` + `local M = {}`
+/// or `M = {}`), rather than an instance annotated with the class type.
+fn is_class_table_prefix(model: &SemanticModel<'_>, prefix_expr: &emmylua_parser::LuaExpr) -> bool {
+    let emmylua_parser::LuaExpr::NameExpr(name_expr) = prefix_expr else {
+        return false;
+    };
+    let Some(decl) = model.resolve_name(name_expr.get_position()) else {
+        return false;
+    };
+    let SemanticId::Decl(key) = &decl else {
+        return false;
+    };
+    let Some(facts) = model.file_facts_of(key.file_id) else {
+        return false;
+    };
+    let Some(decl_info) = facts.decl_by_id(&decl) else {
+        return false;
+    };
+    let Some(owner_syntax) = decl_info.owner_syntax else {
+        return false;
+    };
+    facts.type_defs.iter().any(|def| {
+        def.owner_syntax == Some(owner_syntax)
+            && matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum)
+    })
+}
+
+/// Replace a class `@field` member with a same-key runtime value member when one exists.
+fn prefer_runtime_member(
+    model: &SemanticModel<'_>,
+    prefix_type: &LuaType,
+    info: MemberInfo,
+) -> MemberInfo {
+    if !is_type_def_field(model, &info) {
+        return info;
+    }
+    model
+        .member_infos_with_key_mode(prefix_type, &info.key, MemberCollectMode::AllDefinitions)
+        .into_iter()
+        .find(|candidate| candidate.id.is_some() && !is_type_def_field(model, candidate))
+        .unwrap_or(info)
+}
+
+/// Whether the member is a `@field` declaration owned by a type definition.
+fn is_type_def_field(model: &SemanticModel<'_>, info: &MemberInfo) -> bool {
+    let Some(identity) = info.id.as_ref() else {
+        return false;
+    };
+    let SemanticId::Member(key) = identity else {
+        return false;
+    };
+    let Some(facts) = model.file_facts_of(key.file_id) else {
+        return false;
+    };
+    facts
+        .member_by_id(identity)
+        .is_some_and(|member| matches!(member.owner, SemanticId::TypeDef(_)))
 }
 
 /// Add a type definition and its parents to a member-owner list.
