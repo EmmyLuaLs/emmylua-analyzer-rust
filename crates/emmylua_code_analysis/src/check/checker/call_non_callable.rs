@@ -1,13 +1,14 @@
 //! # call_non_callable — calling a non-function type
 //!
 //! Every resolved union member must be callable. An intersection needs one
-//! callable member.
+//! callable member. A named type is callable when it has `---@overload` or
+//! `---@operator call`; a generic instance is checked by its base type.
 
 use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaLocalStat};
 
 use crate::DiagnosticCode;
 use crate::LuaType;
-use crate::semantic_db::def::TypeDefKind;
+use crate::semantic_db::def::{TypeDef, TypeDefKind};
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::type_eval::with_expanded_alias;
 
@@ -106,11 +107,15 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
             let first = resolved.next()?;
             return Some(first || resolved.any(|callable| callable));
         }
+        // Generic instances (`Box<integer>`): an alias is checked on its instantiation, a class
+        // by its base type's call candidates. An unresolved base passes, as for `Ref` below.
         LuaType::Generic(generic) => match model.type_def_of(&generic.get_base_type_id()) {
             Some(def) if def.kind == TypeDefKind::Alias => return alias_callability(model, ty),
-            _ => false,
+            Some(def) => has_call_candidate(model, &def),
+            None => true,
         },
-        // Named types: check after alias expansion; otherwise callable if it has `---@operator call`.
+        // Named types: check after alias expansion; otherwise callable if it has `---@overload`
+        // or `---@operator call`.
         // Unresolved types are handled by analyze_error, so call-non-callable is not reported here.
         LuaType::Ref(id) | LuaType::Def(id) => {
             let Some(def) = model.type_def_of(id) else {
@@ -119,10 +124,7 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
             if def.kind == TypeDefKind::Alias {
                 return alias_callability(model, ty);
             }
-            let Some(facts) = model.file_facts_of(def.file_id) else {
-                return Some(false);
-            };
-            facts.operator_of(&def.id, "call").is_some()
+            has_call_candidate(model, &def)
         }
         _ => false,
     })
@@ -130,4 +132,11 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
 
 fn alias_callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
     with_expanded_alias(model, ty, |target| callability(model, target)).flatten()
+}
+
+fn has_call_candidate(model: &SemanticModel, def: &TypeDef) -> bool {
+    !def.call_overloads.is_empty()
+        || model
+            .file_facts_of(def.file_id)
+            .is_some_and(|facts| facts.operator_of(&def.id, "call").is_some())
 }
