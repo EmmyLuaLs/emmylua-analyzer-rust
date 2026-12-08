@@ -1,5 +1,5 @@
 use crate::{
-    UNARY_TYPE_PRIORITY,
+    SourceRange, UNARY_TYPE_PRIORITY,
     grammar::DocParseResult,
     kind::{LuaOpKind, LuaSyntaxKind, LuaTokenKind, LuaTypeBinaryOperator, LuaTypeUnaryOperator},
     lexer::LuaDocLexerState,
@@ -174,7 +174,7 @@ pub fn parse_binary_operator(
 fn parse_binary_operand(
     p: &mut LuaDocParser,
     bop: LuaTypeBinaryOperator,
-    operator_range: crate::text::SourceRange,
+    operator_range: SourceRange,
 ) -> Result<(), LuaParseError> {
     if p.current_token() != LuaTokenKind::TkDocQuestion {
         match parse_sub_type(p, bop.get_priority().right) {
