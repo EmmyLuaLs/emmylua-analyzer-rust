@@ -36,7 +36,11 @@ pub(super) fn last_element_type(
         model,
         index,
         offset,
-        |cond, truthy| nonempty_condition(model, &decl, cond, truthy).unwrap_or(false),
+        |cond, truthy| {
+            nonempty_condition(model, &decl, cond, truthy)
+                .unwrap_or(false)
+                .then_some(())
+        },
         |_, _| Some(()), // The whole-function stability check already excludes writes.
     )?;
     // Keep the current element type, including existing casts on the prefix.
