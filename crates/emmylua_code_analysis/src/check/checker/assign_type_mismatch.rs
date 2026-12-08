@@ -2,16 +2,17 @@ use std::rc::Rc;
 
 use emmylua_parser::{
     LuaAssignStat, LuaAst, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaIndexExpr,
-    LuaLiteralToken, LuaLocalStat, LuaSyntaxId, LuaTableExpr, LuaVarExpr,
+    LuaIndexKey, LuaLiteralToken, LuaLocalStat, LuaSyntaxId, LuaTableExpr, LuaVarExpr,
+    NumberResult,
 };
 
 use crate::DiagnosticCode;
 use crate::semantic_db::def::MemberSource;
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::member::class_fields;
-use crate::semantic_model::table_constructor::table_expr;
+use crate::semantic_model::table_constructor::{static_member_key, table_expr};
 use crate::semantic_model::type_check::{TypeCheckFailReason, check_type_at, is_compatible};
-use crate::{LuaObjectType, LuaType, LuaTypeNode, SemanticId, TypeDefKind};
+use crate::{LuaObjectType, LuaType, LuaTypeNode, MemberInfo, SemanticId, TypeDefKind};
 
 use super::check_field::table_literal_mismatches;
 use super::{CheckContext, Checker};
@@ -314,6 +315,12 @@ fn check_assign(
                 );
             }
             LuaVarExpr::IndexExpr(index_expr) => {
+                if let Some(value) = declared_index_value(semantic_model, index_expr) {
+                    // Writing nil removes a key, so a key takes `V?`.
+                    let target = LuaType::from_vec(vec![value, LuaType::Nil]);
+                    check_value_against_target(context, semantic_model, &target, &expr);
+                    continue;
+                }
                 let Some(resolved) = semantic_model.resolve_member(index_expr) else {
                     check_self_member_assign(context, semantic_model, index_expr, &expr);
                     continue;
@@ -346,6 +353,82 @@ fn check_assign(
             }
         }
     }
+}
+
+/// `t.x = value` into a declared `table<K, V>`, `{ [K]: V }` or `V[]`: `V` is the contract of a key
+/// with no named member. The class table itself is out: a write there declares the member.
+fn declared_index_value(
+    semantic_model: &SemanticModel<'_>,
+    index_expr: &LuaIndexExpr,
+) -> Option<LuaType> {
+    let prefix = index_expr.get_prefix_expr()?;
+    let prefix_decl = match &prefix {
+        LuaExpr::NameExpr(name) => semantic_model.resolve_name(name.get_position()),
+        _ => None,
+    };
+    if let Some(decl) = &prefix_decl
+        && let Some(decl) = semantic_model.file_facts()?.decl_by_id(decl)
+        && let Some(owner) = decl.owner_syntax
+        && class_contract_for_owner(semantic_model, owner).is_some()
+    {
+        return None;
+    }
+    let prefix_ty = semantic_model.type_of_expr(prefix.get_syntax_id());
+    let key = index_expr.get_index_key()?;
+    let key_ty = index_key_type(semantic_model, &key);
+    match &prefix_ty {
+        LuaType::Def(_) => None,
+        LuaType::Array(array) => matches!(key_ty, LuaType::Integer | LuaType::IntegerConst(_))
+            .then(|| array.get_base().clone()),
+        _ if static_member_key(semantic_model, &key).is_some_and(|key| {
+            semantic_model
+                .member_infos_with_key(&prefix_ty, &key)
+                .iter()
+                .any(|info| !is_plain_write_through(semantic_model, info, prefix_decl.as_ref()))
+        }) =>
+        {
+            None
+        }
+        LuaType::TableConst(_) => None,
+        _ => semantic_model
+            .applicable_index_infos(&prefix_ty, &key_ty)
+            .ok()?
+            .into_iter()
+            .next()
+            .map(|info| info.value_type),
+    }
+}
+
+/// The type of an index key: a static key's own constant, else what the key spelling or
+/// expression gives.
+fn index_key_type(semantic_model: &SemanticModel<'_>, key: &LuaIndexKey) -> LuaType {
+    if let Some(key) = static_member_key(semantic_model, key).and_then(|key| key.to_index_type()) {
+        return key;
+    }
+    match key {
+        LuaIndexKey::Name(_) | LuaIndexKey::String(_) => LuaType::String,
+        LuaIndexKey::Integer(token) => match token.get_number_value() {
+            NumberResult::Float(value) => LuaType::FloatConst(value),
+            NumberResult::Int(value) => LuaType::IntegerConst(value),
+            NumberResult::Uint(value) => LuaType::FloatConst(value as f64),
+            NumberResult::Number => LuaType::Number,
+        },
+        LuaIndexKey::Idx(value) => LuaType::IntegerConst(*value as i64),
+        LuaIndexKey::Expr(expr) => semantic_model.type_of_expr(expr.get_syntax_id()),
+    }
+}
+
+/// A member made by a plain write through this variable, which says nothing about its type.
+fn is_plain_write_through(
+    semantic_model: &SemanticModel<'_>,
+    info: &MemberInfo,
+    variable: Option<&SemanticId>,
+) -> bool {
+    info.id
+        .as_ref()
+        .zip(info.file_id)
+        .and_then(|(id, file_id)| semantic_model.file_facts_of(file_id)?.member_by_id(id))
+        .is_some_and(|member| variable == Some(&member.owner) && member.doc_type_syntax.is_none())
 }
 
 fn check_against(
