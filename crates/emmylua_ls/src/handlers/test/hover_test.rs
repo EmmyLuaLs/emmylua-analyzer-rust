@@ -575,6 +575,53 @@ mod tests {
         Ok(())
     }
 
+    /// #1519: `@alias` descriptions after the tag are shown in hover.
+    #[gtest]
+    fn test_alias_desc_after_tag() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(
+            ws.check_hover(
+                r#"
+                ---@alias Hover<??>Alias string
+                ---Alias description.
+            "#,
+                VirtualHoverResult {
+                    value: "```lua\n(alias) HoverAlias = string\n```\n\n---\n\nAlias description."
+                        .to_string(),
+                },
+            )
+        );
+        Ok(())
+    }
+
+    /// #1519: `@enum` descriptions after the tag are exposed by the hover description.
+    #[gtest]
+    fn test_enum_desc_after_tag() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let file_id = ws.def(
+            r#"
+                ---@enum HoverColor
+                ---Enum description.
+                local color = {}
+            "#,
+        );
+        let model = ws.analysis.semantic_model(file_id);
+        let facts = model.file_facts().expect("enum file facts");
+        let def = facts
+            .type_defs
+            .iter()
+            .find(|def| def.full_name == "HoverColor")
+            .expect("enum type definition");
+        let description = crate::handlers::hover::desc::type_def_description(&model, def);
+
+        assert_eq!(
+            description.text.as_deref(),
+            Some("Enum description."),
+            "enum description after the tag was dropped"
+        );
+        Ok(())
+    }
+
     // M3 batch 2 retirement: depends on the old humanize rendering stack (constant value / alias / keyof / overloaded attributes / narrowing / cross-file declared type projection, etc.); see migration notes §M3.
     #[gtest]
     fn test_hover_class_bound_local_decl_description() -> Result<()> {

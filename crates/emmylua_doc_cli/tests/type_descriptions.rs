@@ -41,6 +41,10 @@ local color = {
 
 ---@alias demo.after_alias string
 ---Alias description.
+
+---@class demo.returned
+---Returned class description.
+return {}
 "#;
 
 fn read_type_page(out: &Path, name: &str) -> String {
@@ -133,11 +137,24 @@ fn markdown_renders_enum_and_ownerless_alias_descriptions() {
 }
 
 #[test]
+fn markdown_renders_description_for_type_owned_by_return_statement() {
+    let out = common::generate_fixture("type_descriptions_md_return", SOURCE);
+    let md = read_type_page(&out, "demo.returned");
+
+    assert!(
+        md.contains("Returned class description."),
+        "class owned by a return statement lost its description:\n{md}"
+    );
+}
+
+#[test]
 fn html_renders_type_descriptions_after_tag() {
     let out = common::generate_html_fixture("type_descriptions_html", SOURCE);
 
     for (kind, name, description) in [
+        ("class", "demo.before", "Description before the class tag."),
         ("class", "demo.after", "Description after the class tag."),
+        ("class", "demo.returned", "Returned class description."),
         ("enum", "demo.color", "Enum description."),
         ("alias", "demo.after_alias", "Alias description."),
     ] {
