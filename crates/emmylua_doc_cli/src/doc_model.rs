@@ -1177,7 +1177,7 @@ fn member_description(model: &SemanticModel<'_>, member: &Member) -> Option<Stri
 
     // `---@field gen fun.Generator @The underlying generator function`
     if let Some(field_tag) = node.ancestors().find_map(LuaDocTagField::cast) {
-        return doc_description(field_tag.get_description());
+        return doc_descriptions_text(field_tag.get_descriptions());
     }
 
     // `{ ---Return a value. foo = function() end }`: a table field owns its
