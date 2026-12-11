@@ -540,7 +540,36 @@ mod tests {
                 ---A2
             "#,
             VirtualHoverResult {
-                value: "```lua\n(class) ABC\n```\n\n---\n\nA1".to_string(),
+                value: "```lua\n(class) ABC\n```\n\n---\n\nA1\n\nA2".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    /// #1519: a description between two `@class` tags belongs to the first one.
+    #[gtest]
+    fn test_class_desc_multiple_tags_in_one_comment() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"
+                ---@class Multi<??>A
+                ---Description A.
+                ---@class MultiB
+                ---Description B.
+            "#,
+            VirtualHoverResult {
+                value: "```lua\n(class) MultiA\n```\n\n---\n\nDescription A.".to_string(),
+            },
+        ));
+        check!(ws.check_hover(
+            r#"
+                ---@class MultiA
+                ---Description A.
+                ---@class Multi<??>B
+                ---Description B.
+            "#,
+            VirtualHoverResult {
+                value: "```lua\n(class) MultiB\n```\n\n---\n\nDescription B.".to_string(),
             },
         ));
         Ok(())
