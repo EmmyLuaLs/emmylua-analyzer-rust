@@ -15,11 +15,11 @@ use emmylua_code_analysis::{
     Signature, TypeDef, TypeDefKind, TypeVisibility, VariadicType, WorkspaceId,
 };
 use emmylua_parser::{
-    LuaAstNode, LuaCommentOwner, LuaDocDescription, LuaDocDescriptionOwner, LuaDocTagField,
-    LuaDocTagParam, LuaDocTagReturn, LuaExpr, LuaStat, LuaSyntaxId, LuaTableExpr, LuaTableField,
-    VisibilityKind,
+    LuaAstNode, LuaComment, LuaCommentOwner, LuaDocDescription, LuaDocDescriptionOwner, LuaDocTag,
+    LuaDocTagField, LuaDocTagParam, LuaDocTagReturn, LuaExpr, LuaStat, LuaSyntaxId, LuaTableExpr,
+    LuaTableField, VisibilityKind,
 };
-use rowan::TextRange;
+use rowan::{TextRange, TokenAtOffset};
 
 /// Type definition kind (used for doc page categorization).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,9 +288,7 @@ impl DocModel {
                     DocProperty {
                         visibility: type_visibility(def.visibility),
                         deprecated: def.deprecated,
-                        description: def
-                            .owner_syntax
-                            .and_then(|owner| doc_comment_description(&model, file_id, owner)),
+                        description: type_def_description(&model, file_id, def.name_range),
                     },
                 );
             }
@@ -1227,7 +1225,7 @@ fn value_owner_description(
     None
 }
 
-/// Docs attached to a statement owner (declaration / type definition).
+/// Docs attached to a statement owner (declaration).
 fn doc_comment_description(
     model: &SemanticModel<'_>,
     file_id: FileId,
@@ -1238,6 +1236,75 @@ fn doc_comment_description(
     let stat = LuaStat::cast(node)?;
     let comment = stat.get_left_comment()?;
     doc_description(comment.get_description())
+}
+
+/// Joins the descriptions written above (attached) and after (inline) a doc tag.
+fn doc_descriptions_text(descriptions: Vec<LuaDocDescription>) -> Option<String> {
+    let text = descriptions
+        .iter()
+        .map(|desc| preprocess_description(&desc.get_description_text()))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.is_empty()).then_some(text)
+}
+
+/// Docs attached to a `---@class` / `---@alias` / `---@enum` tag.
+///
+/// Unlike a statement's comment, this keeps descriptions written after the tag
+/// and works when several type definitions share one comment block or a type
+/// has no owning statement at all. A description between two tags belongs to
+/// the preceding tag, so types declared in one block do not pick up each
+/// other's text.
+fn type_def_description(
+    model: &SemanticModel<'_>,
+    file_id: FileId,
+    name_range: TextRange,
+) -> Option<String> {
+    let tree = model.syntax_tree_of(file_id)?;
+    let token = match tree.get_red_root().token_at_offset(name_range.start()) {
+        TokenAtOffset::Single(token) => token,
+        TokenAtOffset::Between(_, right) => right,
+        TokenAtOffset::None => return None,
+    };
+    let tag = token.parent_ancestors().find_map(LuaDocTag::cast)?;
+    if !matches!(
+        tag,
+        LuaDocTag::Class(_) | LuaDocTag::Alias(_) | LuaDocTag::Enum(_)
+    ) {
+        return None;
+    }
+
+    let tag_syntax = tag.syntax().clone();
+    let comment = tag_syntax.parent().and_then(LuaComment::cast)?;
+
+    let mut leading = Vec::new();
+    let mut descriptions = Vec::new();
+    let mut seen_tag = false;
+    let mut collecting = false;
+    for element in comment.syntax().children_with_tokens() {
+        let rowan::NodeOrToken::Node(node) = element else {
+            continue;
+        };
+        if let Some(child_tag) = LuaDocTag::cast(node.clone()) {
+            if !seen_tag {
+                seen_tag = true;
+                if child_tag.syntax() == &tag_syntax {
+                    descriptions.append(&mut leading);
+                    collecting = true;
+                }
+            } else {
+                collecting = child_tag.syntax() == &tag_syntax;
+            }
+        } else if let Some(description) = LuaDocDescription::cast(node) {
+            if !seen_tag {
+                leading.push(description);
+            } else if collecting {
+                descriptions.push(description);
+            }
+        }
+    }
+    doc_descriptions_text(descriptions)
 }
 
 /// Mirrors the old analyzer `preprocess_description`: drops a leading `#`/`@`
