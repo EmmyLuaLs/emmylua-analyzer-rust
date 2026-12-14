@@ -1,4 +1,5 @@
 use super::{
+    EventOrder, LuaParseEvent,
     lua_doc_parser::LuaDocParser,
     marker::{MarkEvent, MarkerEventContainer},
     parser_config::ParserConfig,
@@ -47,40 +48,86 @@ impl MarkerEventContainer for LuaParser<'_> {
 }
 
 impl<'a> LuaParser<'a> {
+    /// Parse Lua source into a [`LuaSyntaxTree`] that preserves comments and whitespace.
+    ///
+    /// The parser returns a tree even for incomplete input. Use
+    /// [`LuaSyntaxTree::get_errors`] to inspect lexer and parser diagnostics.
+    ///
+    /// This method uses the configured Rowan node cache when available.
+    ///
+    /// ```
+    /// use emmylua_parser::{LuaParser, ParserConfig};
+    ///
+    /// let tree = LuaParser::parse("local x = 1", ParserConfig::default());
+    /// assert!(tree.get_errors().is_empty());
+    /// println!("{:#?}", tree.get_red_root());
+    /// ```
     pub fn parse(text: &'a str, config: ParserConfig) -> LuaSyntaxTree {
-        let mut errors: Vec<LuaParseError> = Vec::new();
+        let mut errors = Vec::new();
+        let LuaParser {
+            events,
+            mut parse_config,
+            ..
+        } = LuaParser::parse_chunk(text, config, &mut errors);
+        let mut builder = LuaTreeBuilder::new(text, events, parse_config.node_cache());
+        builder.build();
+        LuaSyntaxTree::new(builder.finish(), errors)
+    }
+
+    /// Visit Lua syntax nodes and tokens without building a syntax tree.
+    ///
+    /// The `emit` callback receives [`LuaParseEvent`]s in depth-first order.
+    /// Tokens include whitespace and comments. Use each token's byte range
+    /// to slice `text`.
+    ///
+    /// Even for incomplete input, this method emits events and returns the
+    /// same diagnostics as [`Self::parse`].
+    ///
+    /// ```
+    /// use emmylua_parser::{LuaParser, ParserConfig};
+    ///
+    /// let errors = LuaParser::parse_events("local x = 1", ParserConfig::default(), |event| {
+    ///     println!("{event:?}");
+    /// });
+    /// assert!(errors.is_empty());
+    /// ```
+    pub fn parse_events(
+        text: &str,
+        config: ParserConfig,
+        emit: impl FnMut(LuaParseEvent),
+    ) -> Vec<LuaParseError> {
+        let mut errors = Vec::new();
+        let events = LuaParser::parse_chunk(text, config, &mut errors).events;
+        EventOrder::new(&events).emit(&events, emit);
+        errors
+    }
+
+    fn parse_chunk(
+        text: &'a str,
+        config: ParserConfig<'a>,
+        errors: &'a mut Vec<LuaParseError>,
+    ) -> Self {
         let tokens = {
-            let mut lexer =
-                LuaLexer::new(Reader::new(text), config.lexer_config(), Some(&mut errors));
+            let mut lexer = LuaLexer::new(Reader::new(text), config.lexer_config(), Some(errors));
             lexer.tokenize()
         };
 
         let mut parser = LuaParser {
             text,
-            events: Vec::new(),
+            events: Vec::with_capacity(tokens.len()),
             tokens,
             token_index: 0,
             current_token: LuaTokenKind::None,
             parse_config: config,
             mark_level: 0,
-            errors: &mut errors,
+            errors,
             ternary_depth: 0,
             paren_depth: 0,
             ternary_paren_depth: 0,
         };
 
         parse_chunk(&mut parser);
-        let errors = parser.get_errors();
-        let root = {
-            let mut builder = LuaTreeBuilder::new(
-                parser.origin_text(),
-                parser.events,
-                parser.parse_config.node_cache(),
-            );
-            builder.build();
-            builder.finish()
-        };
-        LuaSyntaxTree::new(root, errors)
+        parser
     }
 
     pub fn init(&mut self) {
@@ -244,7 +291,7 @@ impl<'a> LuaParser<'a> {
     }
 
     // Analyze consecutive whitespace/comments
-    // At this point, comments may be in the wrong parent node, adjustments will be made in the subsequent treeBuilder
+    // Event ordering attaches comments to their final parents after parsing.
     fn parse_trivia_tokens(&mut self, next_index: usize) {
         let mut line_count = 0;
         let start = self.token_index;
