@@ -402,7 +402,7 @@ mod tests {
     use crate::grammar::parse_chunk;
     use crate::text::Reader;
     use crate::{
-        LuaParser, kind::LuaTokenKind, lexer::LuaLexer, parser::ParserConfig,
+        LuaParser, LuaStat, kind::LuaTokenKind, lexer::LuaLexer, parser::ParserConfig,
         parser_error::LuaParseError,
     };
 
@@ -484,6 +484,38 @@ mod tests {
 
         let tree = LuaParser::parse(lua_code, ParserConfig::default());
         println!("{:#?}", tree.get_red_root());
+    }
+
+    #[test]
+    fn test_recovery_preserves_source_after_param_annotations() {
+        let lua_code = r#"local x {}
+---@param a number
+---@param b number
+local function add(a, b) return a + b end
+"#;
+
+        let tree = LuaParser::parse(lua_code, ParserConfig::default());
+
+        assert!(tree.has_syntax_errors());
+        assert_eq!(tree.get_red_root().text(), lua_code);
+    }
+
+    #[test]
+    fn test_recovery_keeps_function_in_block_after_region_comment() {
+        let lua_code = r#"local x {}
+--region helpers
+local function f() end
+--endregion
+"#;
+
+        let tree = LuaParser::parse(lua_code, ParserConfig::default());
+
+        assert!(tree.has_syntax_errors());
+        let block = tree.get_chunk_node().get_block().unwrap();
+        assert!(matches!(
+            block.get_stats().last(),
+            Some(LuaStat::LocalFuncStat(_))
+        ));
     }
 
     #[test]

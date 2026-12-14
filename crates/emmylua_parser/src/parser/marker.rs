@@ -66,23 +66,15 @@ impl Marker {
     }
 
     pub fn complete<P: MarkerEventContainer>(self, p: &mut P) -> CompleteMarker {
+        if p.get_events().len() == self.position + 1 {
+            return self.undo(p);
+        }
+
         let kind = match p.get_events()[self.position] {
             MarkEvent::NodeStart { kind: k, .. } => k,
             _ => unreachable!(),
         };
 
-        let finish = p.get_events().len();
-        // empty node should be removed
-        if finish == self.position + 1 {
-            match &mut p.get_events()[self.position] {
-                MarkEvent::NodeStart { kind, .. } => *kind = LuaSyntaxKind::None,
-                _ => unreachable!(),
-            }
-            return CompleteMarker {
-                start: 0,
-                kind: LuaSyntaxKind::None,
-            };
-        }
         p.push_node_end();
         CompleteMarker {
             start: self.position,
@@ -90,18 +82,11 @@ impl Marker {
         }
     }
 
-    pub fn undo<P: MarkerEventContainer>(self, p: &mut P) -> CompleteMarker {
-        match &mut p.get_events()[self.position] {
-            MarkEvent::NodeStart { kind, .. } => {
-                *kind = LuaSyntaxKind::None;
-            }
-            _ => unreachable!(),
-        }
-
-        CompleteMarker {
-            start: self.position,
-            kind: LuaSyntaxKind::None,
-        }
+    pub fn undo<P: MarkerEventContainer>(mut self, p: &mut P) -> CompleteMarker {
+        self.set_kind(p, LuaSyntaxKind::None);
+        // Recovery counts open markers. Discarding a start balances it without a NodeEnd.
+        p.decr_mark_level();
+        CompleteMarker::empty()
     }
 }
 
