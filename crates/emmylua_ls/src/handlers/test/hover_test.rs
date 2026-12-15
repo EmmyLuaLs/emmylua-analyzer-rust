@@ -540,9 +540,85 @@ mod tests {
                 ---A2
             "#,
             VirtualHoverResult {
-                value: "```lua\n(class) ABC\n```\n\n---\n\nA1".to_string(),
+                value: "```lua\n(class) ABC\n```\n\n---\n\nA1\n\nA2".to_string(),
             },
         ));
+        Ok(())
+    }
+
+    /// #1519: a description between two `@class` tags belongs to the first one.
+    #[gtest]
+    fn test_class_desc_multiple_tags_in_one_comment() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"
+                ---@class Multi<??>A
+                ---Description A.
+                ---@class MultiB
+                ---Description B.
+            "#,
+            VirtualHoverResult {
+                value: "```lua\n(class) MultiA\n```\n\n---\n\nDescription A.".to_string(),
+            },
+        ));
+        check!(ws.check_hover(
+            r#"
+                ---@class MultiA
+                ---Description A.
+                ---@class Multi<??>B
+                ---Description B.
+            "#,
+            VirtualHoverResult {
+                value: "```lua\n(class) MultiB\n```\n\n---\n\nDescription B.".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    /// #1519: `@alias` descriptions after the tag are shown in hover.
+    #[gtest]
+    fn test_alias_desc_after_tag() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(
+            ws.check_hover(
+                r#"
+                ---@alias Hover<??>Alias string
+                ---Alias description.
+            "#,
+                VirtualHoverResult {
+                    value: "```lua\n(alias) HoverAlias = string\n```\n\n---\n\nAlias description."
+                        .to_string(),
+                },
+            )
+        );
+        Ok(())
+    }
+
+    /// #1519: `@enum` descriptions after the tag are exposed by the hover description.
+    #[gtest]
+    fn test_enum_desc_after_tag() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let file_id = ws.def(
+            r#"
+                ---@enum HoverColor
+                ---Enum description.
+                local color = {}
+            "#,
+        );
+        let model = ws.analysis.semantic_model(file_id);
+        let facts = model.file_facts().expect("enum file facts");
+        let def = facts
+            .type_defs
+            .iter()
+            .find(|def| def.full_name == "HoverColor")
+            .expect("enum type definition");
+        let description = crate::handlers::hover::desc::type_def_description(&model, def);
+
+        assert_eq!(
+            description.text.as_deref(),
+            Some("Enum description."),
+            "enum description after the tag was dropped"
+        );
         Ok(())
     }
 

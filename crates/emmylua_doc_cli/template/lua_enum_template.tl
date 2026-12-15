@@ -4,8 +4,8 @@
 - namespace: {{ doc.namespace }}
 {% endif %}
 
-{% if doc.description %}
-{{ doc.description }}
+{% if doc.property.description %}
+{{ doc.property.description }}
 {% endif %}
 {% if doc.fields %}
 {% for field in doc.fields -%}

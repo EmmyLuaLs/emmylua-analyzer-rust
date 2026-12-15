@@ -6,9 +6,9 @@
 
 use emmylua_code_analysis::{SemanticId, SemanticModel, TypeDef};
 use emmylua_parser::{
-    LuaAst, LuaAstNode, LuaChunk, LuaComment, LuaCommentOwner, LuaDocDescriptionOwner, LuaDocTag,
-    LuaDocTagField, LuaDocTagParam, LuaDocTagReturn, LuaDocTagReturnOverload, LuaStat,
-    LuaTableField,
+    LuaAst, LuaAstNode, LuaChunk, LuaComment, LuaCommentOwner, LuaDocDescription,
+    LuaDocDescriptionOwner, LuaDocTag, LuaDocTagField, LuaDocTagParam, LuaDocTagReturn,
+    LuaDocTagReturnOverload, LuaStat, LuaTableField,
 };
 
 pub struct HoverDescription {
@@ -152,11 +152,74 @@ pub fn type_def_description(model: &SemanticModel<'_>, def: &TypeDef) -> HoverDe
     else {
         return HoverDescription::empty();
     };
+    // Descriptions written above and after the `---@class X` tag.
+    let Some(tag) = token.parent_ancestors().find_map(LuaDocTag::cast) else {
+        return HoverDescription::empty();
+    };
     // Comment block for `---@class X`.
     let Some(comment) = token.parent_ancestors().find_map(LuaComment::cast) else {
         return HoverDescription::empty();
     };
-    comments_description(&[comment])
+    let text = type_tag_description(&tag, &comment);
+    let tags = comment
+        .get_doc_tags()
+        .filter_map(|tag| render_extra_tag(&tag))
+        .collect();
+    HoverDescription {
+        text,
+        tags,
+        owner_line: None,
+        overload_blocks: Vec::new(),
+    }
+}
+
+/// Description text for a type tag: lines above the tag and lines after it,
+/// up to the next tag. A description between two tags belongs to the preceding
+/// tag, so types declared in one comment block do not pick up each other's
+/// text.
+fn type_tag_description(tag: &LuaDocTag, comment: &LuaComment) -> Option<String> {
+    if !matches!(
+        tag,
+        LuaDocTag::Class(_) | LuaDocTag::Alias(_) | LuaDocTag::Enum(_)
+    ) {
+        return None;
+    }
+
+    let tag_syntax = tag.syntax().clone();
+    let mut leading = Vec::new();
+    let mut descriptions = Vec::new();
+    let mut seen_tag = false;
+    let mut collecting = false;
+    for element in comment.syntax().children_with_tokens() {
+        let rowan::NodeOrToken::Node(node) = element else {
+            continue;
+        };
+        if let Some(child_tag) = LuaDocTag::cast(node.clone()) {
+            if !seen_tag {
+                seen_tag = true;
+                if child_tag.syntax() == &tag_syntax {
+                    descriptions.append(&mut leading);
+                    collecting = true;
+                }
+            } else {
+                collecting = child_tag.syntax() == &tag_syntax;
+            }
+        } else if let Some(description) = LuaDocDescription::cast(node) {
+            if !seen_tag {
+                leading.push(description);
+            } else if collecting {
+                descriptions.push(description);
+            }
+        }
+    }
+
+    let text = descriptions
+        .iter()
+        .map(|desc| normalize_description(&desc.get_description_text()))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.is_empty()).then_some(text)
 }
 
 /// Clean up multiline descriptions: trim each line, keep newlines.

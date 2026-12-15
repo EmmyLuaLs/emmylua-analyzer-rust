@@ -231,7 +231,7 @@ fn export_field(
 
 fn property_json(property: &DocProperty) -> Property {
     Property {
-        description: None,
+        description: property.description.clone(),
         visibility: match property.visibility {
             Some(VisibilityKind::Public) | None => None,
             Some(visibility) => Some(visibility.to_str().unwrap_or_default().to_string()),
