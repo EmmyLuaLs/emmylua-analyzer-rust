@@ -17,15 +17,6 @@ pub enum MarkEvent {
     Trivia,
 }
 
-impl MarkEvent {
-    pub fn none() -> Self {
-        MarkEvent::NodeStart {
-            kind: LuaSyntaxKind::None,
-            parent: 0,
-        }
-    }
-}
-
 pub(crate) trait MarkerEventContainer {
     fn get_mark_level(&self) -> usize;
 
