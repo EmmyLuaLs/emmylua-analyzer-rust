@@ -4973,4 +4973,60 @@ _ = a[2]
         let ty = ws.expr_ty("B");
         assert_eq!(ws.humanize_type(ty), "string");
     }
+
+    #[test]
+    fn test_nominal_table_reassignment_keeps_call_operator() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@class digest.xxhash32
+            ---@operator call(string, integer?): integer
+            ---@overload fun(str: string, seed?: integer): integer
+
+            ---@type digest.xxhash32
+            local xxhash32 = {}
+            xxhash32 = setmetatable({}, { __call = function(_, str, seed) return 0 end })
+
+            local f = xxhash32
+            f('x', 0)
+            "#,
+        );
+        // `last_name_expr_type` reads the last occurrence of the name, which is
+        // the `local f = xxhash32` read after the reassignment.
+        assert_eq!(
+            last_name_expr_type(&ws, file, "xxhash32"),
+            ws.ty("digest.xxhash32")
+        );
+        assert_eq!(
+            last_name_expr_type(&ws, file, "f"),
+            ws.ty("digest.xxhash32")
+        );
+    }
+
+    #[test]
+    fn test_table_reassignment_discriminant_conflict_keeps_declared_union() {
+        for (literal, expected) in [("b", "A|B"), ("a", "A")] {
+            let mut ws = VirtualWorkspace::new();
+            let file = ws.def(&format!(
+                r#"
+                ---@class A
+                ---@field kind "a"
+                ---@class B
+                ---@field kind "b"
+
+                ---@type A|B
+                local x
+                if x.kind == "a" then
+                    x = {{ kind = "{literal}" }}
+                    after = x
+                end
+                "#,
+            ));
+            assert_eq!(
+                last_name_expr_type(&ws, file, "after"),
+                ws.ty(expected),
+                "literal kind = {literal}"
+            );
+        }
+    }
 }
