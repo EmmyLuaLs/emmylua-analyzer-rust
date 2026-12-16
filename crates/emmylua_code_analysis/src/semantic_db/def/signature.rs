@@ -102,6 +102,8 @@ pub struct SignatureDoc {
     pub return_cast: Option<SignatureReturnCast>,
     /// Number of types per `---@return_overload` row (`@return true, integer` = 2).
     pub return_overload_rows: Vec<usize>,
+    /// `---@raises Type [description]` thrown-error types.
+    pub raises: Vec<LuaSyntaxId>,
     /// `---@overload fun(...)` type nodes.
     pub overloads: Vec<LuaSyntaxId>,
     /// `---@generic T` generic parameters.
@@ -126,6 +128,7 @@ impl SignatureDoc {
             && self.return_overloads.is_empty()
             && self.return_cast.is_none()
             && self.return_overload_rows.is_empty()
+            && self.raises.is_empty()
             && self.overloads.is_empty()
             && self.generic_params.is_empty()
             && !self.deprecated
