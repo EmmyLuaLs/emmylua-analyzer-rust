@@ -133,6 +133,28 @@ Syntax(Chunk)@0..163
     }
 
     #[test]
+    fn test_raises_tag() {
+        let code = "---@raises ParseError # malformed input\n";
+        let result = r##"
+Syntax(Chunk)@0..40
+  Syntax(Block)@0..40
+    Syntax(Comment)@0..39
+      Token(TkDocStart)@0..4 "---@"
+      Syntax(DocTagRaises)@4..21
+        Token(TkTagRaises)@4..10 "raises"
+        Token(TkWhitespace)@10..11 " "
+        Syntax(TypeName)@11..21
+          Token(TkName)@11..21 "ParseError"
+      Token(TkWhitespace)@21..22 " "
+      Syntax(DocDescription)@22..39
+        Token(TkDocDetail)@22..39 "# malformed input"
+    Token(TkEndOfLine)@39..40 "\n"
+        "##;
+
+        assert_ast_eq!(code, result);
+    }
+
+    #[test]
     fn test_return_overload_tag() {
         let code = r#"
         ---@return_overload true, integer

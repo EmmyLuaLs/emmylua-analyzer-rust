@@ -806,6 +806,7 @@ fn to_tag(text: &str) -> LuaTokenKind {
         "type" => LuaTokenKind::TkTagType,
         "param" => LuaTokenKind::TkTagParam,
         "return" => LuaTokenKind::TkTagReturn,
+        "raises" => LuaTokenKind::TkTagRaises,
         "return_cast" => LuaTokenKind::TkTagReturnCast,
         "return_overload" => LuaTokenKind::TkTagReturnOverload,
         "generic" => LuaTokenKind::TkTagGeneric,
