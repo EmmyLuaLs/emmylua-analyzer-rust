@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **Intra-doc links**: Support Rust-like `[`Widget`]` references in documentation comments. The language server resolves them for goto definition, completion and document links, and `emmylua_doc_cli` renders them as links in HTML/Markdown output.
+- **`@raises` annotation**: Document thrown error types and
+  descriptions on functions. `@raises` is supported by the parser,
+  completion/semantic tokens, and `emmylua_doc_cli` Markdown, HTML
+  and JSON output.
 
 ### Changed
 

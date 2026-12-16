@@ -27,6 +27,7 @@
 ### 函数注解
 - [`@param`](./param.md) - 参数定义
 - [`@return`](./return.md) - 返回值定义
+- [`@raises`](./raises.md) - 抛出错误文档
 - `@return_overload`（见 [`@return`](./return.md)）- 关联返回元组
 - [`@overload`](./overload.md) - 函数重载
 - [`@async`](./async.md) - 异步函数标记
@@ -114,6 +115,7 @@ end
 #### 函数相关类
 - `@param` - 参数类型和描述
 - `@return` - 返回值类型和描述
+- `@raises` - 抛出错误类型和描述
 - `@overload` - 多种调用方式
 - `@async` - 异步函数标记
 
@@ -135,6 +137,7 @@ end
 | `@field` | 字段定义 | `---@field name string` |
 | `@param` | 参数定义 | `---@param name string` |
 | `@return` | 返回值定义 | `---@return boolean` |
+| `@raises` | 抛出错误文档 | `---@raises string # 无效输入` |
 | `@return_overload` | 关联返回元组 | `---@return_overload true, T` |
 | `@type` | 类型声明 | `---@type string` |
 | `@generic` | 泛型定义 | `---@generic T` |
