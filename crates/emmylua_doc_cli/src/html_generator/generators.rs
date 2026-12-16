@@ -144,7 +144,9 @@ fn build_simple_global(ctx: &GenContext, global: &DocGlobal, doc: &mut HtmlDoc) 
     let model = ctx.model;
     let name = &global.name;
     let ty = &global.ty;
-    if model.function_info(ty, global.signature.as_ref()).is_some() {
+    if let Some(func) = model.function_info(ty, global.signature.as_ref()) {
+        doc.is_nodiscard = func.is_nodiscard;
+        doc.nodiscard_message = func.nodiscard_message.map(|s| html_escape(&s));
         doc.display = Some(signature_pre(render_function_signature_html(
             model,
             ty,
@@ -265,6 +267,8 @@ pub fn collect_members(
             .into_iter()
             .map(signature_pre)
             .collect();
+            html_member.is_nodiscard = func.is_nodiscard;
+            html_member.nodiscard_message = func.nodiscard_message.map(|s| html_escape(&s));
             methods.push(html_member);
         } else if member.ty.is_const() {
             let const_type_display = render_const_type_html(model, &member.ty, ctx.linker);

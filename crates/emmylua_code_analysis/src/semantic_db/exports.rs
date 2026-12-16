@@ -151,6 +151,8 @@ pub struct MemberExport {
     /// Access visibility (`@private` / `@protected` / ...).
     pub visibility: VisibilityKind,
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]`.
+    pub deprecated_message: Option<SmolStr>,
     /// Source order inside `FileFacts.members`; preserved so overloads stay stable.
     pub order: u32,
 }
@@ -177,6 +179,7 @@ impl MemberExport {
             && self.is_method == other.is_method
             && self.visibility == other.visibility
             && self.deprecated == other.deprecated
+            && self.deprecated_message == other.deprecated_message
             && self.order == other.order
     }
 }
@@ -262,6 +265,7 @@ pub(super) fn build_file_exports(
             is_method: member.is_method,
             visibility: member.visibility,
             deprecated: member.deprecated,
+            deprecated_message: member.deprecated_message.clone(),
             order: order as u32,
         })
         .collect();

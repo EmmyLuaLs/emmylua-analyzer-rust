@@ -15,7 +15,12 @@ use super::markdown_types::Property;
 pub(crate) fn collect_property(doc_property: &DocProperty) -> Property {
     Property {
         description: doc_property.description.clone(),
-        deprecated: doc_property.deprecated.then(|| "Deprecated".to_string()),
+        deprecated: doc_property.deprecated.then(|| {
+            doc_property
+                .deprecation_reason
+                .clone()
+                .unwrap_or_else(|| "Deprecated".to_string())
+        }),
         ..Default::default()
     }
 }

@@ -237,7 +237,7 @@ fn property_json(property: &DocProperty) -> Property {
             Some(visibility) => Some(visibility.to_str().unwrap_or_default().to_string()),
         },
         deprecated: property.deprecated,
-        deprecation_reason: None,
+        deprecation_reason: property.deprecation_reason.clone(),
         tag_content: None,
     }
 }

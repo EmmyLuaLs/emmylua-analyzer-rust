@@ -79,6 +79,8 @@ pub struct DocLoc {
 pub struct DocProperty {
     pub visibility: Option<VisibilityKind>,
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]` / `---@[deprecated("message")]`.
+    pub deprecation_reason: Option<String>,
     /// Doc-comment text attached to the owner (prose before the `---@` tags).
     pub description: Option<String>,
 }
@@ -288,6 +290,10 @@ impl DocModel {
                     DocProperty {
                         visibility: type_visibility(def.visibility),
                         deprecated: def.deprecated,
+                        deprecation_reason: def
+                            .deprecated_message
+                            .as_ref()
+                            .map(|message| message.to_string()),
                         description: def
                             .owner_syntax
                             .and_then(|owner| doc_comment_description(&model, file_id, owner)),
@@ -305,6 +311,10 @@ impl DocModel {
                     DocProperty {
                         visibility: Some(member.visibility),
                         deprecated: member.deprecated,
+                        deprecation_reason: member
+                            .deprecated_message
+                            .as_ref()
+                            .map(|message| message.to_string()),
                         description: member_description(&model, member),
                     },
                 );
@@ -320,6 +330,10 @@ impl DocModel {
                     DocProperty {
                         visibility: None,
                         deprecated: decl.deprecated,
+                        deprecation_reason: decl
+                            .deprecated_message
+                            .as_ref()
+                            .map(|message| message.to_string()),
                         description: decl
                             .owner_syntax
                             .and_then(|owner| doc_comment_description(&model, file_id, owner)),
@@ -759,7 +773,12 @@ impl DocModel {
             is_async,
             is_method,
             is_nodiscard: signature.is_some_and(|sig| sig.nodiscard.is_some()),
-            nodiscard_message: signature.and_then(|sig| sig.nodiscard.clone()),
+            nodiscard_message: signature.and_then(|sig| {
+                sig.nodiscard
+                    .as_ref()
+                    .filter(|message| !message.is_empty())
+                    .cloned()
+            }),
         })
     }
 
@@ -971,6 +990,10 @@ fn project_member(
         property: DocProperty {
             visibility: Some(member.visibility),
             deprecated: member.deprecated,
+            deprecation_reason: member
+                .deprecated_message
+                .as_ref()
+                .map(|message| message.to_string()),
             description,
         },
         is_method: member.is_method,

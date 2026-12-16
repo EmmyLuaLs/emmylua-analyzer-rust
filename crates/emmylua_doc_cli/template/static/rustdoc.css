@@ -899,7 +899,8 @@ a:hover {
   margin: 18px 0 8px;
 }
 
-.deprecated {
+.deprecated,
+.nodiscard {
   color: var(--deprecated);
   font-weight: 600;
 }
@@ -1305,7 +1306,8 @@ pre.signature a:hover {
 
 /* rustdoc renders stability badges as soft-highlighted "stab" chips rather
    than solid red pills. */
-.deprecated-badge {
+.deprecated-badge,
+.nodiscard-badge {
   display: inline-block;
   font-size: 11px;
   font-weight: 600;

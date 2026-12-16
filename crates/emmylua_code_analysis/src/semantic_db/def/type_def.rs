@@ -70,6 +70,8 @@ pub struct TypeDef {
     pub owner_syntax: Option<LuaSyntaxId>,
     /// `---@deprecated` (same comment block as `@class`/`@alias`/`@enum`).
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]` (same comment block as `@class`/`@alias`/`@enum`).
+    pub deprecated_message: Option<SmolStr>,
     /// 类型定义的附加标记.
     pub flags: TypeDefFlags,
 }
@@ -104,6 +106,7 @@ impl TypeDef {
             call_overloads: Vec::new(),
             owner_syntax: None,
             deprecated: false,
+            deprecated_message: None,
             flags: TypeDefFlags::default(),
         }
     }
