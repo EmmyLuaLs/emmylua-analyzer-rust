@@ -260,18 +260,18 @@ pub(crate) fn collect_owner_members(
                 &title_name,
                 false,
             );
-            let (params, returns, return_overloads) =
-                function_details_md(model, &member.ty, member.signature.as_ref(), links)
-                    .unwrap_or_default();
+            let details = function_details_md(model, &member.ty, member.signature.as_ref(), links)
+                .unwrap_or_default();
             let overloads = function_overloads_md(model, member.signature.as_ref(), &title_name);
             method_members.push(MemberDoc {
                 anchor: title_name.clone(),
                 name: title_name,
                 display,
                 property,
-                params,
-                returns,
-                return_overloads,
+                params: details.params,
+                returns: details.returns,
+                return_overloads: details.return_overloads,
+                raises: details.raises,
                 overloads,
             });
         } else if member.ty.is_const() {
