@@ -1,7 +1,8 @@
 use emmylua_parser::{
-    LuaLanguageLevel, LuaParseErrorKind, LuaParseEvent, LuaParser, LuaSyntaxKind, ParserConfig,
+    LuaLanguageLevel, LuaParseErrorKind, LuaParseEvent, LuaParser, LuaSyntaxKind, LuaTokenKind,
+    ParserConfig,
 };
-use rowan::{NodeOrToken, WalkEvent};
+use rowan::{NodeOrToken, TextRange, WalkEvent};
 
 #[test]
 fn events_match_tree_traversal_and_cover_the_source() {
@@ -75,6 +76,57 @@ fn calls_wrap_their_callee_and_leave_trivia_in_the_block() {
             (LuaSyntaxKind::Block, source),
         ]
     );
+}
+
+#[test]
+fn embedded_nul_is_lossless_and_parsing_continues() {
+    for source in ["local s = \"a\0b\"", "local x = 1\0local y = 2"] {
+        let tree = LuaParser::parse(source, ParserConfig::default());
+        let root = tree.get_red_root();
+
+        assert_eq!(root.to_string(), source, "tree is not lossless");
+        assert_eq!(
+            root.text_range(),
+            TextRange::new(0.into(), (source.len() as u32).into()),
+            "root range does not cover the source"
+        );
+
+        let mut offset = 0;
+        LuaParser::parse_events(source, ParserConfig::default(), |event| {
+            if let LuaParseEvent::Token(_, range) = event {
+                assert_eq!(range.start_offset, offset);
+                offset = range.end_offset();
+            }
+        });
+        assert_eq!(offset, source.len());
+    }
+
+    // NUL inside a string is part of the string token.
+    let source = "local s = \"a\0b\"";
+    let tree = LuaParser::parse(source, ParserConfig::default());
+    assert!(
+        tree.get_red_root()
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .any(|token| {
+                LuaTokenKind::from(token.kind()) == LuaTokenKind::TkString
+                    && token.text() == "\"a\0b\""
+            })
+    );
+
+    // NUL outside a string becomes an unknown token, and parsing continues after it.
+    let source = "local x = 1\0local y = 2";
+    let tree = LuaParser::parse(source, ParserConfig::default());
+    let tokens: Vec<_> = tree
+        .get_red_root()
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .collect();
+
+    assert!(tokens.iter().any(|token| {
+        LuaTokenKind::from(token.kind()) == LuaTokenKind::TkUnknown && token.text() == "\0"
+    }));
+    assert!(tokens.iter().any(|token| token.text() == "y"));
 }
 
 #[test]
