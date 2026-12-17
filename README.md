@@ -358,3 +358,8 @@ We welcome contributions! See [CONTRIBUTING.md](./CONTRIBUTING.md) for details.
 [Back to top](#emmylua-analyzer-rust)
 
 </div>
+
+## See also
+
+[Lua Virtualizer](https://www.pelock.com/products/lua-virtualizer) — commercial Lua/Luau virtualizer with GUI, CLI, and API.
+
