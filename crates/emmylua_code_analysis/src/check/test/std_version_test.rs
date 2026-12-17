@@ -1950,6 +1950,54 @@ mod test {
     }
 
     #[test]
+    fn test_utf8_module_require_respects_version() {
+        let source = r#"local _ = require("utf8")"#;
+        for version in [
+            EmmyrcLuaVersion::Lua51,
+            EmmyrcLuaVersion::Lua52,
+            EmmyrcLuaVersion::LuaJIT,
+        ] {
+            assert!(
+                diagnostic_codes_for(version, source)
+                    .iter()
+                    .any(|code| code == "unresolved-require"),
+                "utf8 module must be unavailable in {version:?}"
+            );
+        }
+        for version in [
+            EmmyrcLuaVersion::Lua53,
+            EmmyrcLuaVersion::Lua54,
+            EmmyrcLuaVersion::Lua55,
+        ] {
+            assert!(
+                !diagnostic_codes_for(version, source)
+                    .iter()
+                    .any(|code| code == "unresolved-require"),
+                "utf8 module must be available in {version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_user_utf8_module_wins_over_hidden_std_module_in_luajit() {
+        let mut ws = workspace_for(EmmyrcLuaVersion::LuaJIT);
+        assert_eq!(
+            ws.analysis.db.module_file_of("utf8"),
+            None,
+            "std utf8 module must be hidden in LuaJIT"
+        );
+        let user_file = ws.def_file(
+            "utf8.lua",
+            "local M = {}\nfunction M.casecmp() end\nreturn M",
+        );
+        assert_eq!(
+            ws.analysis.db.module_file_of("utf8"),
+            Some(user_file),
+            "user utf8 module must win over the hidden std module"
+        );
+    }
+
+    #[test]
     fn test_utf8_offset_requires_n() {
         // `n` is mandatory in every Lua that ships the utf8 library: lutf8lib.c
         // reads it with luaL_checkinteger(L, 2). The old one-argument

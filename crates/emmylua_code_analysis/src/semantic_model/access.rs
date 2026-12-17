@@ -1,4 +1,5 @@
 use crate::ModuleInfo;
+use crate::semantic_db::def::version_conds_match;
 use std::cell::LazyCell;
 
 use super::prelude::*;
@@ -23,7 +24,7 @@ impl<'db> SemanticModel<'db> {
         let Some(version) = self.lua_version() else {
             return true;
         };
-        versions.is_empty() || versions.iter().any(|condition| condition.check(&version))
+        version_conds_match(versions, &version)
     }
     /// Whether a cross-file member reference is visible under the configured runtime version.
     ///
