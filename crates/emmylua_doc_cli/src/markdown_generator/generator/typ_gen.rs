@@ -249,10 +249,7 @@ pub(crate) fn collect_owner_members(
 
         let title_name = member.qualified_name(owner_name);
         let property = collect_property_with_links(&member.property, links);
-        if model
-            .function_info(&member.ty, member.signature.as_ref())
-            .is_some()
-        {
+        if let Some(func) = model.function_info(&member.ty, member.signature.as_ref()) {
             let display = render_function_type(
                 model,
                 &member.ty,
@@ -272,6 +269,8 @@ pub(crate) fn collect_owner_members(
                 params,
                 returns,
                 overloads,
+                is_nodiscard: func.is_nodiscard,
+                nodiscard_message: func.nodiscard_message,
             });
         } else if member.ty.is_const() {
             let display = render_const_type(model, &member.ty);

@@ -22,6 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **emmylua_doc_cli**: Render Markdown tables in HTML documentation descriptions.
 - **emmylua_doc_cli**: Sort HTML member lists and type index groups alphabetically.
 - **emmylua_doc_cli**: Render all return values of function-typed fields.
+- **emmylua_doc_cli**: Preserve `@deprecated` reasons and render
+  `@nodiscard` messages in Markdown, HTML, and JSON output.
 
 ### Removed
 

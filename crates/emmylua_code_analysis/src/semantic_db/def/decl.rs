@@ -51,6 +51,8 @@ pub struct Decl {
     pub module_path: Option<SmolStr>,
     /// `---@deprecated` (same comment block as the declaration).
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]` (same comment block as the declaration).
+    pub deprecated_message: Option<SmolStr>,
     /// `---@readonly` (annotation owned by this declaration).
     pub readonly: bool,
     /// `---@[lsp_optimization("delayed_definition")]`: type resolution is deferred to a later assignment.
@@ -81,6 +83,7 @@ impl Decl {
             is_implicit_self: false,
             module_path: None,
             deprecated: false,
+            deprecated_message: None,
             readonly: false,
             delayed_definition: false,
             version_conds: Vec::new(),

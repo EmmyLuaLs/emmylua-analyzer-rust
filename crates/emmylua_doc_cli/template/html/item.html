@@ -13,6 +13,7 @@
     <span class="kind-badge kind-badge-lg kind-{{ doc.kind }}" aria-hidden="true">{{ doc.kind_letter }}</span>
     <h1 class="pagehead-name">{{ doc.name }}</h1>
     {% if doc.deprecated %}<span class="deprecated-badge">Deprecated</span>{% endif %}
+    {% if doc.is_nodiscard %}<span class="nodiscard-badge">Must not discard</span>{% endif %}
   </div>
   {% if doc.supers %}<div class="meta"><span class="meta-label">supers:</span> {{ doc.supers | safe }}</div>{% endif %}
 </header>
@@ -20,6 +21,7 @@
 {% if doc.display %}<div class="display">{{ doc.display | safe }}</div>{% endif %}
 {% if doc.deprecated %}<div class="deprecated"><span class="deprecated-badge">Deprecated</span>{{ doc.deprecated }}
 </div>{% endif %}
+{% if doc.is_nodiscard %}<div class="nodiscard">{% if doc.nodiscard_message %}{{ doc.nodiscard_message }}{% else %}The return value must be used.{% endif %}</div>{% endif %}
 {% if doc.description %}<div class="docblock doc-lead">{{ doc.description }}</div>{% endif %}
 {% if doc.see %}<div class="see">See: {{ doc.see }}</div>{% endif %}
 {% if doc.other %}<div class="other">{{ doc.other }}</div>{% endif %}

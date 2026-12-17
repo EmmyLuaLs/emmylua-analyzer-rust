@@ -117,6 +117,10 @@ pub struct HtmlMember {
     pub returns: Vec<HtmlParam>,
     /// Additional rendered signatures from `---@overload` declarations.
     pub overloads: Vec<String>,
+    /// Whether the function is marked `---@nodiscard`.
+    pub is_nodiscard: bool,
+    /// Message from `---@nodiscard [message]`.
+    pub nodiscard_message: Option<String>,
 }
 
 /// Data for a single generated page.
@@ -138,6 +142,10 @@ pub struct HtmlDoc {
     pub other: Option<String>,
     pub fields: Vec<HtmlMember>,
     pub methods: Vec<HtmlMember>,
+    /// Whether the function is marked `---@nodiscard`.
+    pub is_nodiscard: bool,
+    /// Message from `---@nodiscard [message]`.
+    pub nodiscard_message: Option<String>,
     pub nav: NavModel,
 }
 
@@ -203,6 +211,8 @@ impl HtmlMember {
             params: Vec::new(),
             returns: Vec::new(),
             overloads: Vec::new(),
+            is_nodiscard: false,
+            nodiscard_message: None,
         }
     }
 }

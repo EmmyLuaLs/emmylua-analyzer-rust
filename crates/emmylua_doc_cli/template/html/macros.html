@@ -3,6 +3,7 @@
     <div class="member-head">
     <span class="member-signature">{{ m.display | safe }}</span>
     {% if m.deprecated %}<span class="deprecated-badge">Deprecated</span>{% endif %}
+    {% if m.is_nodiscard %}<span class="nodiscard-badge">Must not discard</span>{% endif %}
     </div>
   <div class="member-body">
     {% if m.description %}<div class="docblock">{{ m.description }}</div>{% endif %}
@@ -41,6 +42,7 @@
     </div>
     {% endif %}
     {% if m.deprecated %}<div class="deprecated">{{ m.deprecated }}</div>{% endif %}
+    {% if m.is_nodiscard %}<div class="nodiscard">{% if m.nodiscard_message %}{{ m.nodiscard_message }}{% else %}The return value must be used.{% endif %}</div>{% endif %}
     {% if m.see %}<div class="see">See: {{ m.see }}</div>{% endif %}
     {% if m.other %}<div class="other">{{ m.other }}</div>{% endif %}
   </div>

@@ -10,3 +10,7 @@
 {% if doc.property.description %}
 {{ doc.property.description }}
 {% endif %}
+
+{% if doc.property.deprecated %}
+@deprecated {{ doc.property.deprecated }}
+{% endif %}

@@ -1,4 +1,8 @@
 {% macro details(member) -%}
+{% if member.is_nodiscard %}
+**Must not discard**{% if member.nodiscard_message %}: {{ member.nodiscard_message }}{% endif %}
+
+{% endif %}
 {% if member.overloads %}
 **Overloads**
 

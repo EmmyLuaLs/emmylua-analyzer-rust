@@ -85,10 +85,9 @@ fn generate_simple_global(
 ) {
     doc.property = collect_property_with_links(&global.property, Some(links));
     let name = &global.name;
-    if model
-        .function_info(&global.ty, global.signature.as_ref())
-        .is_some()
-    {
+    if let Some(func) = model.function_info(&global.ty, global.signature.as_ref()) {
+        doc.is_nodiscard = func.is_nodiscard;
+        doc.nodiscard_message = func.nodiscard_message.clone();
         doc.display = Some(render_function_type(
             model,
             &global.ty,

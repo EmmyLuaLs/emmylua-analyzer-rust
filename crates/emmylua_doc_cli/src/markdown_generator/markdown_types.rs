@@ -18,6 +18,12 @@ pub struct Doc {
     /// Additional signatures from `---@overload` declarations (rendered code blocks).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overloads: Vec<String>,
+    /// Whether the function is marked `---@nodiscard`.
+    #[serde(default)]
+    pub is_nodiscard: bool,
+    /// Message from `---@nodiscard [message]`.
+    #[serde(default)]
+    pub nodiscard_message: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
@@ -37,6 +43,12 @@ pub struct MemberDoc {
     /// Additional signatures from `---@overload` declarations (rendered code blocks).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overloads: Vec<String>,
+    /// Whether the function is marked `---@nodiscard`.
+    #[serde(default)]
+    pub is_nodiscard: bool,
+    /// Message from `---@nodiscard [message]`.
+    #[serde(default)]
+    pub nodiscard_message: Option<String>,
 }
 
 /// A documented parameter or return value of a function member.
