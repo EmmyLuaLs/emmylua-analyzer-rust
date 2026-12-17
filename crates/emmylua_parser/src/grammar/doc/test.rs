@@ -161,7 +161,7 @@ Syntax(Chunk)@0..51
     }
 
     #[test]
-    fn test_return_overload_tag_does_not_parse_named_returns() {
+    fn test_return_overload_tag_parses_named_returns() {
         let code = r#"
         ---@return_overload true ok, integer
         "#;
@@ -172,19 +172,51 @@ Syntax(Chunk)@0..54
     Token(TkWhitespace)@1..9 "        "
     Syntax(Comment)@9..45
       Token(TkDocStart)@9..13 "---@"
-      Syntax(DocTagReturnOverload)@13..33
+      Syntax(DocTagReturnOverload)@13..45
         Token(TkTagReturnOverload)@13..28 "return_overload"
         Token(TkWhitespace)@28..29 " "
         Syntax(TypeLiteral)@29..33
           Token(TkTrue)@29..33 "true"
-      Token(TkWhitespace)@33..34 " "
-      Syntax(DocDescription)@34..45
-        Token(TkDocDetail)@34..45 "ok, integer"
+        Token(TkWhitespace)@33..34 " "
+        Token(TkName)@34..36 "ok"
+        Token(TkComma)@36..37 ","
+        Token(TkWhitespace)@37..38 " "
+        Syntax(TypeName)@38..45
+          Token(TkName)@38..45 "integer"
     Token(TkEndOfLine)@45..46 "\n"
     Token(TkWhitespace)@46..54 "        "
         "#;
 
         assert_ast_eq!(code, result);
+    }
+
+    #[test]
+    fn test_return_overload_tag_named_slots_info_list() {
+        use crate::{LuaAstNode, LuaDocTagReturnOverload};
+
+        let tree = LuaParser::parse(
+            "---@return_overload nil, string err, integer errcode",
+            ParserConfig::default(),
+        );
+        let tag = tree
+            .get_red_root()
+            .descendants()
+            .find_map(LuaDocTagReturnOverload::cast)
+            .expect("return_overload tag");
+        let info = tag.get_info_list();
+        assert_eq!(info.len(), 3);
+        assert_eq!(info[0].0.syntax().text().to_string(), "nil");
+        assert!(info[0].1.is_none());
+        assert_eq!(info[1].0.syntax().text().to_string(), "string");
+        assert_eq!(
+            info[1].1.as_ref().map(|name| name.get_name_text()),
+            Some("err")
+        );
+        assert_eq!(info[2].0.syntax().text().to_string(), "integer");
+        assert_eq!(
+            info[2].1.as_ref().map(|name| name.get_name_text()),
+            Some("errcode")
+        );
     }
 
     #[test]

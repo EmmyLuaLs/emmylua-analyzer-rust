@@ -9,8 +9,9 @@ fn render_param_type(model: &DocModel, ty: Option<&LuaType>) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-/// A function's parameter and return-value rows.
-pub type FunctionDetails = (Vec<MemberParam>, Vec<MemberParam>);
+/// A function's parameter and return-value rows, plus correlated return
+/// variants from `---@return_overload`.
+pub type FunctionDetails = (Vec<MemberParam>, Vec<MemberParam>, Vec<Vec<MemberParam>>);
 
 /// Extracts parameter and return-value rows for a function member.
 ///
@@ -44,6 +45,19 @@ pub fn function_details_md(
             description: ret.description.clone(),
         })
         .collect::<Vec<_>>();
+    let mut return_overloads = details
+        .return_overloads
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|ret| MemberParam {
+                    name: ret.name.clone(),
+                    type_text: render_param_type(model, ret.ty.as_ref()),
+                    description: ret.description.clone(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
 
     if let Some(links) = links {
         for param in params.iter_mut().chain(returns.iter_mut()) {
@@ -52,9 +66,15 @@ pub fn function_details_md(
                 .as_deref()
                 .map(|description| links.rewrite_markdown(description));
         }
+        for ret in return_overloads.iter_mut().flatten() {
+            ret.description = ret
+                .description
+                .as_deref()
+                .map(|description| links.rewrite_markdown(description));
+        }
     }
 
-    Some((params, returns))
+    Some((params, returns, return_overloads))
 }
 
 /// Renders the `---@overload` signatures of a signature-backed function as

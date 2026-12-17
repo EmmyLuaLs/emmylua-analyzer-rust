@@ -2118,6 +2118,32 @@ fn test_signature_doc_return_overload_unnamed() {
 }
 
 #[test]
+fn test_signature_doc_return_overload_named() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "a.lua",
+        "---@return_overload file\n---@return_overload nil, string err, integer errcode\nfunction open(path)\nend",
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let sig = facts.signatures.first().expect("signature");
+    let docs = sig.docs.as_ref().expect("doc");
+    assert_eq!(docs.return_overload_rows, vec![1, 3]);
+    assert_eq!(docs.return_overloads.len(), 4);
+    assert_eq!(docs.return_overloads[0].0, None);
+    assert_eq!(docs.return_overloads[1].0, None);
+    assert_eq!(
+        docs.return_overloads[2].0.as_deref(),
+        Some("err"),
+        "named overload return"
+    );
+    assert_eq!(docs.return_overloads[3].0.as_deref(), Some("errcode"));
+    assert!(docs.returns.is_empty());
+}
+
+#[test]
 fn test_class_field_inheritance() {
     let mut db = setup();
     let fid = set_test_file(

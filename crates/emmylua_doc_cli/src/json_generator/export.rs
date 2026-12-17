@@ -70,13 +70,20 @@ fn export_globals(model: &DocModel) -> Vec<Global> {
                     loc,
                     members: export_members(model, &model.members_for_global(global)),
                 }),
-                typ => Global::Field(GlobalField {
-                    name: global.name.clone(),
-                    property,
-                    loc,
-                    typ: render_typ(model, typ, RenderLevel::Simple),
-                    literal: render_const(typ),
-                }),
+                typ => {
+                    let return_overloads = model
+                        .function_info(typ, global.signature.as_ref())
+                        .map(|func| export_return_overloads(model, &func))
+                        .unwrap_or_default();
+                    Global::Field(GlobalField {
+                        name: global.name.clone(),
+                        property,
+                        loc,
+                        typ: render_typ(model, typ, RenderLevel::Simple),
+                        literal: render_const(typ),
+                        return_overloads,
+                    })
+                }
             }
         })
         .collect()
@@ -168,6 +175,21 @@ fn export_members(model: &DocModel, members: &[DocMember]) -> Vec<Member> {
         .collect()
 }
 
+fn export_return_overloads(model: &DocModel, func: &DocFunctionInfo) -> Vec<Vec<FnParam>> {
+    func.return_overloads
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|slot| FnParam {
+                    name: slot.name.clone(),
+                    typ: Some(render_typ(model, &slot.ty, RenderLevel::Simple)),
+                    desc: slot.description.clone(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn export_function(
     model: &DocModel,
     name: &str,
@@ -175,6 +197,7 @@ fn export_function(
     loc: Option<Loc>,
     func: DocFunctionInfo,
 ) -> Fn {
+    let return_overloads = export_return_overloads(model, &func);
     Fn {
         name: name.to_string(),
         property,
@@ -201,6 +224,7 @@ fn export_function(
                 desc: None,
             })
             .collect(),
+        return_overloads,
         overloads: func
             .overloads
             .iter()

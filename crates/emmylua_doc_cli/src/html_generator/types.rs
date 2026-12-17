@@ -115,6 +115,8 @@ pub struct HtmlMember {
     pub other: Option<String>,
     pub params: Vec<HtmlParam>,
     pub returns: Vec<HtmlParam>,
+    /// Correlated alternative return tuples from `---@return_overload`.
+    pub return_overloads: Vec<Vec<HtmlParam>>,
     /// Additional rendered signatures from `---@overload` declarations.
     pub overloads: Vec<String>,
 }
@@ -136,6 +138,12 @@ pub struct HtmlDoc {
     pub deprecated: Option<String>,
     pub see: Option<String>,
     pub other: Option<String>,
+    pub params: Vec<HtmlParam>,
+    pub returns: Vec<HtmlParam>,
+    /// Correlated alternative return tuples from `---@return_overload`.
+    pub return_overloads: Vec<Vec<HtmlParam>>,
+    /// Additional rendered signatures from `---@overload` declarations.
+    pub overloads: Vec<String>,
     pub fields: Vec<HtmlMember>,
     pub methods: Vec<HtmlMember>,
     pub nav: NavModel,
@@ -202,6 +210,7 @@ impl HtmlMember {
                 .map(|s| render_markdown_with_links(&s, links)),
             params: Vec::new(),
             returns: Vec::new(),
+            return_overloads: Vec::new(),
             overloads: Vec::new(),
         }
     }
