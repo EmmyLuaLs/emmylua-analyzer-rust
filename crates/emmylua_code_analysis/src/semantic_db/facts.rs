@@ -1599,12 +1599,13 @@ impl FactsBuilder {
                 LuaDocTag::ReturnOverload(overload_tag) => {
                     if let Some(owner_syntax) = owner_syntax {
                         let entry = self.signature_doc_map.entry(owner_syntax).or_default();
-                        let types: Vec<_> = overload_tag.get_types().collect();
-                        entry.return_overload_rows.push(types.len());
-                        for doc_type in types {
+                        let slots: Vec<_> = overload_tag.get_info_list();
+                        entry.return_overload_rows.push(slots.len());
+                        for (doc_type, name) in slots {
+                            let name = name.map(|token| token.get_name_text().into());
                             entry
                                 .return_overloads
-                                .push((None, doc_type.get_syntax_id()));
+                                .push((name, doc_type.get_syntax_id()));
                         }
                     }
                 }

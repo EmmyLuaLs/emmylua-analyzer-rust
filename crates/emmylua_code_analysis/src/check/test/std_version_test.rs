@@ -472,6 +472,27 @@ mod test {
     }
 
     #[test]
+    fn test_io_open_named_return_overload_slots_are_counted() {
+        // `---@return_overload nil, string err, integer errcode`: the names
+        // after `string`/`integer` must not swallow `err, integer errcode`
+        // into a description, so the third result is a documented slot.
+        for version in [
+            EmmyrcLuaVersion::Lua51,
+            EmmyrcLuaVersion::Lua52,
+            EmmyrcLuaVersion::Lua53,
+            EmmyrcLuaVersion::Lua54,
+            EmmyrcLuaVersion::Lua55,
+            EmmyrcLuaVersion::LuaJIT,
+        ] {
+            let ty = expr_type_for(version, "select(3, io.open('/nonexistent'))");
+            assert_eq!(
+                ty, "integer?",
+                "io.open must expose an integer errcode in {version:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_newproxy_rejects_non_proxy_argument() {
         let diagnostics =
             diagnostic_codes_for(EmmyrcLuaVersion::LuaJIT, "newproxy(function() end)");

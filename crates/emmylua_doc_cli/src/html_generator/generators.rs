@@ -1,7 +1,9 @@
 use emmylua_code_analysis::LuaType;
 
 use crate::doc_links::{DocLinkIndex, DocPageRef, LinkContext};
-use crate::doc_model::{DocGlobal, DocMember, DocModel, DocModule, DocType, DocTypeKind};
+use crate::doc_model::{
+    DocDetailParam, DocGlobal, DocMember, DocModel, DocModule, DocType, DocTypeKind,
+};
 use crate::html_generator::html_type::{self, TypeLinker};
 use crate::html_generator::types::{HtmlDoc, HtmlMember, HtmlParam};
 use crate::markdown_generator::generator::collect_property;
@@ -135,16 +137,21 @@ pub fn build_global_doc(ctx: &GenContext, global: &DocGlobal) -> Option<HtmlDoc>
             doc.methods = methods;
             doc.fields = fields;
         }
-        _ => build_simple_global(ctx, global, &mut doc),
+        _ => build_simple_global(ctx, global, &mut doc, &links),
     }
     Some(doc)
 }
 
-fn build_simple_global(ctx: &GenContext, global: &DocGlobal, doc: &mut HtmlDoc) {
+fn build_simple_global(
+    ctx: &GenContext,
+    global: &DocGlobal,
+    doc: &mut HtmlDoc,
+    links: &LinkContext,
+) {
     let model = ctx.model;
     let name = &global.name;
     let ty = &global.ty;
-    if model.function_info(ty, global.signature.as_ref()).is_some() {
+    if let Some(func) = model.function_info(ty, global.signature.as_ref()) {
         doc.display = Some(signature_pre(render_function_signature_html(
             model,
             ty,
@@ -153,6 +160,20 @@ fn build_simple_global(ctx: &GenContext, global: &DocGlobal, doc: &mut HtmlDoc) 
             false,
             ctx.linker,
         )));
+        if let Some(details) = model.function_details(ty, global.signature.as_ref()) {
+            doc.params = html_params(model, &details.params, ctx.linker, Some(links));
+            doc.returns = html_params(model, &details.returns, ctx.linker, Some(links));
+            doc.return_overloads = details
+                .return_overloads
+                .iter()
+                .map(|row| html_params(model, row, ctx.linker, Some(links)))
+                .collect();
+        }
+        doc.overloads =
+            html_type::signature_overloads_html(model, &func.overloads, name, ctx.linker)
+                .into_iter()
+                .map(signature_pre)
+                .collect();
     } else if ty.is_const() {
         let typ_display = render_const_type_html(model, ty, ctx.linker);
         doc.display = Some(signature_pre(format!(
@@ -225,35 +246,12 @@ pub fn collect_members(
                 Some(links),
             );
             if let Some(details) = model.function_details(&member.ty, member.signature.as_ref()) {
-                html_member.params = details
-                    .params
+                html_member.params = html_params(model, &details.params, ctx.linker, Some(links));
+                html_member.returns = html_params(model, &details.returns, ctx.linker, Some(links));
+                html_member.return_overloads = details
+                    .return_overloads
                     .iter()
-                    .map(|param| HtmlParam {
-                        name: param.name.clone(),
-                        type_html: param
-                            .ty
-                            .as_ref()
-                            .map(|ty| render_type_html(model, ty, ctx.linker))
-                            .unwrap_or_default(),
-                        description: param.description.as_deref().map(|description| {
-                            render_markdown_with_links(description, Some(links))
-                        }),
-                    })
-                    .collect();
-                html_member.returns = details
-                    .returns
-                    .iter()
-                    .map(|ret| HtmlParam {
-                        name: ret.name.clone(),
-                        type_html: ret
-                            .ty
-                            .as_ref()
-                            .map(|ty| render_type_html(model, ty, ctx.linker))
-                            .unwrap_or_default(),
-                        description: ret.description.as_deref().map(|description| {
-                            render_markdown_with_links(description, Some(links))
-                        }),
-                    })
+                    .map(|row| html_params(model, row, ctx.linker, Some(links)))
                     .collect();
             }
             html_member.overloads = html_type::signature_overloads_html(
@@ -301,4 +299,26 @@ pub fn collect_members(
     fields.sort_by(|a, b| a.short_name.cmp(&b.short_name));
 
     (methods, fields)
+}
+
+fn html_params(
+    model: &DocModel,
+    rows: &[DocDetailParam],
+    linker: &TypeLinker,
+    links: Option<&LinkContext>,
+) -> Vec<HtmlParam> {
+    rows.iter()
+        .map(|param| HtmlParam {
+            name: param.name.clone(),
+            type_html: param
+                .ty
+                .as_ref()
+                .map(|ty| render_type_html(model, ty, linker))
+                .unwrap_or_default(),
+            description: param
+                .description
+                .as_deref()
+                .map(|description| render_markdown_with_links(description, links)),
+        })
+        .collect()
 }

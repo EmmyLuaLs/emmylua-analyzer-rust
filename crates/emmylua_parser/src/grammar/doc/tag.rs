@@ -396,16 +396,19 @@ fn parse_tag_return(p: &mut LuaDocParser) -> DocParseResult {
 
 // ---@return_overload true, integer
 // ---@return_overload false, string
+// ---@return_overload nil, string err, integer errcode
 fn parse_tag_return_overload(p: &mut LuaDocParser) -> DocParseResult {
     p.set_lexer_state(LuaDocLexerState::Normal);
     let m = p.mark(LuaSyntaxKind::DocTagReturnOverload);
     p.bump();
 
     parse_type(p)?;
+    if_token_bump(p, LuaTokenKind::TkName);
 
     while p.current_token() == LuaTokenKind::TkComma {
         p.bump();
         parse_type(p)?;
+        if_token_bump(p, LuaTokenKind::TkName);
     }
 
     p.set_lexer_state(LuaDocLexerState::Description);

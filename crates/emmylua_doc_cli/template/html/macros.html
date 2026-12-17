@@ -1,3 +1,16 @@
+{% macro return_variants(rows) %}
+{% if rows %}
+<div class="member-detail">
+  <div class="detail-title">Return variants</div>
+  <ul class="return-variants">
+    {% for row in rows %}
+    <li>{% for r in row %}{% if not loop.first %}, {% endif %}{% if r.name %}<code>{{ r.name }}</code> {% endif %}{% if r.type_html %}<span class="param-type">{{ r.type_html | safe }}</span>{% endif %}{% if r.description %} — {{ r.description }}{% endif %}{% endfor %}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+{% endmacro %}
+
 {% macro member(m) %}
 <div class="member{% if m.deprecated %} is-deprecated{% endif %}" id="{{ m.anchor }}">
     <div class="member-head">
@@ -14,6 +27,7 @@
       </div>
     </div>
     {% endif %}
+    {{ self::return_variants(rows=m.return_overloads) }}
     {% if m.params %}
     <div class="member-detail">
       <div class="detail-title">Parameters</div>

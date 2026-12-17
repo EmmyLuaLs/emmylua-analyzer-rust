@@ -260,7 +260,7 @@ pub(crate) fn collect_owner_members(
                 &title_name,
                 false,
             );
-            let (params, returns) =
+            let (params, returns, return_overloads) =
                 function_details_md(model, &member.ty, member.signature.as_ref(), links)
                     .unwrap_or_default();
             let overloads = function_overloads_md(model, member.signature.as_ref(), &title_name);
@@ -271,6 +271,7 @@ pub(crate) fn collect_owner_members(
                 property,
                 params,
                 returns,
+                return_overloads,
                 overloads,
             });
         } else if member.ty.is_const() {
