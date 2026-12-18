@@ -152,9 +152,11 @@ impl TypeShell {
             return;
         }
 
-        let current = std::mem::replace(self, TypeShell::None);
-        let mut members = Vec::new();
-        collect_union_members(current, &mut members);
+        // A union's members are already flat and distinct: only the new ones need checking.
+        let mut members = match std::mem::replace(self, TypeShell::None) {
+            TypeShell::Union(members) => members,
+            other => vec![other],
+        };
         collect_union_members(shell, &mut members);
         *self = type_shell_from_union_members(members);
     }

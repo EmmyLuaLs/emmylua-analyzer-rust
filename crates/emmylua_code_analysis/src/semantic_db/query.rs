@@ -3737,12 +3737,10 @@ fn substitute_generics(
             ));
         }
         TypeShell::Union(members) => {
-            out.merge(TypeShell::Union(
-                members
-                    .iter()
-                    .map(|member| substitute_generics(member, params, args))
-                    .collect(),
-            ));
+            // Merged one by one: an argument can itself be a union or unknown.
+            for member in members {
+                out.merge(substitute_generics(member, params, args));
+            }
         }
         TypeShell::Tuple(types) => {
             out.merge(TypeShell::Tuple(

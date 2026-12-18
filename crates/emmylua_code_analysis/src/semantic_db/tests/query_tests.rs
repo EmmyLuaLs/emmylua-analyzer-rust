@@ -863,6 +863,25 @@ fn test_member_cycle_converges() {
     let _ = db.analysis().member_type(fid, b_local);
 }
 
+/// Lowering a union merges its members one by one, so a merge must not compare the members
+/// already there with each other again (N members were O(N³)).
+#[test]
+#[ntest::timeout(5000)]
+fn test_large_doc_union_lowers_fast() {
+    const MEMBERS: usize = 2000;
+    let members: Vec<String> = (0..MEMBERS).map(|i| format!("\"k{i}\"")).collect();
+    // The repeated first member is dropped.
+    let source = format!("---@type {}|\"k0\"\nlocal x", members.join("|"));
+    let mut db = setup();
+    let fid = set_test_file(&mut db, 1, "a.lua", &source);
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let x = decl_local(&facts, "x");
+    let TypeShell::Union(shells) = db.analysis().decl_type(fid, x).expect("x") else {
+        panic!("not a union");
+    };
+    assert_eq!(shells.len(), MEMBERS);
+}
+
 #[test]
 fn test_expr_logic_and_comparison() {
     let mut db = setup();
