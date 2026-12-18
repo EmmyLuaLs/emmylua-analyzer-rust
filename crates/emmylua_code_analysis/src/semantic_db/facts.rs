@@ -1596,6 +1596,14 @@ impl FactsBuilder {
                         }
                     }
                 }
+                LuaDocTag::Raises(raises_tag) => {
+                    if let Some(owner_syntax) = owner_syntax
+                        && let Some(doc_type) = raises_tag.get_type()
+                    {
+                        let entry = self.signature_doc_map.entry(owner_syntax).or_default();
+                        entry.raises.push(doc_type.get_syntax_id());
+                    }
+                }
                 LuaDocTag::ReturnOverload(overload_tag) => {
                     if let Some(owner_syntax) = owner_syntax {
                         let entry = self.signature_doc_map.entry(owner_syntax).or_default();

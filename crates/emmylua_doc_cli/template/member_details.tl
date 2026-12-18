@@ -23,4 +23,10 @@
 {% for r in member.returns %}- {% if r.name %}**{{ r.name }}** {% endif %}{% if r.type_text %}(*{{ r.type_text }}*){% endif %}{% if r.description %} - {{ r.description }}{% endif %}
 {% endfor %}
 {% endif %}
+{% if member.raises %}
+**Raises**
+
+{% for r in member.raises %}- {% if r.type_text %}(*{{ r.type_text }}*){% endif %}{% if r.description %} - {{ r.description }}{% endif %}
+{% endfor %}
+{% endif %}
 {%- endmacro details %}

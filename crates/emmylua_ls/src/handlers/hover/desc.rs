@@ -7,8 +7,8 @@
 use emmylua_code_analysis::{SemanticId, SemanticModel, TypeDef};
 use emmylua_parser::{
     LuaAst, LuaAstNode, LuaChunk, LuaComment, LuaCommentOwner, LuaDocDescriptionOwner, LuaDocTag,
-    LuaDocTagField, LuaDocTagParam, LuaDocTagReturn, LuaDocTagReturnOverload, LuaStat,
-    LuaTableField,
+    LuaDocTagField, LuaDocTagParam, LuaDocTagRaises, LuaDocTagReturn, LuaDocTagReturnOverload,
+    LuaStat, LuaTableField,
 };
 
 pub struct HoverDescription {
@@ -180,9 +180,12 @@ fn clean_field_description(text: &str) -> String {
         .to_string()
 }
 
-/// Extract hover tag lines for `@param` / `@return` / `@return_overload` from a comment block.
+/// Extract hover tag lines for `@param` / `@return` / `@return_overload` / `@raises` from a comment block.
 fn clean_tag_description(desc: &str) -> String {
-    desc.trim().trim_start_matches('@').trim().to_string()
+    desc.trim()
+        .trim_start_matches(['@', '#'])
+        .trim()
+        .to_string()
 }
 
 pub(crate) fn signature_tags_from_comments(comments: &[LuaComment]) -> Vec<String> {
@@ -246,6 +249,24 @@ pub(crate) fn signature_tags_from_comments(comments: &[LuaComment]) -> Vec<Strin
                     tags.push(format!(
                         "@*return_overload* `{}` — {}",
                         types,
+                        clean_tag_description(&desc)
+                    ));
+                }
+            } else if let Some(raises) = LuaDocTagRaises::cast(tag.syntax().clone()) {
+                let Some(ty) = raises.get_type() else {
+                    continue;
+                };
+                let type_text = ty.syntax().text().to_string().trim().to_string();
+                let desc = raises
+                    .get_description()
+                    .map(|desc| desc.get_description_text())
+                    .unwrap_or_default();
+                if desc.is_empty() {
+                    tags.push(format!("@*raises* `{}`", type_text));
+                } else {
+                    tags.push(format!(
+                        "@*raises* `{}` — {}",
+                        type_text,
                         clean_tag_description(&desc)
                     ));
                 }
@@ -462,6 +483,7 @@ fn render_extra_tag(tag: &LuaDocTag) -> Option<String> {
             | "enum"
             | "type"
             | "return"
+            | "raises"
             | "return_overload"
             | "generic"
             | "overload"

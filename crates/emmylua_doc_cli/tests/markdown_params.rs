@@ -61,6 +61,35 @@ end
 return M
 "#;
 
+const HASH_DESCRIPTION_SOURCE: &str = r#"local M = {}
+
+---@param a number #the first operand
+---@return number #the sum
+function M.add(a)
+    return a
+end
+
+return M
+"#;
+
+#[test]
+fn markdown_strips_hash_marker_from_param_and_return_descriptions() {
+    let md = common::generate_module_markdown("markdown_params_hash", HASH_DESCRIPTION_SOURCE);
+
+    assert!(
+        md.contains("the first operand"),
+        "missing parameter description:\n{md}"
+    );
+    assert!(
+        md.contains("the sum"),
+        "missing return-value description:\n{md}"
+    );
+    assert!(
+        !md.contains("#the first operand") && !md.contains("#the sum"),
+        "`#` marker leaked into markdown:\n{md}"
+    );
+}
+
 #[test]
 fn markdown_renders_parameter_and_return_descriptions() {
     let md = common::generate_module_markdown("markdown_params", SOURCE);

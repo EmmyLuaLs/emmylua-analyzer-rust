@@ -116,7 +116,9 @@ fn completion_type_for(builder: &CompletionBuilder) -> Option<CompletionType> {
         LuaTokenKind::TkWhitespace => {
             let left_token = builder.trigger_token.prev_token()?;
             match left_token.kind().into() {
-                LuaTokenKind::TkTagReturn | LuaTokenKind::TkTagType => {
+                LuaTokenKind::TkTagReturn
+                | LuaTokenKind::TkTagRaises
+                | LuaTokenKind::TkTagType => {
                     return Some(CompletionType::Type);
                 }
                 LuaTokenKind::TkName => {
