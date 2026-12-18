@@ -1405,6 +1405,12 @@ impl<'db> SemanticModel<'db> {
         self.require_module_member_owner_of_expr(&prefix, 0)
     }
 
+    /// Whether the index expression is rooted in `require(...)` (possibly through
+    /// local aliases), i.e. it accesses a module export table.
+    pub fn is_require_module_access(&self, index_expr: &LuaIndexExpr) -> bool {
+        self.require_module_owner(index_expr).is_some()
+    }
+
     /// Owner of the table/value a require-rooted expression points to.
     ///
     /// - direct `require("mod")` / alias `M` -> module export owner;
