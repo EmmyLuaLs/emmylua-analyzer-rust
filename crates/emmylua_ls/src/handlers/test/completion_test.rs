@@ -94,6 +94,40 @@ mod tests {
     }
 
     #[gtest]
+    fn test_require_completion_applies_module_export_cast_with_generic_field() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "min.lua",
+            r#"
+---@class mod
+---@field make fun<T>(f: fun(x: T): T, x: T): T
+---@field id fun(): integer
+
+local m = {}
+---@cast m mod
+return m
+"#,
+        );
+        let items = get_completion_items(
+            &mut ws,
+            r#"
+local m = require("min")
+m.<??>
+"#,
+            CompletionTriggerKind::INVOKED,
+        )?;
+        assert!(
+            items.iter().any(|item| item.label == "make"),
+            "missing make: {items:?}"
+        );
+        assert!(
+            items.iter().any(|item| item.label == "id"),
+            "missing id: {items:?}"
+        );
+        Ok(())
+    }
+
+    #[gtest]
     fn test_1() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
 
