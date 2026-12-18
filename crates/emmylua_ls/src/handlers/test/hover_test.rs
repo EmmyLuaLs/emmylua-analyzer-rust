@@ -1103,4 +1103,46 @@ mod tests {
         ));
         Ok(())
     }
+
+    /// #1501: a variable of a class type keeps the `---@class` description even when the class
+    /// extends a stdlib class and hover expands its merged members.
+    #[gtest]
+    fn test_hover_class_type_keeps_class_description() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "mini.lua",
+            r#"
+                ---A mini object description.
+                ---@class mini_obj: ffi.cdata*
+                ---@field abs fun(self: mini_obj): number Returns the absolute value.
+
+                ---@return mini_obj
+                local function make() end
+
+                return {make = make}
+            "#,
+        );
+        let (content, position) = ProviderVirtualWorkspace::handle_file_content(
+            r#"
+                local mini = require('mini')
+                local n<??> = mini.make()
+            "#,
+        )?;
+        let file_id = ws.def(&content);
+        let result = hover(&ws.analysis, file_id, position).expect("variable hover");
+        let HoverContents::Markup(content) = result.contents else {
+            panic!("expected markup hover");
+        };
+        assert!(
+            content.value.contains("local n: mini_obj"),
+            "{}",
+            content.value
+        );
+        assert!(
+            content.value.contains("A mini object description."),
+            "{}",
+            content.value
+        );
+        Ok(())
+    }
 }

@@ -104,7 +104,7 @@ pub fn build_semantic_info_hover(
         .as_ref()
         .map(|decl| member_context_infos(model, decl, &token))
         .unwrap_or_default();
-    let (mut code, description) = if let Some(decl) = info.decl.as_ref() {
+    let (mut code, mut description) = if let Some(decl) = info.decl.as_ref() {
         // Alias tracing: `local f = t.func` / `local a = b` show the signature and comments of the real function definition.
         let origin = resolve_alias_origin(model, decl).unwrap_or_else(|| decl.clone());
         if let Some(origin_model) =
@@ -167,6 +167,12 @@ pub fn build_semantic_info_hover(
     } else {
         (humanize(model, &info.typ), None)
     };
+
+    // A variable of a class type (`local n = mini.make()`) has no comment of its own; the class
+    // documentation lives on the type definition and must still be shown.
+    if info.decl.is_some() {
+        merge_type_def_description(model, &info.typ, &mut description);
+    }
 
     // `pcall(foo)` synthesizes the full display from the call-site callback signature (covering std's anonymous `...` signature).
     let is_pcall_hover = build_pcall_hover_code(model, &token).is_some();
@@ -1427,10 +1433,78 @@ fn member_typed_field(model: &SemanticModel<'_>, member_info: &Member) -> Option
     None
 }
 
+/// Append the `---@class` documentation of a hovered value's named type.
+///
+/// The declaration itself often has no comment (`local n = mini.make()`); the class description
+/// is attached to the type definition. Merge it without duplicating an already rendered comment
+/// (for `local MyModule` where the `---@class` tag and its description share the same comment).
+fn merge_type_def_description(
+    model: &SemanticModel<'_>,
+    typ: &LuaType,
+    description: &mut Option<HoverDescription>,
+) {
+    let mut def_ids = Vec::new();
+    collect_type_def_ids(model, typ, &mut def_ids);
+
+    let mut texts = Vec::<String>::new();
+    let mut tags = Vec::<String>::new();
+    let mut seen_defs = Vec::<LuaTypeDeclId>::new();
+    for id in def_ids {
+        if seen_defs.contains(&id) {
+            continue;
+        }
+        seen_defs.push(id.clone());
+        let Some(def) = model.type_def_of(&id) else {
+            continue;
+        };
+        let def_description = type_def_description(model, &def);
+        if let Some(text) = def_description.text
+            && !text.is_empty()
+            && !texts.contains(&text)
+        {
+            texts.push(text);
+        }
+        for tag in def_description.tags {
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+    }
+
+    if texts.is_empty() && tags.is_empty() {
+        return;
+    }
+
+    let description = description.get_or_insert_with(|| HoverDescription {
+        text: None,
+        tags: Vec::new(),
+        owner_line: None,
+        overload_blocks: Vec::new(),
+    });
+    for text in texts {
+        match &mut description.text {
+            Some(existing) if existing.contains(&text) => {}
+            Some(existing) => {
+                existing.push_str("\n\n");
+                existing.push_str(&text);
+            }
+            None => description.text = Some(text),
+        }
+    }
+    for tag in tags {
+        if !description.tags.contains(&tag) {
+            description.tags.push(tag);
+        }
+    }
+}
+
 /// Collect named type definitions that a type may correspond to (union/intersection/generic/constrained generic expansion).
 fn collect_type_def_ids(_model: &SemanticModel<'_>, ty: &LuaType, out: &mut Vec<LuaTypeDeclId>) {
     match ty {
         LuaType::Ref(id) | LuaType::Def(id) => out.push(id.clone()),
+        LuaType::Instance(instance) => {
+            collect_type_def_ids(_model, instance.get_base(), out);
+        }
         LuaType::Union(union) => {
             for component in union.into_vec() {
                 collect_type_def_ids(_model, &component, out);
