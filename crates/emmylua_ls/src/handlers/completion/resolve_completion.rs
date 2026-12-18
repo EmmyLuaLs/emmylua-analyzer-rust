@@ -80,8 +80,10 @@ fn extract_code_block(value: &str) -> Option<(String, String)> {
             .trim_end()
             .to_string();
     }
-    // Overload blocks are extra Lua code blocks and are not plain-text documentation for completion resolve.
-    let doc = doc.split("```").next().unwrap_or(&doc);
+    // Drop fenced code blocks (overload blocks and markdown examples). Keep the
+    // surrounding text: an `@field` description may follow a class description that
+    // contains a fenced example block.
+    let doc = strip_fenced_code_blocks(&doc);
     // `@param` / `@return` in hover are function signature comments; completion resolve keeps only plain text descriptions.
     let doc = doc
         .lines()
@@ -98,4 +100,78 @@ fn extract_code_block(value: &str) -> Option<(String, String)> {
         .join("\n");
     let doc = doc.trim_end().to_string();
     Some((code, doc))
+}
+
+/// Remove fenced code blocks (line-oriented) while keeping the surrounding plain text.
+///
+/// Naive by design: any line whose trimmed start begins with a ``` fence toggles fence
+/// state; there is no nesting or indentation handling. Unbalanced fences return the
+/// input unchanged instead of silently dropping the tail.
+fn strip_fenced_code_blocks(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if in_fence {
+        return text
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_fenced_code_blocks;
+
+    #[test]
+    fn strips_fenced_blocks_and_keeps_surrounding_text() {
+        assert_eq!(
+            strip_fenced_code_blocks("before\n```lua\ncode\n```\nafter"),
+            "before\nafter\n"
+        );
+    }
+
+    #[test]
+    fn keeps_mid_line_backticks() {
+        assert_eq!(
+            strip_fenced_code_blocks("use ```inline``` text"),
+            "use ```inline``` text\n"
+        );
+    }
+
+    #[test]
+    fn handles_crlf_input() {
+        assert_eq!(
+            strip_fenced_code_blocks("a\r\n```\r\ncode\r\n```\r\nb"),
+            "a\nb\n"
+        );
+    }
+
+    #[test]
+    fn multiple_fences_keep_text_between_them() {
+        assert_eq!(
+            strip_fenced_code_blocks("a\n```\nx\n```\nb\n```\ny\n```\nc"),
+            "a\nb\nc\n"
+        );
+    }
+
+    #[test]
+    fn unbalanced_fence_keeps_the_input() {
+        assert_eq!(
+            strip_fenced_code_blocks("before\n```lua\ncode"),
+            "before\n```lua\ncode"
+        );
+    }
 }
