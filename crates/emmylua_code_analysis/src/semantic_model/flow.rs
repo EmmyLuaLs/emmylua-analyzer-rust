@@ -3767,6 +3767,32 @@ fn resolve_callable_closure(
     }
 }
 
+/// Callee expression -> the closure that defines it, for plain (`f()`), field
+/// (`M.f()`) and method (`M:f()`) calls.
+fn resolve_callee_closure(
+    model: &SemanticModel,
+    callee: &LuaExpr,
+) -> Option<(FileId, emmylua_parser::LuaSyntaxId)> {
+    match callee {
+        LuaExpr::NameExpr(name_expr) => {
+            let decl = model.resolve_name(name_expr.get_position())?;
+            resolve_callable_closure(model, decl)
+        }
+        LuaExpr::IndexExpr(index_expr) => {
+            let resolved = model.resolve_member(index_expr)?;
+            let file_id = resolved.file_id?;
+            let facts = model.file_facts_of(file_id)?;
+            let member = facts.member_by_id(&resolved.member_id?)?;
+            let value_syntax = member.value_syntax?;
+            let tree = model.syntax_tree_of(file_id)?;
+            let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+            emmylua_parser::LuaClosureExpr::cast(node)?;
+            Some((file_id, value_syntax))
+        }
+        _ => None,
+    }
+}
+
 /// Original signature at the call site (already followed through alias chains).
 fn call_signature(
     model: &SemanticModel,
@@ -4306,11 +4332,7 @@ fn return_overload_rows_for_call_uncached(
 ) -> Option<Vec<Vec<LuaType>>> {
     let chunk = model.chunk()?;
     let call = call_ptr.to_node(&chunk)?;
-    let LuaExpr::NameExpr(callee_name) = call.get_prefix_expr()? else {
-        return None;
-    };
-    let decl = model.resolve_name(callee_name.get_position())?;
-    let (file_id, closure_syntax) = resolve_callable_closure(model, decl)?;
+    let (file_id, closure_syntax) = resolve_callee_closure(model, &call.get_prefix_expr()?)?;
     let facts = model.file_facts_of(file_id)?;
     let signature = facts.signature_by_closure(closure_syntax)?;
     let docs = signature.docs.as_ref()?;
