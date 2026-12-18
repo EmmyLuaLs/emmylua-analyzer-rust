@@ -14,7 +14,7 @@ use crate::def::{
 use crate::facts::FileFacts;
 use crate::flow::{FlowId, FlowNodeKind};
 use crate::semantic_db::tests::portable_test_root;
-use crate::types::{PrimitiveType, TypeShell};
+use crate::types::{LiteralShell, PrimitiveType, TypeShell};
 use crate::{
     DiagnosticCode, Emmyrc, EmmyrcWorkspaceModuleMap, FileId, LuaType, LuaTypeDeclId,
     SemanticModel, VirtualWorkspace, WorkspaceFolder, WorkspaceId, file_path_to_uri,
@@ -880,6 +880,23 @@ fn test_large_doc_union_lowers_fast() {
         panic!("not a union");
     };
     assert_eq!(shells.len(), MEMBERS);
+}
+
+/// `x or y` turns the `boolean` of `x` into `true`, which may already be a member.
+#[test]
+fn test_or_keeps_union_members_distinct() {
+    let mut db = setup();
+    let source = "---@type boolean|true|string\nlocal x\nlocal y = x or 1";
+    let fid = set_test_file(&mut db, 1, "a.lua", source);
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let y = decl_local(&facts, "y");
+    let TypeShell::Union(shells) = db.analysis().decl_type(fid, y).expect("y") else {
+        panic!("not a union");
+    };
+    for (i, shell) in shells.iter().enumerate() {
+        assert!(!shells[..i].contains(shell), "repeated member: {shells:?}");
+    }
+    assert!(shells.contains(&TypeShell::Literal(LiteralShell::Boolean(true))));
 }
 
 #[test]
