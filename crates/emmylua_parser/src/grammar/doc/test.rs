@@ -3515,6 +3515,34 @@ Syntax(Chunk)@0..64
     }
 
     #[test]
+    fn test_nested_fun_return_stops_at_outer_param_comma() {
+        use crate::{LuaAstNode, LuaDocTagField, LuaDocType};
+
+        let code = "---@field make fun<T>(f: fun(x: T): T, x: T): T";
+        let tree = LuaParser::parse(code, ParserConfig::default());
+        let root = tree.get_red_root();
+        let field = root
+            .descendants()
+            .find_map(LuaDocTagField::cast)
+            .expect("field tag");
+        let LuaDocType::Func(outer) = field.get_type().expect("field type") else {
+            panic!("expected outer function type");
+        };
+        let params: Vec<_> = outer.get_params().collect();
+        assert_eq!(params.len(), 2, "outer params: {params:?}");
+        assert_eq!(params[0].get_name_token().unwrap().get_name_text(), "f");
+        assert_eq!(params[1].get_name_token().unwrap().get_name_text(), "x");
+        let Some(LuaDocType::Func(inner)) = params[0].get_type() else {
+            panic!("expected nested function type");
+        };
+        let returns: Vec<_> = inner
+            .get_return_type_list()
+            .expect("inner returns")
+            .get_return_type_list()
+            .collect();
+        assert_eq!(returns.len(), 1, "nested fun returns: {returns:?}");
+    }
+    #[test]
     fn test_ne_integer() {
         let code = r#"
         ---@alias Dir
