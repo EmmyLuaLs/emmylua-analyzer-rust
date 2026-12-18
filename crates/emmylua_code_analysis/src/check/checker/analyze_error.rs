@@ -8,8 +8,8 @@
 use std::collections::HashSet;
 
 use emmylua_parser::{
-    LuaAstNode, LuaDocFuncType, LuaDocGenericType, LuaDocMappedType, LuaDocNameType, LuaDocType,
-    LuaSyntaxKind,
+    LuaAstNode, LuaAstToken, LuaDocFuncType, LuaDocGenericType, LuaDocMappedType, LuaDocNameType,
+    LuaDocNamedReturnType, LuaDocType, LuaSyntaxKind,
 };
 use smol_str::SmolStr;
 
@@ -60,7 +60,8 @@ fn check_doc_type(
 ) {
     match doc_type {
         // Generic instance base names are handled by the Generic branch to avoid duplicate diagnostics.
-        LuaDocType::Name(name_type) if is_generic_base(name_type) => {}
+        LuaDocType::Name(name_type)
+            if is_generic_base(name_type) || is_named_return_name(name_type) => {}
         LuaDocType::Name(name_type) => {
             check_name_type(context, semantic_model, name_type, 0, file_generics);
         }
@@ -76,6 +77,21 @@ fn is_generic_base(name_type: &LuaDocNameType) -> bool {
         .syntax()
         .parent()
         .is_some_and(|parent| parent.kind() == LuaSyntaxKind::TypeGeneric.into())
+}
+
+/// The first type-like child of `fun(): name: T` is the return value name, not a type reference.
+fn is_named_return_name(name_type: &LuaDocNameType) -> bool {
+    let Some(parent) = name_type
+        .syntax()
+        .parent()
+        .and_then(LuaDocNamedReturnType::cast)
+    else {
+        return false;
+    };
+    parent
+        .get_name_and_type()
+        .0
+        .is_some_and(|token| token.get_range() == name_type.get_range())
 }
 
 fn check_name_type(
@@ -213,12 +229,18 @@ fn in_mapped_type(name_type: &LuaDocNameType) -> bool {
 
 fn in_func_generic_scope(name_type: &LuaDocNameType, name: &str) -> bool {
     for ancestor in name_type.syntax().ancestors() {
-        if let Some(func) = LuaDocFuncType::cast(ancestor) {
-            return func.get_generic_decl_list().is_some_and(|list| {
-                list.get_generic_decl()
-                    .filter_map(|decl| decl.get_name_token())
-                    .any(|token| token.get_name_text() == name)
-            });
+        let Some(func) = LuaDocFuncType::cast(ancestor) else {
+            continue;
+        };
+        let Some(list) = func.get_generic_decl_list() else {
+            continue;
+        };
+        if list
+            .get_generic_decl()
+            .filter_map(|decl| decl.get_name_token())
+            .any(|token| token.get_name_text() == name)
+        {
+            return true;
         }
     }
     false

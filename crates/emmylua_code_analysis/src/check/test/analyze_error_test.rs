@@ -100,6 +100,65 @@ fn test_func_local_generic_ok() {
     assert_eq!(count_by_code(&diags, DiagnosticCode::TypeNotFound), 0);
 }
 
+/// Nested `fun(...)` inherits enclosing `fun<T>` generics; a comma-return inside
+/// nested `fun` must not swallow the following outer parameter.
+#[test]
+fn test_nested_func_generic_field_ok() {
+    let diags = check_source(
+        r#"
+        ---@class mod
+        ---@field make fun<T>(f: fun(x: T): T, x: T): T
+        ---@field id fun(): integer
+
+        local m = {}
+        ---@cast m mod
+        return m
+        "#,
+    );
+    assert_eq!(
+        count_by_code(&diags, DiagnosticCode::TypeNotFound),
+        0,
+        "diagnostics: {:?}",
+        diags
+    );
+}
+
+/// Variadic nested function params in a generic field (Tarantool `fiber.lua` shape).
+#[test]
+fn test_nested_variadic_func_generic_field_ok() {
+    let diags = check_source(
+        r#"
+        ---@class fiber_object
+        ---@class fiber
+        ---@field create fun<T>(func: fun(...: T...), ...: T...): fiber_object
+        ---@field new fun<T>(func: fun(...: T...), ...: T...): fiber_object
+        "#,
+    );
+    assert_eq!(
+        count_by_code(&diags, DiagnosticCode::TypeNotFound),
+        0,
+        "diagnostics: {:?}",
+        diags
+    );
+}
+
+/// A named return value (`fun(): name: integer`) is not a type reference.
+#[test]
+fn test_named_return_name_not_type() {
+    let diags = check_source(
+        r#"
+        ---@type fun(): value: integer
+        local fn
+        "#,
+    );
+    assert_eq!(
+        count_by_code(&diags, DiagnosticCode::TypeNotFound),
+        0,
+        "diagnostics: {:?}",
+        diags
+    );
+}
+
 /// `@field` without an `@class` context → AnnotationUsageError.
 #[test]
 fn test_field_without_class() {
