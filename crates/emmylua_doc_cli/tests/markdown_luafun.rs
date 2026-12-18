@@ -65,6 +65,23 @@ end
 return demo
 "#;
 
+const FIELD_OVERRIDE_SOURCE: &str = r#"---@class base
+local base = {}
+
+---Send data.
+---@param octets string what is to be sent.
+---@param flags? string[]|string additional flags.
+---@return number|nil
+function base:send(octets, flags) end
+
+---@class derived: base
+---@field send fun(self: derived, data: string): number Derived send.
+
+---@type derived
+local m = {}
+return m
+"#;
+
 const TYPE_SOURCE: &str = r#"--- An iterator over a sequence.
 ---@class Iter
 local Iter = {}
@@ -200,6 +217,32 @@ fn markdown_field_function_falls_back_to_declaration() {
     assert!(
         md.contains("- (*number*) - the sum"),
         "missing return description from the same-named declaration:\n{md}"
+    );
+}
+
+#[test]
+fn markdown_field_override_keeps_its_own_signature() {
+    let md = common::generate_type_markdown(
+        "markdown_luafun_field_override",
+        FIELD_OVERRIDE_SOURCE,
+        "derived",
+    );
+
+    assert!(
+        md.contains("data"),
+        "missing the field's own parameter:\n{md}"
+    );
+    assert!(
+        !md.contains("octets"),
+        "parent parameter leaked into the overriding field:\n{md}"
+    );
+    assert!(
+        !md.contains("flags"),
+        "parent parameter leaked into the overriding field:\n{md}"
+    );
+    assert!(
+        !md.contains("nil | number") && !md.contains("number | nil"),
+        "parent return type leaked into the overriding field:\n{md}"
     );
 }
 
