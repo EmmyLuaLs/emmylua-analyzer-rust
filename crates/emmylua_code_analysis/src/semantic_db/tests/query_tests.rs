@@ -2144,7 +2144,6 @@ fn test_signature_doc_return_overload_named() {
 }
 
 #[test]
-#[test]
 fn test_signature_doc_raises() {
     let mut db = setup();
     let fid = set_test_file(
