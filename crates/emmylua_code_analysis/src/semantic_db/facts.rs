@@ -1102,6 +1102,7 @@ impl FactsBuilder {
 
         // Post-processing 3: module export from top-level return (needs decls fully collected).
         self.collect_module_export(chunk);
+        self.collect_export_module_version_conds();
 
         // Post-processing 4: index `setmetatable(table, meta)` calls once.
         self.collect_setmetatable_calls(chunk);
@@ -1362,6 +1363,42 @@ impl FactsBuilder {
         facts
     }
 
+    fn extend_module_version_conds(
+        &mut self,
+        conditions: impl IntoIterator<Item = LuaVersionCondition>,
+    ) {
+        for condition in conditions {
+            if !self.module_version_conds.contains(&condition) {
+                self.module_version_conds.push(condition);
+            }
+        }
+    }
+
+    /// Version tags on the module export's declaration (`local M = {}` ... `return M`)
+    /// describe the module as a whole, unlike tags on exported members.
+    fn collect_export_module_version_conds(&mut self) {
+        let decl_id = match &self.module_export {
+            ModuleExport::Decl { decl, .. } => decl.clone(),
+            _ => return,
+        };
+        let Some(owner_syntax) = self
+            .decls
+            .iter()
+            .find(|decl| decl.id == decl_id)
+            .and_then(|decl| decl.owner_syntax)
+        else {
+            return;
+        };
+        let Some(versions) = self
+            .signature_doc_map
+            .get(&owner_syntax)
+            .map(|docs| docs.versions.clone())
+        else {
+            return;
+        };
+        self.extend_module_version_conds(versions);
+    }
+
     fn collect_doc_comment(&mut self, comment: &LuaComment, text: &str) {
         let owner = comment.get_owner();
         let owner_syntax = owner.as_ref().map(|owner| owner.get_syntax_id());
@@ -1369,6 +1406,7 @@ impl FactsBuilder {
             self.doc_comment_owners.insert(owner_syntax);
         }
         let tags: Vec<LuaDocTag> = comment.get_doc_tags().collect();
+        let is_meta_comment = tags.iter().any(|tag| matches!(tag, LuaDocTag::Meta(_)));
         // `---@deprecated` ownership (mirrors old `analyze_deprecated` tag-position semantics):
         // 1) if the next tag is `@field` → only mark that field;
         // 2) otherwise → mark the type (`@class`/`@alias`/`@enum`) + statement owner (decl/member/signature).
@@ -1701,20 +1739,29 @@ impl FactsBuilder {
                     }
                 }
                 LuaDocTag::Version(version_tag) => {
-                    // `---@version 5.1, > 5.2`: both module-level version conditions;
-                    // when there is an owner, also attach to the signature so members can be filtered by version.
-                    self.module_version_conds.extend(
-                        version_tag
-                            .get_version_list()
-                            .filter_map(|version| version.get_version_condition()),
-                    );
+                    let conditions: Vec<LuaVersionCondition> = version_tag
+                        .get_version_list()
+                        .filter_map(|version| version.get_version_condition())
+                        .collect();
+                    if conditions.is_empty() {
+                        continue;
+                    }
+                    // A comment block with `---@meta` marks the file as a module,
+                    // and a tag on the top-level return or on the exported
+                    // declaration describes the module itself. Tags on ordinary
+                    // declarations/members are declaration-level only.
+                    let is_top_level_return =
+                        matches!(owner.as_ref(), Some(LuaAst::LuaReturnStat(_)))
+                            && comment
+                                .ancestors::<LuaBlock>()
+                                .next()
+                                .is_some_and(|block| block.get_parent::<LuaChunk>().is_some());
+                    if is_meta_comment || is_top_level_return {
+                        self.extend_module_version_conds(conditions.iter().cloned());
+                    }
                     if let Some(owner_syntax) = owner_syntax {
                         let entry = self.signature_doc_map.entry(owner_syntax).or_default();
-                        entry.versions.extend(
-                            version_tag
-                                .get_version_list()
-                                .filter_map(|version| version.get_version_condition()),
-                        );
+                        entry.versions.extend(conditions);
                     }
                 }
                 _ => {}
