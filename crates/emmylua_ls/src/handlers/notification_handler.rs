@@ -1,3 +1,4 @@
+use crate::util;
 use std::error::Error;
 
 use log::warn;
@@ -80,12 +81,12 @@ pub async fn on_notification_handler(
             let snapshot = server_context.snapshot();
             tokio::spawn(async move {
                 if let Err(payload) =
-                    crate::util::catch_unwind(on_did_change_configuration(snapshot, params)).await
+                    util::catch_unwind(on_did_change_configuration(snapshot, params)).await
                 {
                     log::error!(
                         "notification {} panicked: {}",
                         DidChangeConfiguration::METHOD,
-                        crate::util::describe_panic(payload.as_ref())
+                        util::describe_panic(payload.as_ref())
                     );
                 }
             });
