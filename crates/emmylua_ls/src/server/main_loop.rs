@@ -21,8 +21,20 @@ pub(super) async fn main_loop(
 
     // Start initialization process
     let server_context_snapshot = server.server_context.snapshot();
+    let recovery = server_context_snapshot.clone();
     tokio::spawn(async move {
-        initialized_handler(server_context_snapshot, params, cmd_args).await;
+        if let Err(payload) = crate::util::catch_unwind(initialized_handler(
+            server_context_snapshot,
+            params,
+            cmd_args,
+        ))
+        .await
+        {
+            let detail = crate::util::describe_panic(payload.as_ref());
+            log::error!("initialization handler panicked: {detail}");
+            recovery.analysis().mark_poisoned();
+            recovery.report_fatal(format!("initialization handler panicked: {detail}"));
+        }
         let _ = init_tx.send(());
     });
 

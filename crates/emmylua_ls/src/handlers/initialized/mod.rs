@@ -67,6 +67,10 @@ pub async fn initialized_handler(
 
     let emmyrc = load_emmy_config(config_root, client_config.clone());
 
+    // Remember the arguments needed to rebuild the standard library if the
+    // analysis database has to be recovered after a panic.
+    context.set_recovery_settings(cmd_args.resources_path.0.clone(), cmd_args.load_stdlib.0);
+
     // init std lib
     init_std_lib(context.analysis(), &cmd_args, emmyrc.clone()).await;
 
