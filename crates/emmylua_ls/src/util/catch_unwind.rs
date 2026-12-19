@@ -34,6 +34,8 @@ impl<F: Future> Future for CatchUnwind<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: structural projection; F is never moved after pinning.
         let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `this.0` is structurally pinned with the outer future and
+        // is never moved out before the future is dropped.
         let future = unsafe { Pin::new_unchecked(&mut this.0) };
         match std_catch_unwind(AssertUnwindSafe(move || future.poll(cx))) {
             Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),

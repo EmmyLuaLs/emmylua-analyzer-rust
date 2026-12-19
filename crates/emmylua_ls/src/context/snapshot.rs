@@ -1,16 +1,20 @@
+use lsp_server::RequestId;
+use lsp_types::{MessageType, ShowMessageParams};
+use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::context::{UpdateEvent, lsp_features::LspFeatures};
 
 use super::{
     AnalysisState, RequestManager, client::ClientProxy, diagnostic_service::DiagnosticService,
-    status_bar::StatusBar, workspace_manager::WorkspaceManager,
+    recovery::RecoverySettings, status_bar::StatusBar, workspace_manager::WorkspaceManager,
 };
 
 #[derive(Clone)]
 pub struct ServerContextSnapshot {
-    inner: Arc<ServerContextInner>,
+    pub(super) inner: Arc<ServerContextInner>,
 }
 
 impl ServerContextSnapshot {
@@ -49,6 +53,30 @@ impl ServerContextSnapshot {
     pub fn update_tx(&self) -> &tokio::sync::mpsc::UnboundedSender<UpdateEvent> {
         &self.inner.update_tx
     }
+
+    /// Records the arguments needed to reload the standard library when the
+    /// analysis has to be rebuilt from disk after a panic.
+    pub(crate) fn set_recovery_settings(&self, resources_path: Option<String>, load_stdlib: bool) {
+        let mut settings = self
+            .inner
+            .recovery_settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        settings.resources_path = resources_path;
+        settings.load_stdlib = load_stdlib;
+    }
+
+    /// Reports an unrecoverable error: the client sees a window/showMessage
+    /// error and the server main loop exits with this message.
+    pub(crate) fn report_fatal(&self, message: impl Into<String>) {
+        let message = message.into();
+        log::error!("fatal: {message}");
+        self.client().show_message(ShowMessageParams {
+            typ: MessageType::ERROR,
+            message: message.clone(),
+        });
+        let _ = self.inner.fatal_tx.send_replace(Some(message));
+    }
 }
 
 pub struct ServerContextInner {
@@ -60,4 +88,8 @@ pub struct ServerContextInner {
     pub lsp_features: Arc<LspFeatures>,
     pub request_manager: Arc<RequestManager>,
     pub update_tx: tokio::sync::mpsc::UnboundedSender<UpdateEvent>,
+    pub cancellations: Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
+    pub recovery_lock: Arc<Mutex<()>>,
+    pub recovery_settings: Arc<std::sync::Mutex<RecoverySettings>>,
+    pub fatal_tx: watch::Sender<Option<String>>,
 }

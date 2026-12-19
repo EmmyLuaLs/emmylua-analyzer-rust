@@ -35,6 +35,10 @@ impl LspServer {
     pub(super) async fn run(mut self) -> Result<(), Box<dyn Error + Sync + Send>> {
         // First, wait for initialization to complete while handling allowed messages
         self.wait_for_initialization().await?;
+        if let Some(error) = self.server_context.fatal_error() {
+            self.server_context.close().await;
+            return Err(Box::new(super::ExitError(error)));
+        }
 
         // Process all pending messages after initialization
         if self
@@ -46,24 +50,46 @@ impl LspServer {
             return Ok(()); // Shutdown requested during pending message processing
         }
 
+        let mut fatal = self.server_context.fatal_receiver();
+
         // Now focus on normal message processing
-        while let Some(msg) = self.connection.recv().await {
-            if self
-                .processor
-                .process_message(msg, &mut self.connection, &mut self.server_context)
-                .await?
-            {
-                break; // Shutdown requested
+        loop {
+            if let Some(error) = self.server_context.fatal_error() {
+                log::error!("fatal error detected; stopping server loop: {error}");
+                break;
+            }
+            tokio::select! {
+                msg = self.connection.recv() => {
+                    let Some(msg) = msg else { break };
+                    if self
+                        .processor
+                        .process_message(msg, &mut self.connection, &mut self.server_context)
+                        .await?
+                    {
+                        break; // Shutdown requested
+                    }
+                }
+                changed = fatal.changed() => {
+                    if changed.is_err() || fatal.borrow().is_some() {
+                        break;
+                    }
+                }
             }
         }
 
         self.server_context.close().await;
+        if let Some(error) = self.server_context.fatal_error() {
+            return Err(Box::new(super::ExitError(error)));
+        }
         Ok(())
     }
 
     /// Wait for initialization to complete while handling initialization-allowed messages
     async fn wait_for_initialization(&mut self) -> Result<(), Box<dyn Error + Sync + Send>> {
         loop {
+            if let Some(error) = self.server_context.fatal_error() {
+                return Err(Box::new(super::ExitError(error)));
+            }
             // Check if initialization is complete
             if self.processor.check_initialization_complete()? {
                 break; // Initialization completed

@@ -151,6 +151,9 @@ pub async fn process_did_change_text_document(
         return None;
     }
 
+    #[cfg(test)]
+    crate::context::test_hooks::maybe_panic_update(&uri);
+
     // Update file and get settings
     let (file_id, interval) = context
         .analysis()
