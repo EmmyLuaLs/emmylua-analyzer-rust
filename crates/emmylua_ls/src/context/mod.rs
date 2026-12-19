@@ -1,3 +1,4 @@
+use crate::util;
 mod analysis_state;
 mod client;
 mod client_id;
@@ -119,7 +120,7 @@ impl ServerContext {
                     log::error!(
                         "request {:?} panicked: {}",
                         req_id,
-                        crate::util::describe_panic(payload.as_ref())
+                        util::describe_panic(payload.as_ref())
                     );
                     Response::new_err(
                         req_id.clone(),

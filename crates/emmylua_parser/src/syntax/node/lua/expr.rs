@@ -1,3 +1,4 @@
+use crate::LuaSyntaxElement;
 use crate::{
     LuaAstToken, LuaComment, LuaDocTagCallGeneric, LuaDocTypeList, LuaIndexToken, LuaKind,
     LuaLiteralToken, LuaSyntaxNode, LuaTokenKind,
@@ -316,7 +317,7 @@ impl LuaIndexExpr {
 
     pub fn get_index_key(&self) -> Option<LuaIndexKey> {
         let index_token = self.get_index_token()?;
-        let next = next_non_trivia_sibling(&crate::LuaSyntaxElement::Token(
+        let next = next_non_trivia_sibling(&LuaSyntaxElement::Token(
             index_token.syntax().clone(),
         ))?;
         index_key_from_element(next)
@@ -328,7 +329,7 @@ impl LuaIndexExpr {
     /// indexes (`t[x]`) do not have a name token and return `None`.
     pub fn get_index_name_token(&self) -> Option<LuaNameToken> {
         let index_token = self.get_index_token()?;
-        let next = next_non_trivia_sibling(&crate::LuaSyntaxElement::Token(
+        let next = next_non_trivia_sibling(&LuaSyntaxElement::Token(
             index_token.syntax().clone(),
         ))?;
         LuaNameToken::cast(next.into_token()?)
