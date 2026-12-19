@@ -1,8 +1,9 @@
+use crate::SourceRange;
 use crate::{
     LuaFeatures, SpecialFunction,
     grammar::{ParseFailReason, ParseResult, lua::is_statement_start_token},
     kind::{BinaryOperator, LuaOpKind, LuaSyntaxKind, LuaTokenKind, UNARY_PRIORITY, UnaryOperator},
-    parser::{LuaParser, MarkerEventContainer},
+    parser::{LuaParser, Marker, MarkerEventContainer, budget::MAX_RIGHT_ASSOC_CHAIN_DEPTH},
     parser_error::LuaParseError,
 };
 
@@ -13,33 +14,30 @@ pub fn parse_expr(p: &mut LuaParser) -> ParseResult {
 }
 
 fn parse_sub_expr(p: &mut LuaParser, limit: i32) -> ParseResult {
-    let uop = LuaOpKind::to_unary_operator(p.current_token());
-    let mut cm = if uop != UnaryOperator::OpNop {
-        let m = p.mark(LuaSyntaxKind::UnaryExpr);
-        let op_range = p.current_token_range();
-        let op_token = p.current_token();
-        p.bump();
-        match parse_sub_expr(p, UNARY_PRIORITY) {
-            Ok(_) => {}
-            Err(_) => {
-                p.push_error(LuaParseError::syntax_error_from(
-                    &t!(
-                        "unary operator '%{op}' is not followed by an expression",
-                        op = op_token
-                    ),
-                    op_range,
-                ));
-            }
-        };
-        m.complete(p)
-    } else {
-        parse_simple_expr(p)?
-    };
+    if !p.try_enter_recursion() {
+        p.report_recursion_limit();
+        return Err(ParseFailReason::RecursionLimit);
+    }
+    let result = parse_sub_expr_impl(p, limit);
+    p.leave_recursion();
+    result
+}
+
+fn parse_sub_expr_impl(p: &mut LuaParser, limit: i32) -> ParseResult {
+    let mut cm = parse_prefix_expr(p)?;
 
     const TERNARY_LEFT: i32 = 1;
 
+    // Right-associative chains (`..`, `^`) used to recurse once per operator,
+    // so a long chain overflowed the thread stack. Keep their open binary
+    // markers on an explicit stack instead: `cur_limit` is the precedence
+    // limit that the recursive Pratt parser would have used for the current
+    // right-hand side.
+    let mut cur_limit = limit;
+    let mut pending: Vec<PendingBinary> = Vec::new();
+
     loop {
-        if p.current_token() == LuaTokenKind::TkTernary && TERNARY_LEFT > limit {
+        if p.current_token() == LuaTokenKind::TkTernary && TERNARY_LEFT > cur_limit {
             let m = cm.precede(p, LuaSyntaxKind::TernaryExpr);
             p.bump(); // consume '?'
             p.enter_ternary();
@@ -76,14 +74,53 @@ fn parse_sub_expr(p: &mut LuaParser, limit: i32) -> ParseResult {
         }
 
         let bop = LuaOpKind::to_binary_operator(p.current_token());
-        if bop == BinaryOperator::OpNop || bop.get_priority().left <= limit {
-            break;
+        if bop == BinaryOperator::OpNop || bop.get_priority().left <= cur_limit {
+            if let Some(frame) = pending.pop() {
+                cm = frame.marker.complete(p);
+                cur_limit = frame.saved_limit;
+                continue;
+            }
+            return Ok(cm);
         }
+        let priority = bop.get_priority();
         let op_range = p.current_token_range();
         let op_token = p.current_token();
         let m = cm.precede(p, LuaSyntaxKind::BinaryExpr);
         p.bump();
-        match parse_sub_expr(p, bop.get_priority().right) {
+
+        if priority.right < priority.left {
+            if pending.len() >= MAX_RIGHT_ASSOC_CHAIN_DEPTH {
+                // Bounded tree depth: report a recoverable error, consume one
+                // token and close every open marker so the mark level stays
+                // balanced.
+                p.report_recursion_limit();
+                m.complete(p);
+                for frame in pending.drain(..).rev() {
+                    frame.marker.complete(p);
+                }
+                return Err(ParseFailReason::RecursionLimit);
+            }
+            pending.push(PendingBinary {
+                marker: m,
+                op_token,
+                op_range,
+                saved_limit: cur_limit,
+            });
+            cur_limit = priority.right;
+            cm = match parse_prefix_expr(p) {
+                Ok(cm) => cm,
+                Err(err) => {
+                    while let Some(frame) = pending.pop() {
+                        frame.report_unexpected_end(p);
+                        frame.marker.complete(p);
+                    }
+                    return Err(err);
+                }
+            };
+            continue;
+        }
+
+        match parse_sub_expr(p, priority.right) {
             Ok(_) => {}
             Err(err) => {
                 p.push_error(LuaParseError::syntax_error_from(
@@ -94,14 +131,60 @@ fn parse_sub_expr(p: &mut LuaParser, limit: i32) -> ParseResult {
                     op_range,
                 ));
                 m.complete(p);
+                while let Some(frame) = pending.pop() {
+                    frame.report_unexpected_end(p);
+                    frame.marker.complete(p);
+                }
                 return Err(err);
             }
         }
 
         cm = m.complete(p);
     }
+}
 
-    Ok(cm)
+struct PendingBinary {
+    marker: Marker,
+    op_token: LuaTokenKind,
+    op_range: SourceRange,
+    saved_limit: i32,
+}
+
+impl PendingBinary {
+    fn report_unexpected_end(&self, p: &mut LuaParser) {
+        p.push_error(LuaParseError::syntax_error_from(
+            &t!(
+                "binary operator '%{op}' is not followed by an expression",
+                op = self.op_token
+            ),
+            self.op_range,
+        ));
+    }
+}
+
+fn parse_prefix_expr(p: &mut LuaParser) -> ParseResult {
+    let uop = LuaOpKind::to_unary_operator(p.current_token());
+    if uop != UnaryOperator::OpNop {
+        let m = p.mark(LuaSyntaxKind::UnaryExpr);
+        let op_range = p.current_token_range();
+        let op_token = p.current_token();
+        p.bump();
+        match parse_sub_expr(p, UNARY_PRIORITY) {
+            Ok(_) => {}
+            Err(_) => {
+                p.push_error(LuaParseError::syntax_error_from(
+                    &t!(
+                        "unary operator '%{op}' is not followed by an expression",
+                        op = op_token
+                    ),
+                    op_range,
+                ));
+            }
+        };
+        Ok(m.complete(p))
+    } else {
+        parse_simple_expr(p)
+    }
 }
 
 pub fn parse_simple_expr(p: &mut LuaParser) -> ParseResult {

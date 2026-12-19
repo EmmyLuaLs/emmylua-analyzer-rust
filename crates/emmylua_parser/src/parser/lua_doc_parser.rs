@@ -298,6 +298,31 @@ impl<'b> LuaDocParser<'_, 'b> {
         self.state = state;
     }
 
+    /// Reserves one nested parser frame; see
+    /// [`LuaParser::try_enter_recursion`].
+    pub(crate) fn try_enter_recursion(&mut self) -> bool {
+        self.lua_parser.try_enter_recursion()
+    }
+
+    /// Releases a frame reserved by [`Self::try_enter_recursion`].
+    pub(crate) fn leave_recursion(&mut self) {
+        self.lua_parser.leave_recursion();
+    }
+
+    /// Builds the error for an exhausted recursion budget and consumes the
+    /// current token, when present, so doc parser recovery always makes
+    /// progress. The returned error is pushed by the doc tag recovery point.
+    pub(crate) fn report_recursion_limit(&mut self) -> LuaParseError {
+        let error = LuaParseError::doc_error_from(
+            &t!("doc type nesting is too deep"),
+            self.current_token_range(),
+        );
+        if self.current_token != LuaTokenKind::TkEof {
+            self.bump();
+        }
+        error
+    }
+
     pub fn set_current_token_kind(&mut self, kind: LuaTokenKind) {
         self.current_token = kind;
     }

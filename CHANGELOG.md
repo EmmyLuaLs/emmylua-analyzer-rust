@@ -13,10 +13,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Performance**: Avoid rebuilding large inferred unions during analysis.
+- **Parser API**: `LuaKind::from_raw` was removed in favour of the validated `LuaKind::try_from_raw` / `TryFrom<u16>` (also available for `LuaSyntaxKind` and `LuaTokenKind`); raw encodings are unchanged. `LuaSyntaxId` deserialization now reports invalid kinds and reversed ranges as an error instead of invoking undefined behaviour or panicking.
+- **Parser API**: `LuaIndexExpr::get_index_name_token` now skips trivia and returns a validated `LuaNameToken`.
+- **Parser**: Right-associative operator chains are parsed iteratively instead of recursively; `LuaAstPtr` derives `Send`/`Sync` automatically instead of using `unsafe impl`s.
 
 ### Fixed
 
 - Merge dotted and nested configuration settings consistently across project and editor layers, preserving exclusions from both.
+- **Parser safety**: Index and table-field key accessors skip whitespace, newlines and comments in both parsed-node and raw-token form, and no longer panic on malformed or trivia-shaped input.
+- **Parser robustness**: Added a fixed recursion budget for expressions, blocks and EmmyLua doc types, plus a right-associative chain depth budget. Deeply nested malformed input now returns a recoverable parse error instead of overflowing small thread stacks.
+- **Flow analysis**: Bounded recursive branch-merge expansion so long chains of correlated return-overload guards no longer overflow the default test stack while keeping the existing memoization.
+- **Config**: Tilde expansion only accepts `~`, `~/...` and `~\...`; invalid or non-ASCII paths starting with `~` no longer panic.
+- **Language server**: Request and notification handler panics are logged with the request id or notification method before returning the JSON-RPC internal error.
 - **Flow analysis**: Handle array length guards that compare against smaller lengths.
 - **Member id description**: Fixed an issue with member id description rendering.
 - **emmylua_doc_cli**: Render Markdown tables in HTML documentation descriptions.

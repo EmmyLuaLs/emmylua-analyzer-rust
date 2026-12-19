@@ -3,8 +3,7 @@ use emmylua_code_analysis::{
 };
 use emmylua_parser::{
     LuaAst, LuaAstNode, LuaAstToken, LuaCallExpr, LuaCommentOwner, LuaDocTag, LuaExpr, LuaFuncStat,
-    LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalName, LuaNameToken, LuaTableField,
-    LuaVarExpr,
+    LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalName, LuaTableField, LuaVarExpr,
 };
 use lsp_types::{InlayHint, InlayHintKind, InlayHintLabel, InlayHintLabelPart, Location, Range};
 
@@ -136,10 +135,7 @@ fn is_override_func_stat(
     let Some(name_token) = index_expr.get_index_name_token() else {
         return false;
     };
-    let Some(method_name_token) = LuaNameToken::cast(name_token.clone()) else {
-        return false;
-    };
-    let method_name = method_name_token.get_name_text().to_string();
+    let method_name = name_token.get_name_text().to_string();
     model.base_type_defs(&type_id).iter().any(|super_def| {
         model
             .members_of_owner(&super_def.id)
@@ -210,7 +206,8 @@ fn build_func_stat_override_hint(
         LuaType::Ref(id) | LuaType::Def(id) => id,
         _ => return None,
     };
-    let method_name = LuaNameToken::cast(index_expr.get_index_name_token()?.clone())?
+    let method_name = index_expr
+        .get_index_name_token()?
         .get_name_text()
         .to_string();
     let mut has_super_member = false;
@@ -260,7 +257,7 @@ fn build_index_expr_hint(
     index_expr: &LuaIndexExpr,
 ) -> Option<()> {
     let index_key = index_expr.get_index_key()?;
-    if !matches!(index_key, LuaIndexKey::Integer(_)) {
+    if !matches!(&index_key, LuaIndexKey::Integer(_)) {
         return None;
     }
     let resolved = model.resolve_member(index_expr)?;
@@ -292,8 +289,9 @@ fn build_index_expr_hint(
             Some(s.get_value().to_string())
         })?;
 
-    let index_token = index_expr.get_index_name_token()?;
-    let pos = document.to_lsp_position(index_token.text_range().end())?;
+    // Bracketed integer indexes have no name token; place the hint at the end
+    // of the key token itself.
+    let pos = document.to_lsp_position(index_key.get_range()?.end())?;
     let location = document.get_uri().map(|uri| Location {
         uri,
         range: Range::new(pos, pos),

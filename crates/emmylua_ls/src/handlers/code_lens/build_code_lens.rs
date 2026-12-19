@@ -79,7 +79,7 @@ fn add_func_stat_code_lens(
             let semantic_id = model.find_decl(index_expr.syntax().clone().into())?;
             let data = CodeLensData::Member(SemanticIdData::from_semantic_id(&semantic_id));
             let index_name_token = index_expr.get_index_name_token()?;
-            let range = document.to_lsp_range(index_name_token.text_range())?;
+            let range = document.to_lsp_range(index_name_token.get_range())?;
             result.push(CodeLens {
                 range,
                 command: None,

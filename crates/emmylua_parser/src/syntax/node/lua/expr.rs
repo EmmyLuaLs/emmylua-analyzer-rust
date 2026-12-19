@@ -1,15 +1,16 @@
 use crate::{
     LuaAstToken, LuaComment, LuaDocTagCallGeneric, LuaDocTypeList, LuaIndexToken, LuaKind,
-    LuaLiteralToken, LuaSyntaxNode, LuaSyntaxToken, LuaTokenKind,
+    LuaLiteralToken, LuaSyntaxNode, LuaTokenKind,
     kind::LuaSyntaxKind,
     syntax::{
         node::{LuaBinaryOpToken, LuaNameToken, LuaUnaryOpToken},
-        traits::{LuaAstChildren, LuaAstNode, LuaCommentOwner},
+        traits::{LuaAstChildren, LuaAstNode, LuaCommentOwner, next_non_trivia_sibling},
     },
 };
 
 use super::{
-    LuaBlock, LuaCallArgList, LuaIndexKey, LuaParamList, LuaTableField, path_trait::PathTrait,
+    LuaBlock, LuaCallArgList, LuaIndexKey, LuaParamList, LuaTableField, index_key_from_element,
+    path_trait::PathTrait,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -314,60 +315,23 @@ impl LuaIndexExpr {
     }
 
     pub fn get_index_key(&self) -> Option<LuaIndexKey> {
-        let mut meet_left_bracket = false;
-        for child in self.syntax.children_with_tokens() {
-            if meet_left_bracket {
-                match child {
-                    rowan::NodeOrToken::Node(node) => {
-                        if LuaLiteralExpr::can_cast(node.kind().into()) {
-                            let literal_expr = LuaLiteralExpr::cast(node.clone()).unwrap();
-                            if let Some(literal_token) = literal_expr.get_literal() {
-                                match literal_token {
-                                    LuaLiteralToken::String(token) => {
-                                        return Some(LuaIndexKey::String(token.clone()));
-                                    }
-                                    LuaLiteralToken::Number(token) => {
-                                        return Some(LuaIndexKey::Integer(token.clone()));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-
-                        return Some(LuaIndexKey::Expr(LuaExpr::cast(node).unwrap()));
-                    }
-                    _ => {
-                        if let Some(token) = child.as_token()
-                            && matches!(
-                                token.kind().to_token(),
-                                LuaTokenKind::TkWhitespace
-                                    | LuaTokenKind::TkEndOfLine
-                                    | LuaTokenKind::TkShortComment
-                                    | LuaTokenKind::TkLongComment
-                            )
-                        {
-                            continue;
-                        }
-                        return None;
-                    }
-                }
-            } else if let Some(token) = child.as_token() {
-                if token.kind() == LuaTokenKind::TkLeftBracket.into() {
-                    meet_left_bracket = true;
-                } else if token.kind() == LuaTokenKind::TkName.into() {
-                    return Some(LuaIndexKey::Name(
-                        LuaNameToken::cast(token.clone()).unwrap(),
-                    ));
-                }
-            }
-        }
-
-        None
+        let index_token = self.get_index_token()?;
+        let next = next_non_trivia_sibling(&crate::LuaSyntaxElement::Token(
+            index_token.syntax().clone(),
+        ))?;
+        index_key_from_element(next)
     }
 
-    pub fn get_index_name_token(&self) -> Option<LuaSyntaxToken> {
+    /// Returns the name token of a named index (`t.x`, `t:x`, `t?.x`).
+    ///
+    /// Trivia between the index operator and the name is skipped. Bracketed
+    /// indexes (`t[x]`) do not have a name token and return `None`.
+    pub fn get_index_name_token(&self) -> Option<LuaNameToken> {
         let index_token = self.get_index_token()?;
-        index_token.syntax().next_token()
+        let next = next_non_trivia_sibling(&crate::LuaSyntaxElement::Token(
+            index_token.syntax().clone(),
+        ))?;
+        LuaNameToken::cast(next.into_token()?)
     }
 
     pub fn get_name_token(&self) -> Option<LuaNameToken> {

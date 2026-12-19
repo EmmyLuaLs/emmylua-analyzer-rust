@@ -671,6 +671,7 @@ dependencies = [
  "rowan",
  "rust-i18n",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

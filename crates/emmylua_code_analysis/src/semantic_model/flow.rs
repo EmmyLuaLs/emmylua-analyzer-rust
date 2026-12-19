@@ -24,6 +24,7 @@ mod receiver;
 
 pub(crate) use metatable::metatable_type_at;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -56,6 +57,44 @@ use crate::signature::LuaSignatureId;
 use guards::{guarded_on_all_paths, literal_comparison, normalize_condition, unparenthesized};
 pub(super) use receiver::LocalTableFlow;
 use receiver::{member_type_after_receiver_assignment, receiver_assignment_keeps_value};
+
+/// Maximum nesting of branch-merge expansion while backtracking flow types.
+///
+/// `walk_decl` and `walk_member` recurse once per merge that cannot be skipped
+/// as pure. Long chains of `if` guards would otherwise consume one large stack
+/// frame per guard and overflow the default thread stack. When the budget is
+/// exhausted the walk falls back to the declaration/member base type with the
+/// narrowings collected so far instead of recursing further; the existing memo
+/// still keeps the total work polynomial.
+const MAX_FLOW_WALK_DEPTH: usize = 64;
+
+thread_local! {
+    static FLOW_WALK_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII guard for [`FLOW_WALK_DEPTH`]: every return path, including `?`,
+/// releases the reserved recursion frame.
+struct FlowWalkDepthGuard;
+
+impl FlowWalkDepthGuard {
+    fn enter() -> Option<Self> {
+        FLOW_WALK_DEPTH.with(|depth| {
+            let current = depth.get();
+            if current >= MAX_FLOW_WALK_DEPTH {
+                None
+            } else {
+                depth.set(current + 1);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for FlowWalkDepthGuard {
+    fn drop(&mut self) {
+        FLOW_WALK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 /// Backtracking mode: point queries (within a path) versus branch-merge contributions (unreachable branches do not merge).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6353,6 +6392,11 @@ fn walk_decl(
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
 ) -> Option<LuaType> {
+    let Some(_depth_guard) = FlowWalkDepthGuard::enter() else {
+        // Budget exhausted: stop expanding branches and use the base value
+        // narrowed by the guards collected on this path.
+        return decl_trace_base(model, decl, purpose, path);
+    };
     match antecedent {
         // Backtracked to the start: use the declaration type as the base and apply guards / casts collected on the path.
         None => decl_trace_base(model, decl, purpose, path),
@@ -6489,6 +6533,11 @@ fn walk_member(
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
 ) -> MemberTrace {
+    let Some(_depth_guard) = FlowWalkDepthGuard::enter() else {
+        // Budget exhausted: stop expanding branches and use the base member
+        // value narrowed by the casts/guards collected on this path.
+        return Ok(flow_member_value_type(model, member).map(|ty| finalize(model, ty, path)));
+    };
     match antecedent {
         // Backtracked to the start: use the member's declaration type as the base and apply cast widening collected on the path.
         None => Ok(flow_member_value_type(model, member).map(|ty| finalize(model, ty, path))),

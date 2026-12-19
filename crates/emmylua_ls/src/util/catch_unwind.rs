@@ -14,6 +14,19 @@ pub fn catch_unwind<F>(future: F) -> CatchUnwind<F> {
     CatchUnwind(future)
 }
 
+/// Human-readable panic payload for logs. Panic payloads are usually a
+/// `&str` or `String`, but any `Any + Send` value is accepted by
+/// `catch_unwind`.
+pub fn describe_panic(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 pub struct CatchUnwind<F>(F);
 impl<F: Future> Future for CatchUnwind<F> {
     type Output = Result<F::Output, Box<dyn Any + Send>>;
