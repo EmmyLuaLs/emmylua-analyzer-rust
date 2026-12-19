@@ -38,7 +38,13 @@ macro_rules! dispatch_notification {
                     if let Ok(params) = $notification.extract::<<$sync_notif as LspNotification>::Params>(<$sync_notif>::METHOD) {
                         let snapshot = $context.snapshot();
                         // Catch panics locally so a handler cannot kill the main loop.
-                        let _ = crate::util::catch_unwind($sync_handler(snapshot, params)).await;
+                        if let Err(payload) = crate::util::catch_unwind($sync_handler(snapshot, params)).await {
+                            log::error!(
+                                "notification {} panicked: {}",
+                                <$sync_notif>::METHOD,
+                                crate::util::describe_panic(payload.as_ref())
+                            );
+                        }
                     }
                 }
             )*
@@ -46,7 +52,13 @@ macro_rules! dispatch_notification {
                 <$async_notif>::METHOD => {
                     if let Ok(params) = $notification.extract::<<$async_notif as LspNotification>::Params>(<$async_notif>::METHOD) {
                         let snapshot = $context.snapshot();
-                        let _ = crate::util::catch_unwind($async_handler(snapshot, params)).await;
+                        if let Err(payload) = crate::util::catch_unwind($async_handler(snapshot, params)).await {
+                            log::error!(
+                                "notification {} panicked: {}",
+                                <$async_notif>::METHOD,
+                                crate::util::describe_panic(payload.as_ref())
+                            );
+                        }
                     }
                 }
             )*
@@ -67,7 +79,15 @@ pub async fn on_notification_handler(
         {
             let snapshot = server_context.snapshot();
             tokio::spawn(async move {
-                on_did_change_configuration(snapshot, params).await;
+                if let Err(payload) =
+                    crate::util::catch_unwind(on_did_change_configuration(snapshot, params)).await
+                {
+                    log::error!(
+                        "notification {} panicked: {}",
+                        DidChangeConfiguration::METHOD,
+                        crate::util::describe_panic(payload.as_ref())
+                    );
+                }
             });
         }
         return Ok(());

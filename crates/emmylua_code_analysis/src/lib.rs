@@ -290,5 +290,10 @@ impl Default for EmmyLuaAnalysis {
     }
 }
 
-unsafe impl Send for EmmyLuaAnalysis {}
-unsafe impl Sync for EmmyLuaAnalysis {}
+// Compile-time proof that the aggregate root (and everything it owns) is
+// automatically `Send + Sync`. Blanket `unsafe impl`s would hide manual
+// `Rc`/`RefCell` fields; fix the field types instead.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<EmmyLuaAnalysis>;
+};

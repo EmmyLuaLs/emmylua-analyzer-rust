@@ -115,11 +115,18 @@ impl ServerContext {
                     ErrorCode::RequestCanceled as i32,
                     "cancel".to_string(),
                 ),
-                Err(_) => Response::new_err(
-                    req_id.clone(),
-                    ErrorCode::InternalError as i32,
-                    "internal error".to_string(),
-                ),
+                Err(payload) => {
+                    log::error!(
+                        "request {:?} panicked: {}",
+                        req_id,
+                        crate::util::describe_panic(payload.as_ref())
+                    );
+                    Response::new_err(
+                        req_id.clone(),
+                        ErrorCode::InternalError as i32,
+                        "internal error".to_string(),
+                    )
+                }
             };
             client.send_response(response);
 
