@@ -41,13 +41,22 @@ impl OwnerMembers {
         true
     }
 
-    fn remove(&mut self, member_id: &SemanticId) -> bool {
-        if self.by_id.remove(member_id).is_none() {
+    /// Remove a batch of members belonging to one file from this owner bucket.
+    ///
+    /// Removing members one by one used to scan `order` and every named bucket
+    /// for each id, making a file with k members O(k²). Batch removal scans the
+    /// bucket once after the O(1) `by_id` removals.
+    fn remove_many(&mut self, member_ids: &HashSet<SemanticId>) -> bool {
+        let mut removed_any = false;
+        for member_id in member_ids {
+            removed_any |= self.by_id.remove(member_id).is_some();
+        }
+        if !removed_any {
             return false;
         }
-        self.order.retain(|id| id != member_id);
+        self.order.retain(|id| self.by_id.contains_key(id));
         for member_ids in self.by_key_ids.values_mut() {
-            member_ids.retain(|id| id != member_id);
+            member_ids.retain(|id| self.by_id.contains_key(id));
         }
         self.by_key_ids
             .retain(|_, member_ids| !member_ids.is_empty());
@@ -171,40 +180,60 @@ impl WorkspaceMemberIndex {
     }
 
     pub(crate) fn remove_file(&mut self, file_id: FileId) {
-        let mut touched_paths = HashSet::new();
+        let mut removed_by_path: HashMap<(OwnerId, Arc<[LuaMemberKey]>), HashSet<SemanticId>> =
+            HashMap::new();
         if let Some(entries) = self.by_file_paths.remove(&file_id) {
             for (key, member_id) in entries {
-                if let Some(bucket) = self
-                    .paths
-                    .get_mut(&key.root)
-                    .and_then(|paths| paths.get_mut(&key.path))
-                    && bucket.remove(&member_id)
-                {
-                    touched_paths.insert((key.root, key.path));
-                }
+                removed_by_path
+                    .entry((key.root, key.path))
+                    .or_default()
+                    .insert(member_id);
+            }
+        }
+        let mut touched_paths = HashSet::new();
+        for ((root, path), member_ids) in removed_by_path {
+            if let Some(bucket) = self
+                .paths
+                .get_mut(&root)
+                .and_then(|paths| paths.get_mut(&path))
+                && bucket.remove_many(&member_ids)
+            {
+                touched_paths.insert((root, path));
             }
         }
         self.rebuild_path_caches(touched_paths);
+
         let mut touched_raw: HashSet<SemanticId> = HashSet::new();
+        let mut removed_raw: HashMap<SemanticId, HashSet<SemanticId>> = HashMap::new();
         if let Some(keys) = self.by_file.remove(&file_id) {
             for (owner, member_id) in keys {
-                if let Some(bucket) = self.owners.get_mut(&owner)
-                    && bucket.remove(&member_id)
-                {
-                    touched_raw.insert(owner);
-                }
+                removed_raw.entry(owner).or_default().insert(member_id);
+            }
+        }
+        for (owner, member_ids) in removed_raw {
+            if let Some(bucket) = self.owners.get_mut(&owner)
+                && bucket.remove_many(&member_ids)
+            {
+                touched_raw.insert(owner);
             }
         }
         Self::rebuild_owner_caches(&mut self.owners, touched_raw);
 
         let mut touched_canonical: HashSet<OwnerId> = HashSet::new();
+        let mut removed_canonical: HashMap<OwnerId, HashSet<SemanticId>> = HashMap::new();
         if let Some(keys) = self.by_file_owner_id.remove(&file_id) {
             for (owner, member_id) in keys {
-                if let Some(bucket) = self.owners_by_id.get_mut(&owner)
-                    && bucket.remove(&member_id)
-                {
-                    touched_canonical.insert(owner);
-                }
+                removed_canonical
+                    .entry(owner)
+                    .or_default()
+                    .insert(member_id);
+            }
+        }
+        for (owner, member_ids) in removed_canonical {
+            if let Some(bucket) = self.owners_by_id.get_mut(&owner)
+                && bucket.remove_many(&member_ids)
+            {
+                touched_canonical.insert(owner);
             }
         }
         Self::rebuild_owner_caches(&mut self.owners_by_id, touched_canonical);

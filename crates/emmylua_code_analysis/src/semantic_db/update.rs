@@ -2,7 +2,8 @@
 use super::FileCache;
 use super::SemanticDatabase;
 use super::def::{
-    ChangedKeys, DependencyKey, FileDependencies, SemanticId, TypeDef, TypeScope, TypeVisibility,
+    ChangedKeys, DependencyKey, ExportKey, FileDependencies, SemanticId, TypeDef, TypeScope,
+    TypeVisibility,
 };
 use super::exports::{FileExports, build_file_exports};
 use super::flow::build_flow_tree;
@@ -183,13 +184,11 @@ pub(crate) fn rebuild_file_after_write(
 
     let deprecated_data = build_deprecated_file(db, file_id);
     let module_entry = build_module_entry(db, file_id);
+    let module_entry_changed = old_module_entry != module_entry;
     if let Some(cache) = db.files.get_mut(&file_id) {
         cache.module_entry = module_entry.clone();
         cache.deprecated = Arc::new(deprecated_data.clone());
     }
-
-    let module_name_changes =
-        module_name_changed_keys(old_module_entry.as_ref(), module_entry.as_ref());
 
     // Update export/type/member/decl/module indexes first, so the new file's
     // declarations are visible while its own references are resolved below.
@@ -223,17 +222,27 @@ pub(crate) fn rebuild_file_after_write(
         rebuild_all_module_entries(db);
     }
 
-    refresh_dependent_references(
-        db,
-        file_id,
-        old_exports.as_deref(),
-        Some(new_exports.as_ref()),
-        old_references.as_deref(),
-        Some(references.as_ref()),
-        module_name_changes,
-        metadata_changed || fallback_may_change,
-        fallback_may_change,
-    );
+    // Path/workspace/module-identity changes can affect require aliases in
+    // other files, so those rare writes keep the conservative full rebuild.
+    // Ordinary same-path edits update this file's contribution above and only
+    // re-resolve consumers that depend on its exported keys.
+    let structural_change = old_exports.is_none()
+        || old_workspace != workspace_id
+        || metadata_changed
+        || fallback_may_change
+        || module_entry_changed;
+    if structural_change {
+        rebuild_derived_caches_preserving_facts(db);
+    } else {
+        refresh_dependent_references(
+            db,
+            file_id,
+            old_exports.as_deref(),
+            Some(new_exports.as_ref()),
+            old_references.as_deref(),
+            Some(references.as_ref()),
+        );
+    }
 }
 
 pub(crate) fn rebuild_file_after_remove(
@@ -241,8 +250,8 @@ pub(crate) fn rebuild_file_after_remove(
     file_id: FileId,
     old_workspace: Option<WorkspaceId>,
     old_exports: Option<Arc<FileExports>>,
-    old_references: Option<Arc<FileReferences>>,
-    old_module_entry: Option<ModuleEntry>,
+    _old_references: Option<Arc<FileReferences>>,
+    _old_module_entry: Option<ModuleEntry>,
 ) {
     db.files.remove(&file_id);
     db.refresh_module_fallback_root();
@@ -269,19 +278,9 @@ pub(crate) fn rebuild_file_after_remove(
         rebuild_all_module_entries(db);
     }
 
-    let module_name_changes = module_name_changed_keys(old_module_entry.as_ref(), None);
-
-    refresh_dependent_references(
-        db,
-        file_id,
-        old_exports.as_deref(),
-        None,
-        old_references.as_deref(),
-        None,
-        module_name_changes,
-        false,
-        false,
-    );
+    // Removing a file can change module resolution for any require consumer;
+    // use the conservative full derived rebuild for this rare operation.
+    rebuild_derived_caches_preserving_facts(db);
 }
 
 pub(crate) fn rebuild_all_caches(db: &mut SemanticDatabase) {
@@ -483,14 +482,23 @@ fn add_file_dependencies(db: &mut SemanticDatabase, file_id: FileId, deps: &File
     }
 }
 
+fn remove_file_dependencies(db: &mut SemanticDatabase, file_id: FileId, deps: &FileDependencies) {
+    for key in deps.iter() {
+        if let Some(files) = db.dependency_index.get_mut(key) {
+            files.remove(&file_id);
+            if files.is_empty() {
+                db.dependency_index.remove(key);
+            }
+        }
+    }
+}
+
 /// Rebuild every derived export/reference cache while keeping the per-file
 /// facts and flow trees that were already built.
 ///
-/// This is the correctness-first fallback used whenever a file's export
-/// surface, module identity or dependency keys change. Only the changed
-/// file's facts/flow are rebuilt per edit; all export contributions,
-/// workspace indexes, references and dependency keys are re-derived so no
-/// consumer can keep a stale index.
+/// Used for structural writes (file add/remove, path/workspace/module-identity
+/// changes) and explicit reloads. Ordinary same-path content edits use the
+/// incremental path below.
 fn rebuild_derived_caches_preserving_facts(db: &mut SemanticDatabase) {
     let file_ids = db.file_ids();
     for &file_id in &file_ids {
@@ -533,53 +541,112 @@ fn rebuild_derived_caches_preserving_facts(db: &mut SemanticDatabase) {
     rebuild_dependency_index(db);
 }
 
-/// WP1.2 phase 1: any change to the export surface, module identity or
-/// dependency keys falls back to a full reference rebuild.
+/// Publish every canonical key that a file's export contribution exposes.
 ///
-/// The selective dependency-key refresh path is intentionally disabled until
-/// a differential checker proves its key contract complete. The per-file
-/// facts/flow rebuild of the changed file happens before this function and is
-/// kept; only derived export/reference caches are rebuilt globally.
-pub(crate) fn refresh_dependent_references(
-    db: &mut SemanticDatabase,
-    _changed_file_id: FileId,
-    _old_exports: Option<&FileExports>,
-    _new_exports: Option<&FileExports>,
-    _old_references: Option<&FileReferences>,
-    _new_references: Option<&FileReferences>,
-    _extra_changed: ChangedKeys,
-    _force_module_changed: bool,
-    _force_module_contributions: bool,
-) {
-    // WP1.2 phase 1: the selective dependency-key path is disabled. Key
-    // completeness cannot be proven yet (version conditions, overload/order
-    // changes and duplicate global names are not all represented in the
-    // export surface), so every write conservatively rebuilds all derived
-    // export/reference caches while reusing per-file facts/flow.
-    rebuild_derived_caches_preserving_facts(db);
-}
-
-/// Canonical ModuleName keys published when a file module entry changes.
-///
-/// Both the full module name and the last path segment are published: the
-/// latter is what a consumer fuzzy require dependency records.
-fn module_name_changed_keys(old: Option<&ModuleEntry>, new: Option<&ModuleEntry>) -> ChangedKeys {
-    let mut keys = ChangedKeys::default();
-    if old == new {
-        return keys;
+/// This is intentionally an over-approximation: any same-identity payload
+/// change (version conditions, overloads, declared field types, inferred
+/// return types, duplicate same-name declarations, ...) must refresh its
+/// consumers. Delta-only publication from `FileExports` cannot express all of
+/// those changes, so selective invalidation publishes the entire old and new
+/// surface instead of guessing which identities actually changed.
+fn publish_export_keys(exports: &FileExports, keys: &mut ChangedKeys) {
+    for global in &exports.globals {
+        keys.insert(DependencyKey::Global(global.name.clone()));
     }
-    let mut names: HashSet<SmolStr> = HashSet::new();
-    for entry in [old, new].into_iter().flatten() {
-        names.insert(entry.full_module_name.clone());
-        names.extend(entry.aliases.iter().cloned());
-        if entry.name != entry.full_module_name {
-            names.insert(entry.name.clone());
+    for def in &exports.types {
+        let ExportKey::Type(scope, full_name) = def.export_key() else {
+            continue;
+        };
+        keys.insert(DependencyKey::Type(scope, full_name.clone()));
+        keys.insert(DependencyKey::RuntimeValue(full_name.clone()));
+        keys.insert(DependencyKey::RuntimeValue(def.name.clone()));
+        if !matches!(scope, TypeScope::File(_)) {
+            keys.insert(DependencyKey::TypeName(full_name.clone()));
+            if def.name != full_name {
+                keys.insert(DependencyKey::TypeName(def.name.clone()));
+            }
+            if let Some((_, bare)) = full_name.rsplit_once('.') {
+                keys.insert(DependencyKey::TypeName(SmolStr::new(bare)));
+            }
         }
     }
-    for name in names {
-        keys.insert(DependencyKey::ModuleName(name));
+    for (name, _) in &exports.runtime_values {
+        keys.insert(DependencyKey::RuntimeValue(name.clone()));
+        keys.insert(DependencyKey::Global(name.clone()));
     }
-    keys
+    for member in &exports.members {
+        keys.insert(DependencyKey::Member(
+            member.owner_id.clone(),
+            member.key.clone(),
+        ));
+        if let Some(path_key) = &member.path_key {
+            keys.insert(DependencyKey::RuntimeMember(path_key.clone()));
+        }
+    }
+    keys.insert(DependencyKey::Module(exports.file_id));
+}
+
+/// Update the changed file's dependency contribution, then rebuild reference
+/// indexes only for files that consume any key exposed by its old/new export
+/// surfaces.
+///
+/// Structural changes (module names, roots, file add/remove) are handled by
+/// the full rebuild path; this function only runs for ordinary same-path text
+/// edits where other files' own exports are unaffected.
+pub(crate) fn refresh_dependent_references(
+    db: &mut SemanticDatabase,
+    changed_file_id: FileId,
+    old_exports: Option<&FileExports>,
+    new_exports: Option<&FileExports>,
+    old_references: Option<&FileReferences>,
+    new_references: Option<&FileReferences>,
+) {
+    if let Some(references) = old_references {
+        remove_file_dependencies(db, changed_file_id, &references.deps);
+    }
+    if let Some(references) = new_references {
+        add_file_dependencies(db, changed_file_id, &references.deps);
+    }
+
+    let mut published = ChangedKeys::default();
+    for exports in [old_exports, new_exports].into_iter().flatten() {
+        publish_export_keys(exports, &mut published);
+    }
+    if published.is_empty() {
+        return;
+    }
+
+    let mut files_to_refresh: HashSet<FileId> = HashSet::new();
+    for key in &published {
+        let Some(targets) = db.dependency_index.get(key) else {
+            continue;
+        };
+        for &file_id in targets {
+            if file_id != changed_file_id && db.files.contains_key(&file_id) {
+                files_to_refresh.insert(file_id);
+            }
+        }
+    }
+
+    for file_id in files_to_refresh {
+        refresh_file_reference_index(db, file_id);
+    }
+}
+
+fn refresh_file_reference_index(db: &mut SemanticDatabase, file_id: FileId) {
+    let old_references = db
+        .files
+        .get(&file_id)
+        .map(|cache| Arc::clone(&cache.references));
+    let references = Arc::new(build_file_references(db, file_id));
+    if let Some(old_references) = &old_references {
+        remove_file_dependencies(db, file_id, &old_references.deps);
+    }
+    add_file_dependencies(db, file_id, &references.deps);
+    if let Some(cache) = db.files.get_mut(&file_id) {
+        cache.references = Arc::clone(&references);
+    }
+    apply_file_reference_index(db, file_id, references);
 }
 
 pub(crate) fn refresh_global_type_keys(db: &mut SemanticDatabase, names: HashSet<SmolStr>) {
