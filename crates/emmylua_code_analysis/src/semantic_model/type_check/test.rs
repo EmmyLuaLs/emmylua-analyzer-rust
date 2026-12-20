@@ -16,7 +16,7 @@ use super::{TypeCheckFailReason, check_general_type_compact, is_compatible};
 /// Model-less context (structural tests don't need resolution).
 fn with_ctx<R>(f: impl FnOnce(&mut TypeCheckContext<'_>) -> R) -> R {
     let db = SemanticDatabase::new();
-    let model = SemanticModel::new(&db, FileId::new(0));
+    let model = SemanticModel::new(&db, FileId::new(0).expect("valid file id"));
     let mut context = TypeCheckContext::new(&model, false);
     f(&mut context)
 }
@@ -247,7 +247,7 @@ fn test_instance_base() {
     use LuaType as LT;
     let inst = LT::Instance(Rc::new(LuaInstanceType::new(
         LT::Number,
-        InFiled::new(FileId::new(0), Default::default()),
+        InFiled::new(FileId::new(0).expect("valid file id"), Default::default()),
     )));
     assert!(!ok(&inst, &LT::Integer));
     assert!(!ok(&inst, &LT::String));

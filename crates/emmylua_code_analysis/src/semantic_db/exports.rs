@@ -376,12 +376,20 @@ pub(crate) fn build_require_alias_contributions(
         }
     }
 
-    targets
-        .into_iter()
-        .map(|(decl, module_file)| RequireAliasContribution {
-            file_id,
-            decl,
-            module_file,
+    // Deterministic source order: HashMap iteration order differs between
+    // database instances, which made export vectors compare unequal across
+    // incremental and fresh builds.
+    facts
+        .decls
+        .iter()
+        .filter_map(|decl| {
+            targets
+                .get(&decl.id)
+                .map(|&module_file| RequireAliasContribution {
+                    file_id,
+                    decl: decl.id.clone(),
+                    module_file,
+                })
         })
         .collect()
 }

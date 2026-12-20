@@ -114,7 +114,7 @@ pub async fn load_workspace(
         }
     }
 
-    let file_infos = collect_workspace_files(&workspace_folders, &analysis.emmyrc, None, ignore);
+    let file_infos = collect_workspace_files(&workspace_folders, analysis.emmyrc(), None, ignore);
     let files = file_infos
         .into_iter()
         .map(|file| file.into_tuple())

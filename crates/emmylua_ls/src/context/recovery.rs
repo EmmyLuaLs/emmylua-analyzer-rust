@@ -79,6 +79,9 @@ impl ServerContextSnapshot {
         let emmyrc = self
             .analysis()
             .with_recovery_snapshot(|analysis| analysis.get_emmyrc());
+        let file_id_watermark = self
+            .analysis()
+            .with_recovery_snapshot(|analysis| analysis.file_id_high_water_mark());
         let (workspace_folders, open_files) = {
             let workspace = self.workspace_manager().lock().await;
             (
@@ -111,6 +114,7 @@ impl ServerContextSnapshot {
                 .collect::<Vec<_>>();
             let mut analysis = EmmyLuaAnalysis::new();
             analysis.update_config(emmyrc.clone());
+            analysis.reserve_file_ids_from(file_id_watermark);
             if load_stdlib {
                 analysis.init_std_lib(resources_path);
             }

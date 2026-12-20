@@ -13,8 +13,9 @@ use super::query::{
     build_file_facts, build_file_references, build_global_type_aggregate, build_member_aggregates,
     build_module_entry, build_workspace_decl_index, build_workspace_deprecated_index,
     build_workspace_member_index, build_workspace_module_index, build_workspace_reference_index,
-    build_workspace_type_index, changed_keys, file_workspace_id,
+    build_workspace_type_index, file_workspace_id,
 };
+use crate::vfs::{InvalidFileId, InvalidFileIdReason};
 use crate::{FileId, WorkspaceId, file_path_to_uri};
 use hashbrown::HashMap;
 use hashbrown::HashSet;
@@ -482,153 +483,80 @@ fn add_file_dependencies(db: &mut SemanticDatabase, file_id: FileId, deps: &File
     }
 }
 
-fn remove_file_dependencies(db: &mut SemanticDatabase, file_id: FileId, deps: &FileDependencies) {
-    for key in deps.iter() {
-        if let Some(files) = db.dependency_index.get_mut(key) {
-            files.remove(&file_id);
-            if files.is_empty() {
-                db.dependency_index.remove(key);
-            }
+/// Rebuild every derived export/reference cache while keeping the per-file
+/// facts and flow trees that were already built.
+///
+/// This is the correctness-first fallback used whenever a file's export
+/// surface, module identity or dependency keys change. Only the changed
+/// file's facts/flow are rebuilt per edit; all export contributions,
+/// workspace indexes, references and dependency keys are re-derived so no
+/// consumer can keep a stale index.
+fn rebuild_derived_caches_preserving_facts(db: &mut SemanticDatabase) {
+    let file_ids = db.file_ids();
+    for &file_id in &file_ids {
+        if db.file_data(file_id).is_none() {
+            continue;
+        }
+        let module_entry = build_module_entry(db, file_id);
+        let deprecated = Arc::new(build_deprecated_file(db, file_id));
+        if let Some(cache) = db.files.get_mut(&file_id) {
+            cache.module_entry = module_entry;
+            cache.deprecated = deprecated;
         }
     }
+
+    rebuild_module_indexes(db);
+
+    for &file_id in &file_ids {
+        if db.file_data(file_id).is_none() {
+            continue;
+        }
+        let exports = build_file_exports(db, file_id, file_id);
+        if let Some(cache) = db.files.get_mut(&file_id) {
+            cache.exports = Arc::new(exports);
+        }
+    }
+
+    rebuild_workspace_indexes(db);
+
+    for &file_id in &file_ids {
+        if db.file_data(file_id).is_none() {
+            continue;
+        }
+        let references = build_file_references(db, file_id);
+        if let Some(cache) = db.files.get_mut(&file_id) {
+            cache.references = Arc::new(references);
+        }
+    }
+
+    rebuild_workspace_reference_indexes(db);
+    rebuild_dependency_index(db);
 }
 
-/// P7: update the changed file's contribution, then refresh only files whose
-/// canonical dependency keys intersect `changed_keys`.
+/// WP1.2 phase 1: any change to the export surface, module identity or
+/// dependency keys falls back to a full reference rebuild.
+///
+/// The selective dependency-key refresh path is intentionally disabled until
+/// a differential checker proves its key contract complete. The per-file
+/// facts/flow rebuild of the changed file happens before this function and is
+/// kept; only derived export/reference caches are rebuilt globally.
 pub(crate) fn refresh_dependent_references(
     db: &mut SemanticDatabase,
-    changed_file_id: FileId,
-    old_exports: Option<&FileExports>,
-    new_exports: Option<&FileExports>,
-    old_references: Option<&FileReferences>,
-    new_references: Option<&FileReferences>,
-    extra_changed: ChangedKeys,
-    force_module_changed: bool,
-    force_module_contributions: bool,
+    _changed_file_id: FileId,
+    _old_exports: Option<&FileExports>,
+    _new_exports: Option<&FileExports>,
+    _old_references: Option<&FileReferences>,
+    _new_references: Option<&FileReferences>,
+    _extra_changed: ChangedKeys,
+    _force_module_changed: bool,
+    _force_module_contributions: bool,
 ) {
-    let mut changed = changed_keys(old_exports, new_exports);
-    changed.extend(extra_changed);
-    if force_module_changed {
-        changed.insert(DependencyKey::Module(changed_file_id));
-    }
-
-    if let Some(references) = old_references {
-        remove_file_dependencies(db, changed_file_id, &references.deps);
-    }
-    if let Some(references) = new_references {
-        add_file_dependencies(db, changed_file_id, &references.deps);
-    }
-
-    if changed.is_empty() {
-        return;
-    }
-
-    let mut processed_references: HashSet<FileId> = HashSet::new();
-    let mut processed_contributions: HashSet<FileId> = HashSet::new();
-    let mut pending: Vec<DependencyKey> = changed.into_iter().collect();
-
-    while let Some(key) = pending.pop() {
-        let needs_contribution = match &key {
-            DependencyKey::ModuleName(_) => true,
-            DependencyKey::Module(_) => force_module_contributions,
-            _ => false,
-        };
-        let Some(targets) = db
-            .dependency_index
-            .get(&key)
-            .map(|files| files.iter().copied().collect::<Vec<_>>())
-        else {
-            continue;
-        };
-        for file_id in targets {
-            if file_id == changed_file_id {
-                continue;
-            }
-            if needs_contribution {
-                if processed_contributions.insert(file_id) {
-                    processed_references.insert(file_id);
-                    let nested = refresh_file_contribution_and_references(db, file_id);
-                    if !nested.is_empty() {
-                        pending.extend(nested);
-                    }
-                }
-            } else if processed_references.insert(file_id) {
-                refresh_file_reference_index(db, file_id);
-            }
-        }
-    }
-}
-
-fn refresh_file_reference_index(db: &mut SemanticDatabase, file_id: FileId) {
-    let old_references = db
-        .files
-        .get(&file_id)
-        .map(|cache| Arc::clone(&cache.references));
-    let references = Arc::new(build_file_references(db, file_id));
-    if let Some(old_references) = &old_references {
-        remove_file_dependencies(db, file_id, &old_references.deps);
-    }
-    add_file_dependencies(db, file_id, &references.deps);
-
-    if let Some(cache) = db.files.get_mut(&file_id) {
-        cache.references = Arc::clone(&references);
-    }
-    let ws_id = file_workspace_id(db, file_id).unwrap_or(WorkspaceId::Main);
-    let index = db.workspace_index.references.entry(ws_id).or_default();
-    index.remove_file(file_id);
-    index.add_file(file_id, references);
-}
-
-/// Rebuild one file export contribution and references when a module
-/// dependency changed such that its own require aliases or canonical owner
-/// mapping may now resolve differently. Facts and flow are unchanged.
-fn refresh_file_contribution_and_references(
-    db: &mut SemanticDatabase,
-    file_id: FileId,
-) -> ChangedKeys {
-    let Some(old_exports) = db
-        .files
-        .get(&file_id)
-        .map(|cache| Arc::clone(&cache.exports))
-    else {
-        return ChangedKeys::default();
-    };
-    let Some(old_references) = db
-        .files
-        .get(&file_id)
-        .map(|cache| Arc::clone(&cache.references))
-    else {
-        return ChangedKeys::default();
-    };
-    let old_workspace = db.files.get(&file_id).and_then(|cache| cache.workspace_id);
-    let module_entry = build_module_entry(db, file_id);
-    let deprecated = build_deprecated_file(db, file_id);
-    let exports = Arc::new(build_file_exports(db, file_id, file_id));
-    apply_file_to_workspace_indexes(
-        db,
-        WorkspaceFileUpdate {
-            file_id,
-            old_workspace,
-            old_exports: Some(old_exports.as_ref()),
-            new_exports: Some(exports.as_ref()),
-            new_references: None,
-            module_entry,
-            new_deprecated: Some(&deprecated),
-        },
-    );
-    if let Some(cache) = db.files.get_mut(&file_id) {
-        cache.exports = Arc::clone(&exports);
-    }
-    let references = Arc::new(build_file_references(db, file_id));
-    if let Some(cache) = db.files.get_mut(&file_id) {
-        cache.references = Arc::clone(&references);
-    }
-    apply_file_reference_index(db, file_id, Arc::clone(&references));
-
-    remove_file_dependencies(db, file_id, &old_references.deps);
-    add_file_dependencies(db, file_id, &references.deps);
-
-    changed_keys(Some(old_exports.as_ref()), Some(exports.as_ref()))
+    // WP1.2 phase 1: the selective dependency-key path is disabled. Key
+    // completeness cannot be proven yet (version conditions, overload/order
+    // changes and duplicate global names are not all represented in the
+    // export surface), so every write conservatively rebuilds all derived
+    // export/reference caches while reusing per-file facts/flow.
+    rebuild_derived_caches_preserving_facts(db);
 }
 
 /// Canonical ModuleName keys published when a file module entry changes.
@@ -785,7 +713,40 @@ pub struct UpdateSummary {
 }
 
 impl SemanticDatabase {
-    pub fn apply_file_change(&mut self, change: FileChange) -> UpdateSummary {
+    /// Applies a single-file change after validating that the id is a live
+    /// member of this database.
+    ///
+    /// Rejects the virtual marker, ids above [`FileId::MAX_ID`], and ids that
+    /// were never allocated / were already removed here. New files are
+    /// normally created through the URI-based APIs (`update_file_by_uri`,
+    /// `apply_batch`), which allocate ids internally.
+    pub fn apply_file_change(
+        &mut self,
+        change: FileChange,
+    ) -> Result<UpdateSummary, InvalidFileId> {
+        let file_id = match &change {
+            FileChange::Set { file_id, .. } | FileChange::Remove { file_id } => *file_id,
+        };
+        if file_id == FileId::VIRTUAL {
+            return Err(InvalidFileId::new(file_id.id, InvalidFileIdReason::Virtual));
+        }
+        if file_id.id > FileId::MAX_ID {
+            return Err(InvalidFileId::new(
+                file_id.id,
+                InvalidFileIdReason::OutOfRange,
+            ));
+        }
+        if self.vfs.file(file_id).is_none() {
+            return Err(InvalidFileId::new(
+                file_id.id,
+                InvalidFileIdReason::NotInDatabase,
+            ));
+        }
+        Ok(self.apply_file_change_unchecked(change))
+    }
+
+    /// Trusted single-file mutation used by the crate's own URI-based APIs.
+    pub(crate) fn apply_file_change_unchecked(&mut self, change: FileChange) -> UpdateSummary {
         match change {
             FileChange::Set {
                 file_id,
@@ -793,16 +754,20 @@ impl SemanticDatabase {
                 uri,
                 text,
             } => {
-                self.set_file_inner(file_id, path, uri, text);
-                UpdateSummary {
-                    updated: 1,
-                    ..UpdateSummary::default()
+                if self.set_file_inner(file_id, path, uri, text) {
+                    UpdateSummary {
+                        updated: 1,
+                        ..UpdateSummary::default()
+                    }
+                } else {
+                    UpdateSummary::default()
                 }
             }
             FileChange::Remove { file_id } => {
+                let existed = self.vfs.file(file_id).is_some();
                 self.remove_file_inner(file_id);
                 UpdateSummary {
-                    removed: 1,
+                    removed: usize::from(existed),
                     ..UpdateSummary::default()
                 }
             }
@@ -815,15 +780,7 @@ impl SemanticDatabase {
 
     /// Apply a batch and return the affected file ids in input order.
     pub fn apply_batch_with_ids(&mut self, batch: BatchChange) -> (UpdateSummary, Vec<FileId>) {
-        let updated = batch.files.len();
-        let file_ids = self.set_files(batch.files);
-        (
-            UpdateSummary {
-                updated,
-                removed: 0,
-                full_rebuild: true,
-            },
-            file_ids,
-        )
+        let (file_ids, summary) = self.set_files(batch.files);
+        (summary, file_ids)
     }
 }

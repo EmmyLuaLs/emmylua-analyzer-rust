@@ -66,6 +66,13 @@ pub(crate) fn build_file_facts(db: &SemanticDatabase, file_id: FileId, text: &st
 ///
 /// This is the only place where the per-file and shard caches are populated.
 /// Read-side query functions perform pure map lookups and never call `get_or_init`.
+/// Retained for the future selective invalidation path (WP1.2 phase 2).
+///
+/// WP1.2 phase 1 currently rebuilds all derived caches on every write, so this
+/// key-delta helper is not called in production yet. It must not be used for
+/// selective invalidation before the differential suite covers version
+/// conditions, overload ordering and duplicate global names.
+#[allow(dead_code)]
 pub(crate) fn changed_keys(old: Option<&FileExports>, new: Option<&FileExports>) -> ChangedKeys {
     let empty = FileExports::default();
     let old = old.unwrap_or(&empty);
@@ -203,6 +210,7 @@ pub(crate) fn changed_keys(old: Option<&FileExports>, new: Option<&FileExports>)
 ///
 /// File-private types are skipped: they are only visible in their own file, and
 /// references in the declaring file are rebuilt in the same write.
+#[allow(dead_code)]
 fn insert_type_changed_keys(changed: &mut ChangedKeys, scope: TypeScope, full_name: &SmolStr) {
     changed.insert(DependencyKey::Type(scope, full_name.clone()));
     if matches!(scope, TypeScope::File(_)) {
@@ -3554,7 +3562,7 @@ fn expr_type_index(
     // Anonymous table literal: members are collected under a synthetic owner; look them up by that owner.
     if let TypeShell::Table(table_id) = &prefix_shell {
         let owner = SemanticId::member(
-            FileId::new(table_id.file_id),
+            FileId::new(table_id.file_id).expect("valid file id"),
             TextRange::new(TextSize::from(table_id.start), TextSize::from(table_id.end)),
         );
         if let Some(shell) = member_type_via_owner(db, config, &owner, &name) {

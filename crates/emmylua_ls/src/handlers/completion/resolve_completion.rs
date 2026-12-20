@@ -19,11 +19,16 @@ pub fn resolve_completion(
 ) -> CompletionItem {
     let (file_id, offset) = match &completion_data.typ {
         CompletionDataType::Member { file_id, range }
-        | CompletionDataType::Decl { file_id, range } => (FileId::new(*file_id), range.0),
+        | CompletionDataType::Decl { file_id, range } => {
+            let Some(file_id) = FileId::new(*file_id).ok() else {
+                return completion_item;
+            };
+            (file_id, range.0)
+        }
         _ => return completion_item,
     };
 
-    let Some(document) = analysis.db.document(file_id) else {
+    let Some(document) = analysis.db().document(file_id) else {
         return completion_item;
     };
     let Some(position) = document.to_lsp_position(offset.into()) else {

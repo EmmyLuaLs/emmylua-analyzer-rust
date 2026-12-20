@@ -17,6 +17,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Parser API**: `LuaIndexExpr::get_index_name_token` now skips trivia and returns a validated `LuaNameToken`.
 - **Parser**: Right-associative operator chains are parsed iteratively instead of recursively; `LuaAstPtr` derives `Send`/`Sync` automatically instead of using `unsafe impl`s.
 - **Flow analysis**: The branch-merge recursion budget is now an explicit `walk_depth` parameter threaded through the trace helpers instead of thread-local state, so independent queries and re-entrant calls remain isolated.
+- **State API**: `SemanticDatabase::clear()` now keeps the current `Emmyrc` and rebinds it to the fresh VFS; `update_config()` reparses existing files with the new `ParserConfig`; workspace root caches stay in sync after `add_main_workspace` / `clear_non_std_workspaces`.
+- **Incremental invalidation (WP1.2 phase 1)**: any file write/remove now rebuilds all derived export/reference caches from existing per-file facts and flow trees; the selective dependency-key refresh path is disabled until a differential suite proves its key contract complete.
+- **Identity API**: `EmmyLuaAnalysis` fields are private with read-only accessors and controlled mutation helpers. `FileId::new` returns a validated `Result`, `FileChange` entry points reject foreign/virtual ids, and `apply_file_change` returns `Result<UpdateSummary, InvalidFileId>`.
+- **VFS lifecycle**: the dense vector-backed file table is kept for O(1) id lookup (removed slots remain virtual tombstones as before); orphaned path/URI map entries are ownership-checked on delete, and `FileId` is non-exhaustive with a documented `MAX_ID` bound. `next_file_id` stays monotonic across `clear()` and is carried across panic-supervisor rebuilds so stale LSP cache entries cannot address new files.
+- **Memory lifecycle**: the interning `NodeCache` is discarded after a bounded number of mutable-file parses (64), so long edit sessions no longer retain every historical green tree indefinitely.
 
 ### Fixed
 
@@ -28,6 +33,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Config**: Tilde expansion only accepts `~`, `~/...` and `~\...`; invalid or non-ASCII paths starting with `~` no longer panic.
 - **Language server**: Request and notification handler panics are logged with the request id or notification method before returning the JSON-RPC internal error.
 - **Flow analysis**: Handle array length guards that compare against smaller lengths.
+- **Incremental correctness**: added differential regressions covering class→runtime-global, namespace runtime values, version conditions, overload ordering, duplicate global names, open-file overrides, and 200 deterministic random operations compared against fresh databases.
+- **Incremental determinism**: require alias contributions are emitted in source order instead of hash-map iteration order.
 - **Member id description**: Fixed an issue with member id description rendering.
 - **emmylua_doc_cli**: Render Markdown tables in HTML documentation descriptions.
 - **emmylua_doc_cli**: Sort HTML member lists and type index groups alphabetically.
