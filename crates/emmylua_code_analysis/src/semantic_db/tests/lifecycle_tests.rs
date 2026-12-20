@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use crate::semantic_db::tests::portable_test_root;
 use crate::semantic_db::{BatchChange, FileChange, SemanticDatabase, UpdateSummary};
-use crate::{Emmyrc, EmmyrcLuaVersion, FileId, SemanticModel, Vfs, file_path_to_uri};
+use crate::{
+    EmmyLuaAnalysis, Emmyrc, EmmyrcLuaVersion, FileId, SemanticModel, Vfs, file_path_to_uri,
+};
 
 fn setup() -> SemanticDatabase {
     let mut db = SemanticDatabase::new();
@@ -169,6 +171,68 @@ fn update_config_reparses_existing_files_with_the_new_version() {
     let model = SemanticModel::new(&db, file_id);
     let decls = model.decls().expect("facts rebuilt after config update");
     assert!(decls.iter().any(|decl| decl.name == "f"), "{decls:?}");
+}
+
+#[test]
+fn analysis_config_update_reuses_syntax_trees_when_parser_config_is_unchanged() {
+    let root = portable_test_root().join("wp1_config_reuse");
+    let mut analysis = EmmyLuaAnalysis::new();
+    let initial = Arc::new(Emmyrc::default());
+    analysis.update_config(initial.clone());
+    analysis.add_main_workspace(root.clone());
+    let path = root.join("mod.lua");
+    let uri = file_path_to_uri(&path).expect("absolute test path");
+    let _ = analysis.update_file_by_uri(&uri, Some("local x = 1".to_string()));
+    let file_id = analysis.get_file_id(&uri).expect("file was written");
+    let parses_before = analysis.db().vfs().parse_count();
+
+    let mut diagnostic_only = (*initial).clone();
+    diagnostic_only.diagnostics.enable = !diagnostic_only.diagnostics.enable;
+    analysis.update_config(Arc::new(diagnostic_only));
+    assert_eq!(
+        analysis.db().vfs().parse_count(),
+        parses_before,
+        "diagnostic-only config change must not reparse syntax trees"
+    );
+    assert!(SemanticModel::new(analysis.db(), file_id).decls().is_some());
+
+    let mut parser_changed = (*initial).clone();
+    parser_changed.runtime.version = EmmyrcLuaVersion::Lua51;
+    analysis.update_config(Arc::new(parser_changed));
+    assert_eq!(
+        analysis.db().vfs().parse_count(),
+        parses_before + 1,
+        "parser-relevant config change must reparse existing files"
+    );
+}
+
+#[test]
+fn existing_file_batch_uses_incremental_updates() {
+    let mut db = setup();
+    let first = FileId::new(40).expect("valid file id");
+    let second = FileId::new(41).expect("valid file id");
+    let first_path = portable_test_root().join("wp1_incremental_batch_one.lua");
+    let second_path = portable_test_root().join("wp1_incremental_batch_two.lua");
+    let first_uri = file_path_to_uri(&first_path).expect("absolute test path");
+    let second_uri = file_path_to_uri(&second_path).expect("absolute test path");
+    db.set_file(first, Some(first_path), "local first = 1".to_string());
+    db.set_file(second, Some(second_path), "local second = 1".to_string());
+    let summary = db.apply_batch(BatchChange {
+        files: vec![
+            (first_uri, Some("local first = 2".to_string())),
+            (second_uri, Some("local second = 2".to_string())),
+        ],
+    });
+    assert_eq!(summary.updated, 2);
+    assert_eq!(summary.removed, 0);
+    assert!(!summary.full_rebuild);
+    assert_eq!(db.get_file_text(first), Some("local first = 2"));
+    assert_eq!(db.get_file_text(second), Some("local second = 2"));
+    assert!(
+        SemanticModel::new(&db, first)
+            .decls()
+            .is_some_and(|decls| decls.iter().any(|decl| decl.name == "first"))
+    );
 }
 
 #[test]

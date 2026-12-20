@@ -45,6 +45,8 @@ pub struct Vfs {
     node_cache_parses: usize,
     #[cfg(test)]
     node_cache_resets: usize,
+    #[cfg(test)]
+    parse_count: usize,
 }
 
 impl Default for Vfs {
@@ -66,6 +68,8 @@ impl Vfs {
             node_cache_parses: 0,
             #[cfg(test)]
             node_cache_resets: 0,
+            #[cfg(test)]
+            parse_count: 0,
         }
     }
 
@@ -102,6 +106,11 @@ impl Vfs {
     #[cfg(test)]
     pub(crate) fn node_cache_resets(&self) -> usize {
         self.node_cache_resets
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_count(&self) -> usize {
+        self.parse_count
     }
 
     pub(crate) fn protected_paths(&self) -> &HashSet<PathBuf> {
@@ -257,6 +266,10 @@ impl Vfs {
             self.node_cache_parses += 1;
         }
         let parse_config = emmyrc.get_parse_config(&mut self.node_cache);
+        #[cfg(test)]
+        {
+            self.parse_count += 1;
+        }
         Some(Arc::new(LuaParser::parse(text, parse_config)))
     }
 
@@ -309,6 +322,14 @@ impl Vfs {
         // live file so no syntax tree built with the old configuration can
         // survive a configuration update.
         self.reparse_all();
+    }
+
+    /// Update configuration when the parser-relevant settings are unchanged.
+    ///
+    /// Existing syntax trees remain valid; semantic caches are still rebuilt
+    /// by the database because resolution settings may have changed.
+    pub(crate) fn update_config_without_reparse(&mut self, emmyrc: Arc<Emmyrc>) {
+        self.emmyrc = Some(emmyrc);
     }
 
     fn reparse_all(&mut self) {
@@ -364,6 +385,7 @@ impl Vfs {
         #[cfg(test)]
         {
             self.node_cache_resets = 0;
+            self.parse_count = 0;
         }
     }
 }

@@ -254,14 +254,14 @@ impl SemanticDatabase {
         old_workspace: Option<WorkspaceId>,
         metadata_changed: bool,
         old_module_entry: Option<query::ModuleEntry>,
-    ) {
+    ) -> bool {
         update::rebuild_file_after_write(
             self,
             file_id,
             old_workspace,
             metadata_changed,
             old_module_entry,
-        );
+        )
     }
 
     fn rebuild_file_after_remove(
@@ -312,6 +312,16 @@ impl SemanticDatabase {
 
     pub(crate) fn update_config(&mut self, emmyrc: Arc<Emmyrc>) {
         self.vfs.update_config(emmyrc.clone());
+        self.config = Some(emmyrc);
+        self.reset_file_facts_cache();
+    }
+
+    /// Update configuration whose parser-relevant fields are unchanged.
+    ///
+    /// Syntax trees are kept; derived semantic caches still rebuild because
+    /// resolution settings (module patterns, visibility, etc.) can affect them.
+    pub(crate) fn update_config_without_reparse(&mut self, emmyrc: Arc<Emmyrc>) {
+        self.vfs.update_config_without_reparse(emmyrc.clone());
         self.config = Some(emmyrc);
         self.reset_file_facts_cache();
     }
@@ -507,6 +517,42 @@ impl SemanticDatabase {
         let mut file_ids = Vec::with_capacity(unique.len());
         let mut updated = 0usize;
         let mut removed = 0usize;
+        // Existing-file content edits are the common batch shape (multiple
+        // watched files, formatted buffers): apply the same incremental path
+        // as single-file writes instead of rebuilding the whole workspace.
+        if !unique.is_empty()
+            && unique
+                .iter()
+                .all(|(uri, text)| text.is_some() && self.lookup_file_id(uri).is_some())
+        {
+            let mut file_ids = Vec::with_capacity(unique.len());
+            let mut updated = 0usize;
+            let mut full_rebuild = false;
+            for (uri, text) in unique {
+                let Some(text) = text else {
+                    continue;
+                };
+                let file_id = self
+                    .lookup_file_id(&uri)
+                    .expect("incremental batch entries were checked as existing");
+                let path = uri_to_file_path(&uri);
+                if let Some(was_full_rebuild) = self.set_file_inner(file_id, path, Some(uri), text)
+                {
+                    updated += 1;
+                    full_rebuild |= was_full_rebuild;
+                    file_ids.push(file_id);
+                }
+            }
+            return (
+                file_ids,
+                UpdateSummary {
+                    updated,
+                    removed: 0,
+                    full_rebuild,
+                },
+            );
+        }
+
         let mut changed = false;
         for (uri, text) in unique {
             let existing = self.lookup_file_id(&uri);
@@ -550,7 +596,7 @@ impl SemanticDatabase {
             .unwrap_or_else(|| self.vfs.allocate_file_id());
         if let Some(text) = text {
             let path = uri_to_file_path(uri);
-            self.set_file_inner(fid, path, Some(uri.clone()), text);
+            let _ = self.set_file_inner(fid, path, Some(uri.clone()), text);
         } else {
             self.remove_file_inner(fid);
         }
@@ -560,7 +606,7 @@ impl SemanticDatabase {
     #[cfg(test)]
     pub(crate) fn set_file(&mut self, file_id: FileId, path: Option<PathBuf>, text: String) {
         let uri = path.as_ref().and_then(file_path_to_uri);
-        self.set_file_inner(file_id, path, uri, text);
+        let _ = self.set_file_inner(file_id, path, uri, text);
     }
 
     fn set_file_inner(
@@ -569,7 +615,7 @@ impl SemanticDatabase {
         path: Option<PathBuf>,
         uri: Option<Uri>,
         text: String,
-    ) -> bool {
+    ) -> Option<bool> {
         let old_path = self.vfs.file(file_id).and_then(|file| file.path.clone());
         let old_uri = self.vfs.file(file_id).and_then(|file| file.uri.clone());
         let old_workspace = self.workspace_id_of(file_id);
@@ -580,10 +626,14 @@ impl SemanticDatabase {
         };
         let metadata_changed = old_path != path || old_uri != uri;
         if !self.vfs.insert_at(file_id, uri, path, text) {
-            return false;
+            return None;
         }
-        self.rebuild_file_after_write(file_id, old_workspace, metadata_changed, old_module_entry);
-        true
+        Some(self.rebuild_file_after_write(
+            file_id,
+            old_workspace,
+            metadata_changed,
+            old_module_entry,
+        ))
     }
 
     /// Reload the workspace file set while preserving existing FileIds and protected files.

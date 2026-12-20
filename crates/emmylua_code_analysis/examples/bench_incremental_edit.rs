@@ -118,6 +118,37 @@ fn consumer_hub_bench(consumers: usize) -> (Duration, Duration, Duration) {
     (initial, consumer_edit, start.elapsed() / hub_edits)
 }
 
+fn batch_leaf_bench(files: usize, batch: usize) -> (Duration, Duration) {
+    let mut bench = Bench::new(&format!("batch-{files}-{batch}"));
+    let mut inputs = Vec::with_capacity(files);
+    for index in 0..files {
+        let uri = file_path_to_uri(&bench.root.join(format!("mod{index}.lua"))).expect("test uri");
+        inputs.push((uri, Some(module_text(index))));
+    }
+    let start = Instant::now();
+    bench.analysis.update_files_by_uri(inputs.clone());
+    let initial = start.elapsed();
+
+    let batches = 10;
+    let start = Instant::now();
+    for edit in 0..batches {
+        let changes = inputs[..batch]
+            .iter()
+            .map(|(uri, text)| {
+                (
+                    uri.clone(),
+                    Some(format!(
+                        "{}\n-- batch {edit}\n",
+                        text.as_ref().expect("text")
+                    )),
+                )
+            })
+            .collect();
+        let _ = bench.analysis.update_files_by_uri(changes);
+    }
+    (initial, start.elapsed() / batches)
+}
+
 fn wide_owner_bench(members: usize) -> (Duration, Duration) {
     let mut bench = Bench::new(&format!("wide-owner-{members}"));
     let uri = file_path_to_uri(&bench.root.join("big.lua")).expect("test uri");
@@ -155,4 +186,6 @@ fn main() {
         let (initial, edit) = wide_owner_bench(members);
         println!("wide-owner\t{members}\t{initial:.2?}\t{edit:.2?}");
     }
+    let (initial, batch) = batch_leaf_bench(1200, 20);
+    println!("batch-20\t1200\t{initial:.2?}\t{batch:.2?}");
 }

@@ -235,9 +235,14 @@ impl EmmyLuaAnalysis {
     }
 
     pub fn update_config(&mut self, config: Arc<Emmyrc>) {
+        let reparses_files = !self.emmyrc.parse_config_equivalent(&config);
         self.emmyrc = config.clone();
         self.diagnostic.update_config(config.clone());
-        self.db.update_config(config);
+        if reparses_files {
+            self.db.update_config(config);
+        } else {
+            self.db.update_config_without_reparse(config);
+        }
     }
 
     pub fn get_emmyrc(&self) -> Arc<Emmyrc> {
