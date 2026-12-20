@@ -36,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Incremental correctness**: added differential regressions covering class→runtime-global, namespace runtime values, version conditions, overload ordering, duplicate global names, open-file overrides, and 200 deterministic random operations compared against fresh databases.
 - **Incremental determinism**: require alias contributions are emitted in source order instead of hash-map iteration order.
 - **Incremental performance**: batch member removal per owner bucket instead of rescanning `order`/named buckets for every removed member, avoiding quadratic work when one file contributes many members to the same owner.
+- **Incremental index maintenance**: same-file edits replace the member contribution with one owner/path cache rebuild instead of rebuilding twice, and skip dependency-index/reference-index churn when the computed references or dependencies are unchanged.
 - **Member id description**: Fixed an issue with member id description rendering.
 - **emmylua_doc_cli**: Render Markdown tables in HTML documentation descriptions.
 - **emmylua_doc_cli**: Sort HTML member lists and type index groups alphabetically.
