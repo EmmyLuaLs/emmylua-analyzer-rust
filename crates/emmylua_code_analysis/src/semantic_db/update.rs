@@ -304,6 +304,7 @@ pub(crate) fn rebuild_file_after_remove(
 }
 
 pub(crate) fn rebuild_all_caches(db: &mut SemanticDatabase) {
+    db.bump_revision();
     db.refresh_module_fallback_root();
     if db.config().is_none() {
         db.files.clear();

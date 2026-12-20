@@ -103,6 +103,7 @@ impl ServerContextSnapshot {
         };
 
         let build_origin = origin.clone();
+        let recovery_compute = self.analysis().compute_handle();
         let build_result = tokio::task::spawn_blocking(move || -> Option<EmmyLuaAnalysis> {
             if injected_rebuild_failure(&build_origin) {
                 return None;
@@ -113,6 +114,7 @@ impl ServerContextSnapshot {
                 .map(|file| file.into_tuple())
                 .collect::<Vec<_>>();
             let mut analysis = EmmyLuaAnalysis::new();
+            analysis.set_compute(recovery_compute);
             analysis.update_config(emmyrc.clone());
             analysis.reserve_file_ids_from(file_id_watermark);
             if load_stdlib {

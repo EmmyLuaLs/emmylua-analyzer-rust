@@ -5,15 +5,17 @@
 //! analysis to run queries.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, Semaphore, watch};
 
 use emmylua_code_analysis::EmmyLuaAnalysis;
+use emmylua_code_analysis::compute::{Compute, DEFAULT_STACK_BYTES, default_workers};
 
 use crate::context::RequestOutcome;
 
 pub struct AnalysisState {
     inner: Arc<RwLock<EmmyLuaAnalysis>>,
+    compute: Compute,
     blocking_permits: Arc<Semaphore>,
     gate: Arc<tokio::sync::RwLock<()>>,
     /// Set after a caught panic and cleared only once a rebuilt analysis has
@@ -26,8 +28,17 @@ pub struct AnalysisState {
 impl AnalysisState {
     pub fn new() -> Self {
         let (healthy, healthy_keepalive) = watch::channel(true);
+        // One process-wide pool: tests and multiple servers in one process must
+        // not each spin up their own worker set.
+        static COMPUTE_POOL: OnceLock<Compute> = OnceLock::new();
+        let compute = COMPUTE_POOL
+            .get_or_init(|| Compute::pool(default_workers(), DEFAULT_STACK_BYTES))
+            .clone();
+        let mut analysis = EmmyLuaAnalysis::new();
+        analysis.set_compute(compute.clone());
         Self {
-            inner: Arc::new(RwLock::new(EmmyLuaAnalysis::new())),
+            inner: Arc::new(RwLock::new(analysis)),
+            compute,
             gate: Arc::new(tokio::sync::RwLock::new(())),
             poisoned: Arc::new(AtomicBool::new(false)),
             healthy,
@@ -38,6 +49,10 @@ impl AnalysisState {
                     .unwrap_or(4),
             )),
         }
+    }
+
+    pub(crate) fn compute_handle(&self) -> Compute {
+        self.compute.clone()
     }
 
     pub fn with_snapshot<T>(&self, f: impl FnOnce(&EmmyLuaAnalysis) -> T) -> Option<T> {
