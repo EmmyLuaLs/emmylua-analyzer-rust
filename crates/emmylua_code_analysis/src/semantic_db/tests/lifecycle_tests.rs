@@ -1,7 +1,10 @@
 //! WP1.1 database lifecycle, configuration reload and VFS identity tests.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
+use crate::compute::{Compute, DEFAULT_STACK_BYTES};
 use crate::semantic_db::tests::portable_test_root;
 use crate::semantic_db::{BatchChange, FileChange, SemanticDatabase, UpdateSummary};
 use crate::{
@@ -232,6 +235,71 @@ fn existing_file_batch_uses_incremental_updates() {
         SemanticModel::new(&db, first)
             .decls()
             .is_some_and(|decls| decls.iter().any(|decl| decl.name == "first"))
+    );
+}
+
+#[test]
+fn semantic_revision_tracks_mutations_and_database_identity() {
+    let mut db = setup();
+    let initial = db.revision();
+    assert!(db.is_current(&initial));
+    let other = setup();
+    assert!(!other.owns_revision(&initial));
+    assert!(!other.is_current(&initial));
+
+    let file_id = FileId::new(50).expect("valid file id");
+    let path = portable_test_root().join("wp1_revision.lua");
+    db.set_file(file_id, Some(path.clone()), "local x = 1".to_string());
+    let after_write = db.revision();
+    assert!(db.is_current(&after_write));
+    assert!(db.owns_revision(&after_write));
+    assert!(!db.is_current(&initial));
+    assert!(after_write.generation() > initial.generation());
+
+    db.set_file(file_id, Some(path), "local x = 2".to_string());
+    let after_edit = db.revision();
+    assert!(after_edit.generation() > after_write.generation());
+    assert!(!db.is_current(&after_write));
+
+    db.clear();
+    let after_clear = db.revision();
+    assert!(after_clear.generation() > after_edit.generation());
+    assert!(db.owns_revision(&after_edit));
+    assert!(!db.is_current(&after_edit));
+
+    let rebuilt = setup();
+    assert!(!rebuilt.owns_revision(&after_clear));
+    assert!(!rebuilt.is_current(&after_clear));
+}
+
+#[test]
+fn parallel_for_each_file_uses_bounded_compute_pool() {
+    let mut db = setup();
+    let mut ids = Vec::new();
+    for index in 0..16 {
+        let file_id = FileId::new(100 + index).expect("valid file id");
+        db.set_file(
+            file_id,
+            Some(portable_test_root().join(format!("wp1_parallel_{index}.lua"))),
+            "local value = 1".to_string(),
+        );
+        ids.push(file_id);
+    }
+    db.set_compute(Compute::pool(2, DEFAULT_STACK_BYTES));
+    let active = AtomicUsize::new(0);
+    let max_active = AtomicUsize::new(0);
+    let visited = AtomicUsize::new(0);
+    db.parallel_for_each_file(|_file_id, _model| {
+        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+        max_active.fetch_max(current, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        visited.fetch_add(1, Ordering::SeqCst);
+        active.fetch_sub(1, Ordering::SeqCst);
+    });
+    assert_eq!(visited.load(Ordering::SeqCst), ids.len());
+    assert!(
+        max_active.load(Ordering::SeqCst) <= 2,
+        "parallel_for_each_file must not create more workers than the compute pool"
     );
 }
 

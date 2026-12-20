@@ -17,6 +17,9 @@ pub fn resolve_completion(
     completion_data: CompletionData,
     _client_id: ClientId,
 ) -> CompletionItem {
+    if !analysis.is_current(&completion_data.revision) {
+        return completion_item;
+    }
     let (file_id, offset) = match &completion_data.typ {
         CompletionDataType::Member { file_id, range }
         | CompletionDataType::Decl { file_id, range } => {

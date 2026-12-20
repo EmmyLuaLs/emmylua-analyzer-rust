@@ -300,6 +300,7 @@ fn add_decl_completion(
         };
     let data = match decl_id {
         emmylua_code_analysis::SemanticId::Decl(key) => CompletionData {
+            revision: builder.semantic_model.revision(),
             field_id: builder.semantic_model.file_id().id,
             trigger_offset: Some(builder.position_offset.into()),
             typ: CompletionDataType::Decl {

@@ -17,6 +17,7 @@ use itertools::Itertools;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use emmylua_parser::{LineIndex, LuaSyntaxTree, LuaVersionNumber};
 use lsp_types::Uri;
@@ -28,6 +29,7 @@ use crate::{
 };
 pub use def::*;
 use inputs::{WorkspaceRoot, language_level_to_version};
+use serde::{Deserialize, Serialize};
 
 pub(crate) use facade::{AnalysisView, FileView};
 pub use facade::{MemberList, TypeDefList};
@@ -48,6 +50,12 @@ pub(crate) struct FileCache {
 }
 
 pub struct SemanticDatabase {
+    /// Unique identity for this database instance; a rebuilt database gets a
+    /// new epoch even if its generation values overlap.
+    revision_epoch: u64,
+    revision_generation: u64,
+    /// Bounded executor for parallel per-file queries.
+    compute: crate::compute::Compute,
     // ── Plain config/data ──
     config: Option<Arc<Emmyrc>>,
     /// Main workspace root (used for require module name fallback).
@@ -84,7 +92,11 @@ pub struct SemanticDatabase {
 
 impl Default for SemanticDatabase {
     fn default() -> Self {
+        static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
         Self {
+            revision_epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
+            revision_generation: 0,
+            compute: crate::compute::Compute::inline(),
             config: None,
             main_root: None,
             workspace_roots: Arc::from(Vec::<WorkspaceRoot>::new()),
@@ -99,7 +111,56 @@ impl Default for SemanticDatabase {
     }
 }
 
+/// Identifies one coherent database state.
+///
+/// `epoch` identifies the database instance and changes when a new database is
+/// constructed (including rebuilds and panic recovery); `generation` increases
+/// on every input mutation inside that database, including `clear()`. Captured
+/// revisions can therefore reject both stale results and stale
+/// `FileId`/`SemanticId` cache entries from an older database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SemanticRevision {
+    pub epoch: u64,
+    pub generation: u64,
+}
+
+impl SemanticRevision {
+    pub fn epoch(self) -> u64 {
+        self.epoch
+    }
+
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
 impl SemanticDatabase {
+    pub fn revision(&self) -> SemanticRevision {
+        SemanticRevision {
+            epoch: self.revision_epoch,
+            generation: self.revision_generation,
+        }
+    }
+
+    pub fn is_current(&self, revision: &SemanticRevision) -> bool {
+        revision.epoch == self.revision_epoch && revision.generation == self.revision_generation
+    }
+
+    pub fn owns_revision(&self, revision: &SemanticRevision) -> bool {
+        revision.epoch == self.revision_epoch
+    }
+
+    pub(crate) fn bump_revision(&mut self) {
+        self.revision_generation = self
+            .revision_generation
+            .checked_add(1)
+            .expect("semantic revision overflow");
+    }
+
+    pub(crate) fn set_compute(&mut self, compute: crate::compute::Compute) {
+        self.compute = compute;
+    }
+
     pub(crate) fn file_data(&self, file_id: FileId) -> Option<&FileData> {
         self.vfs.file(file_id)
     }
@@ -288,6 +349,7 @@ impl SemanticDatabase {
 
     /// Remove a file from the workspace file list and VFS snapshot.
     fn workspace_remove_file(&mut self, file_id: FileId) {
+        self.bump_revision();
         let old_workspace = self.workspace_id_of(file_id);
         let old_module_entry = if self.file_facts_of(file_id).is_some() {
             query::build_module_entry(self, file_id)
@@ -355,7 +417,8 @@ impl SemanticDatabase {
         F: Fn(FileId, &SemanticModel<'_>) + Sync,
     {
         let file_ids: Vec<FileId> = self.file_ids().to_vec();
-        std::thread::scope(|scope| {
+        let compute = self.compute.clone();
+        compute.scope(|scope| {
             for file_id in file_ids {
                 let f = &f;
                 scope.spawn(move || {
@@ -628,6 +691,7 @@ impl SemanticDatabase {
         if !self.vfs.insert_at(file_id, uri, path, text) {
             return None;
         }
+        self.bump_revision();
         Some(self.rebuild_file_after_write(
             file_id,
             old_workspace,

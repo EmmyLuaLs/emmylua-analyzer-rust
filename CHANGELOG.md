@@ -41,6 +41,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Workspace matching**: compiled include/exclude globs are cached per matcher and interned across matcher rebuilds, so watcher and open-file checks no longer recompile `wax` patterns on every path.
 - **Batch edits**: batches consisting only of existing-file content updates now use the per-file incremental path (`full_rebuild: false`) instead of rebuilding the whole workspace; structural batches keep the single full rebuild.
 - **Config updates**: parser-relevant settings are compared explicitly; diagnostic-only configuration changes keep existing syntax trees instead of reparsing every file.
+- **Concurrency**: ported the bounded compute executor (priority queues, scoped borrowed jobs, panic propagation). `SemanticDatabase::parallel_for_each_file` now uses the shared fixed-size worker pool instead of spawning one OS thread per file; the LS owns one shared pool and carries it across panic recovery.
+- **Revision tracking**: added `SemanticRevision` (`epoch` + `generation`) on `SemanticDatabase`/`EmmyLuaAnalysis`. Epoch identifies a database instance; generation advances on file/workspace/config/clear mutations; `is_current` validates captured revisions. Completion items carry their producing revision and stale resolve requests return without resolving against newer state.
 - **Member id description**: Fixed an issue with member id description rendering.
 - **emmylua_doc_cli**: Render Markdown tables in HTML documentation descriptions.
 - **emmylua_doc_cli**: Sort HTML member lists and type index groups alphabetically.

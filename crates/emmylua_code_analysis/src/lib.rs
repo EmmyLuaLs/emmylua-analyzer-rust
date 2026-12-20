@@ -9,6 +9,7 @@
 )]
 
 mod check;
+pub mod compute;
 mod config;
 mod locale;
 mod resources;
@@ -79,6 +80,22 @@ impl EmmyLuaAnalysis {
     /// Read-only view of the semantic database owned by this analysis.
     pub fn db(&self) -> &SemanticDatabase {
         &self.db
+    }
+
+    /// Current database revision. Use [`Self::is_current`] to validate a
+    /// revision captured earlier (for example by an asynchronous job).
+    pub fn revision(&self) -> SemanticRevision {
+        self.db.revision()
+    }
+
+    /// Whether `revision` still describes this exact database state.
+    pub fn is_current(&self, revision: &SemanticRevision) -> bool {
+        self.db.is_current(revision)
+    }
+
+    /// The one bounded CPU executor used by parallel per-file queries.
+    pub fn set_compute(&mut self, compute: compute::Compute) {
+        self.db.set_compute(compute);
     }
 
     /// Current effective configuration shared by the database and diagnostics.
