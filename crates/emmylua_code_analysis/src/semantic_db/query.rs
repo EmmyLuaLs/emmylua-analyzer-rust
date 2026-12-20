@@ -12,14 +12,11 @@ use super::SemanticDatabase;
 use super::def::Decl;
 use super::def::TypeScope;
 use super::def::{
-    AccessPath, ChangedKeys, ConstructorAttribute, DeclKind, DependencyKey, DocGenericParam,
-    ExportKey, LuaMemberKey, MemberPathKey, MemberRef, MemberSource, MemberUse, ModuleExport,
-    ModuleInfo, ModuleNode, ModuleNodeId, ModuleVisibility, OwnerId, SemanticId, TypeDef,
-    TypeDefKind,
+    AccessPath, ConstructorAttribute, DeclKind, DocGenericParam, ExportKey, LuaMemberKey,
+    MemberPathKey, MemberRef, MemberSource, MemberUse, ModuleExport, ModuleInfo, ModuleNode,
+    ModuleNodeId, ModuleVisibility, OwnerId, SemanticId, TypeDef, TypeDefKind,
 };
-use super::exports::{
-    FileExports, GlobalExport, MemberExport, module_export_owner_file, owner_id_from_semantic_id,
-};
+use super::exports::{FileExports, module_export_owner_file, owner_id_from_semantic_id};
 use super::facts::{FactsBuilder, FileFacts};
 use super::inputs::WorkspaceRoot;
 use super::types::{LiteralShell, PrimitiveType, TableId, TypeShell, checked_integer_arithmetic};
@@ -60,166 +57,6 @@ pub(crate) fn build_file_facts(db: &SemanticDatabase, file_id: FileId, text: &st
         .expect("syntax tree must be built before read");
     let chunk = tree.get_chunk_node();
     FactsBuilder::new(file_id, workspace_id).build(&chunk, text)
-}
-
-/// Rebuild all write-time caches from the current inputs.
-///
-/// This is the only place where the per-file and shard caches are populated.
-/// Read-side query functions perform pure map lookups and never call `get_or_init`.
-/// Retained for the future selective invalidation path (WP1.2 phase 2).
-///
-/// WP1.2 phase 1 currently rebuilds all derived caches on every write, so this
-/// key-delta helper is not called in production yet. It must not be used for
-/// selective invalidation before the differential suite covers version
-/// conditions, overload ordering and duplicate global names.
-#[allow(dead_code)]
-pub(crate) fn changed_keys(old: Option<&FileExports>, new: Option<&FileExports>) -> ChangedKeys {
-    let empty = FileExports::default();
-    let old = old.unwrap_or(&empty);
-    let new = new.unwrap_or(&empty);
-    let mut changed = ChangedKeys::default();
-
-    // Globals: same-name declaration identity/payload changes.
-    let old_globals: HashMap<&str, &GlobalExport> = old
-        .globals
-        .iter()
-        .map(|global| (global.name.as_str(), global))
-        .collect();
-    let new_globals: HashMap<&str, &GlobalExport> = new
-        .globals
-        .iter()
-        .map(|global| (global.name.as_str(), global))
-        .collect();
-    for (name, old_global) in &old_globals {
-        if new_globals.get(name) != Some(old_global) {
-            changed.insert(DependencyKey::Global(SmolStr::new(*name)));
-        }
-    }
-    for name in new_globals.keys() {
-        if !old_globals.contains_key(name) {
-            changed.insert(DependencyKey::Global(SmolStr::new(*name)));
-        }
-    }
-
-    // Named types: canonical `(scope, full_name)` key.
-    fn type_map(exports: &FileExports) -> HashMap<ExportKey, Vec<&TypeDef>> {
-        let mut map: HashMap<ExportKey, Vec<&TypeDef>> = HashMap::new();
-        for def in &exports.types {
-            map.entry(def.export_key()).or_default().push(def);
-        }
-        map
-    }
-    let old_types = type_map(old);
-    let new_types = type_map(new);
-    for (key, old_defs) in &old_types {
-        if new_types.get(key) != Some(old_defs)
-            && let ExportKey::Type(scope, name) = key
-        {
-            insert_type_changed_keys(&mut changed, *scope, name);
-        }
-    }
-    for key in new_types.keys() {
-        if !old_types.contains_key(key)
-            && let ExportKey::Type(scope, name) = key
-        {
-            insert_type_changed_keys(&mut changed, *scope, name);
-        }
-    }
-
-    // Runtime values: `local M = {}` implementing `@class M`.
-    let runtime_map = |exports: &FileExports| {
-        exports
-            .runtime_values
-            .iter()
-            .map(|(name, decl)| (name.clone(), decl.clone()))
-            .collect::<HashMap<SmolStr, SemanticId>>()
-    };
-    let old_runtime = runtime_map(old);
-    let new_runtime = runtime_map(new);
-    for (name, old_decl) in &old_runtime {
-        if new_runtime.get(name) != Some(old_decl) {
-            changed.insert(DependencyKey::RuntimeValue(name.clone()));
-            changed.insert(DependencyKey::Global(name.clone()));
-        }
-    }
-    for name in new_runtime.keys() {
-        if !old_runtime.contains_key(name) {
-            changed.insert(DependencyKey::RuntimeValue(name.clone()));
-            changed.insert(DependencyKey::Global(name.clone()));
-        }
-    }
-
-    // Members: canonical `(OwnerId, LuaMemberKey)`.
-    fn member_map(exports: &FileExports) -> HashMap<DependencyKey, Vec<&MemberExport>> {
-        let mut map: HashMap<DependencyKey, Vec<&MemberExport>> = HashMap::new();
-        for member in &exports.members {
-            let key = match member.export_key() {
-                ExportKey::Member(owner_id, key) => DependencyKey::Member(owner_id, key),
-                ExportKey::RuntimeMember(key) => DependencyKey::RuntimeMember(key),
-                _ => continue,
-            };
-            map.entry(key).or_default().push(member);
-            if member.path_key.is_some() && member.is_direct {
-                map.entry(DependencyKey::Member(
-                    member.owner_id.clone(),
-                    member.key.clone(),
-                ))
-                .or_default()
-                .push(member);
-            }
-        }
-        map
-    }
-    let old_members = member_map(old);
-    let new_members = member_map(new);
-    for (key, old_entries) in &old_members {
-        let same = new_members.get(key).is_some_and(|new_entries| {
-            new_entries.len() == old_entries.len()
-                && new_entries
-                    .iter()
-                    .zip(old_entries.iter())
-                    .all(|(new_member, old_member)| new_member.surface_eq(old_member))
-        });
-        if !same {
-            changed.insert(key.clone());
-        }
-    }
-    for key in new_members.keys() {
-        if !old_members.contains_key(key) {
-            changed.insert(key.clone());
-        }
-    }
-
-    // Module export identity.
-    if old.module != new.module {
-        changed.insert(DependencyKey::Module(old.file_id));
-        changed.insert(DependencyKey::Module(new.file_id));
-    }
-
-    // Require aliases: consumers of the aliased module must refresh.
-    if old.aliases != new.aliases {
-        for alias in old.aliases.iter().chain(new.aliases.iter()) {
-            changed.insert(DependencyKey::Module(alias.module_file));
-        }
-    }
-
-    changed
-}
-
-/// Publish the positive Type key plus negative TypeName keys for a changed type.
-///
-/// File-private types are skipped: they are only visible in their own file, and
-/// references in the declaring file are rebuilt in the same write.
-#[allow(dead_code)]
-fn insert_type_changed_keys(changed: &mut ChangedKeys, scope: TypeScope, full_name: &SmolStr) {
-    changed.insert(DependencyKey::Type(scope, full_name.clone()));
-    if matches!(scope, TypeScope::File(_)) {
-        return;
-    }
-    changed.insert(DependencyKey::TypeName(full_name.clone()));
-    if let Some((_, bare)) = full_name.rsplit_once('.') {
-        changed.insert(DependencyKey::TypeName(SmolStr::new(bare)));
-    }
 }
 
 pub(crate) fn workspace_type_index_for(

@@ -262,6 +262,7 @@ return Ops
 #[test]
 fn duplicate_global_names_do_not_hide_surface_changes() {
     let file_id = FileId::new(307).expect("valid file id");
+    let consumer_id = FileId::new(309).expect("valid file id");
     let mut files = BTreeMap::new();
     let initial = "function Overloaded() end\nfunction Overloaded(value) return value end\n";
     files.insert(
@@ -269,6 +270,13 @@ fn duplicate_global_names_do_not_hide_surface_changes() {
         FileState {
             path: diff_root().join("duplicate_globals.lua"),
             text: initial.to_string(),
+        },
+    );
+    files.insert(
+        consumer_id,
+        FileState {
+            path: diff_root().join("duplicate_globals_use.lua"),
+            text: "local value = Overloaded\nreturn value\n".to_string(),
         },
     );
     let mut db = build_fresh(&files);
@@ -280,6 +288,297 @@ fn duplicate_global_names_do_not_hide_surface_changes() {
     );
     files.get_mut(&file_id).expect("file").text = updated.to_string();
     assert_incremental_matches_fresh(&db, &files, "duplicate global declaration order change");
+}
+
+#[test]
+fn field_type_change_refreshes_chained_member_references() {
+    let defs_id = FileId::new(601).expect("valid file id");
+    let use_id = FileId::new(602).expect("valid file id");
+    let initial = "\
+---@class FieldAlpha
+---@field hit integer
+local FieldAlpha = {}
+---@class FieldBeta
+---@field shot string
+local FieldBeta = {}
+---@class FieldHolder
+---@field child FieldAlpha
+local FieldHolder = {}
+return FieldHolder
+";
+    let updated = initial.replace("child FieldAlpha", "child FieldBeta");
+    let mut files = BTreeMap::new();
+    files.insert(
+        defs_id,
+        FileState {
+            path: diff_root().join("field_types.lua"),
+            text: initial.to_string(),
+        },
+    );
+    files.insert(
+        use_id,
+        FileState {
+            path: diff_root().join("field_types_use.lua"),
+            text: "local Holder = require(\"field_types\")\nlocal value = Holder.child.hit\nreturn value\n"
+                .to_string(),
+        },
+    );
+    let mut db = build_fresh(&files);
+    db.set_file(defs_id, Some(files[&defs_id].path.clone()), updated.clone());
+    files.get_mut(&defs_id).expect("defs file").text = updated;
+    assert_incremental_matches_fresh(
+        &db,
+        &files,
+        "field type change refreshes chained member refs",
+    );
+}
+
+#[test]
+fn base_class_change_refreshes_inherited_member_references() {
+    let defs_id = FileId::new(603).expect("valid file id");
+    let use_id = FileId::new(604).expect("valid file id");
+    let initial = "\
+---@class BaseOne
+---@field hit integer
+local BaseOne = {}
+---@class BaseTwo
+---@field shot string
+local BaseTwo = {}
+---@class SubChild: BaseOne
+local SubChild = {}
+return SubChild
+";
+    let updated = initial.replace("SubChild: BaseOne", "SubChild: BaseTwo");
+    let mut files = BTreeMap::new();
+    files.insert(
+        defs_id,
+        FileState {
+            path: diff_root().join("base_change.lua"),
+            text: initial.to_string(),
+        },
+    );
+    files.insert(
+        use_id,
+        FileState {
+            path: diff_root().join("base_change_use.lua"),
+            text: "local Child = require(\"base_change\")\nlocal value = Child.hit\nreturn value\n"
+                .to_string(),
+        },
+    );
+    let mut db = build_fresh(&files);
+    db.set_file(defs_id, Some(files[&defs_id].path.clone()), updated.clone());
+    files.get_mut(&defs_id).expect("defs file").text = updated;
+    assert_incremental_matches_fresh(
+        &db,
+        &files,
+        "base class change refreshes inherited member refs",
+    );
+}
+
+#[test]
+fn inferred_return_type_change_refreshes_chained_member_references() {
+    let defs_id = FileId::new(605).expect("valid file id");
+    let use_id = FileId::new(606).expect("valid file id");
+    let initial = "\
+---@class ReturnFoo
+---@field hit integer
+local ReturnFoo = {}
+---@class ReturnBar
+---@field shot string
+local ReturnBar = {}
+local function make()
+    return ReturnFoo
+end
+return make
+";
+    let updated = initial.replace("return ReturnFoo", "return ReturnBar");
+    let mut files = BTreeMap::new();
+    files.insert(
+        defs_id,
+        FileState {
+            path: diff_root().join("return_type.lua"),
+            text: initial.to_string(),
+        },
+    );
+    files.insert(
+        use_id,
+        FileState {
+            path: diff_root().join("return_type_use.lua"),
+            text: "local make = require(\"return_type\")\nlocal value = make().hit\nreturn value\n"
+                .to_string(),
+        },
+    );
+    let mut db = build_fresh(&files);
+    db.set_file(defs_id, Some(files[&defs_id].path.clone()), updated.clone());
+    files.get_mut(&defs_id).expect("defs file").text = updated;
+    assert_incremental_matches_fresh(
+        &db,
+        &files,
+        "inferred return type change refreshes chained member refs",
+    );
+}
+
+#[test]
+fn global_function_return_inference_change_refreshes_consumer() {
+    let defs_id = FileId::new(607).expect("valid file id");
+    let use_id = FileId::new(608).expect("valid file id");
+    let initial = "\
+---@class GlobalFoo
+---@field hit integer
+local GlobalFoo = {}
+---@class GlobalBar
+---@field shot string
+local GlobalBar = {}
+function MakeGlobal()
+    return GlobalFoo
+end
+";
+    let updated = initial.replace("return GlobalFoo", "return GlobalBar");
+    let mut files = BTreeMap::new();
+    files.insert(
+        defs_id,
+        FileState {
+            path: diff_root().join("global_return.lua"),
+            text: initial.to_string(),
+        },
+    );
+    files.insert(
+        use_id,
+        FileState {
+            path: diff_root().join("global_return_use.lua"),
+            text: "local value = MakeGlobal().hit\nreturn value\n".to_string(),
+        },
+    );
+    let mut db = build_fresh(&files);
+    db.set_file(defs_id, Some(files[&defs_id].path.clone()), updated.clone());
+    files.get_mut(&defs_id).expect("defs file").text = updated;
+    assert_incremental_matches_fresh(
+        &db,
+        &files,
+        "global function return inference change refreshes consumer",
+    );
+}
+
+#[test]
+fn type_alias_target_change_refreshes_chained_member_references() {
+    let defs_id = FileId::new(609).expect("valid file id");
+    let use_id = FileId::new(610).expect("valid file id");
+    let initial = "\
+---@class AliasAlpha
+---@field hit integer
+local AliasAlpha = {}
+---@class AliasBeta
+---@field shot string
+local AliasBeta = {}
+---@alias AliasTarget AliasAlpha
+---@class AliasHolder
+---@field child AliasTarget
+local AliasHolder = {}
+return AliasHolder
+";
+    let updated = initial.replace(
+        "---@alias AliasTarget AliasAlpha",
+        "---@alias AliasTarget AliasBeta",
+    );
+    let mut files = BTreeMap::new();
+    files.insert(
+        defs_id,
+        FileState {
+            path: diff_root().join("alias_types.lua"),
+            text: initial.to_string(),
+        },
+    );
+    files.insert(
+        use_id,
+        FileState {
+            path: diff_root().join("alias_types_use.lua"),
+            text: "local Holder = require(\"alias_types\")\nlocal value = Holder.child.hit\nreturn value\n"
+                .to_string(),
+        },
+    );
+    let mut db = build_fresh(&files);
+    db.set_file(defs_id, Some(files[&defs_id].path.clone()), updated.clone());
+    files.get_mut(&defs_id).expect("defs file").text = updated;
+    assert_incremental_matches_fresh(&db, &files, "type alias target change refreshes consumer");
+}
+
+#[test]
+fn namespace_change_refreshes_unqualified_consumer_references() {
+    let defs_id = FileId::new(611).expect("valid file id");
+    let use_id = FileId::new(612).expect("valid file id");
+    let initial = "\
+---@namespace AlphaNs
+---@class NsThing
+---@field hit integer
+local NsThing = {}
+return NsThing
+";
+    let updated = initial.replace("---@namespace AlphaNs", "---@namespace BetaNs");
+    let mut files = BTreeMap::new();
+    files.insert(
+        defs_id,
+        FileState {
+            path: diff_root().join("namespace_types.lua"),
+            text: initial.to_string(),
+        },
+    );
+    files.insert(
+        use_id,
+        FileState {
+            path: diff_root().join("namespace_types_use.lua"),
+            text: "---@namespace AlphaNs\nlocal thing = NsThing\nlocal value = thing.hit\nreturn value\n"
+                .to_string(),
+        },
+    );
+    let mut db = build_fresh(&files);
+    db.set_file(defs_id, Some(files[&defs_id].path.clone()), updated.clone());
+    files.get_mut(&defs_id).expect("defs file").text = updated;
+    assert_incremental_matches_fresh(
+        &db,
+        &files,
+        "namespace change refreshes unqualified consumer",
+    );
+}
+
+#[test]
+fn require_reexport_chain_refreshes_consumer_references() {
+    let leaf_id = FileId::new(613).expect("valid file id");
+    let bridge_id = FileId::new(614).expect("valid file id");
+    let use_id = FileId::new(615).expect("valid file id");
+    let initial = "\
+---@class LeafValue
+---@field hit integer
+local LeafValue = {}
+return LeafValue
+";
+    let updated = initial.replace("---@field hit integer", "---@field hit string");
+    let mut files = BTreeMap::new();
+    files.insert(
+        leaf_id,
+        FileState {
+            path: diff_root().join("reexport_leaf.lua"),
+            text: initial.to_string(),
+        },
+    );
+    files.insert(
+        bridge_id,
+        FileState {
+            path: diff_root().join("reexport_bridge.lua"),
+            text: "local Leaf = require(\"reexport_leaf\")\nreturn Leaf\n".to_string(),
+        },
+    );
+    files.insert(
+        use_id,
+        FileState {
+            path: diff_root().join("reexport_use.lua"),
+            text: "local Bridge = require(\"reexport_bridge\")\nlocal value = Bridge.hit\nreturn value\n"
+                .to_string(),
+        },
+    );
+    let mut db = build_fresh(&files);
+    db.set_file(leaf_id, Some(files[&leaf_id].path.clone()), updated.clone());
+    files.get_mut(&leaf_id).expect("leaf file").text = updated;
+    assert_incremental_matches_fresh(&db, &files, "require re-export chain refreshes consumer");
 }
 
 #[test]
@@ -369,6 +668,27 @@ function Lib.get()
 end
 return Lib
 ",
+    "\
+---@class RandomAlpha
+---@field hit integer
+local RandomAlpha = {}
+---@class RandomBeta
+---@field shot string
+local RandomBeta = {}
+---@class RandomHolder
+---@field child RandomAlpha
+local RandomHolder = {}
+return RandomHolder
+",
+    "\
+---@class RandomBase
+---@field hit integer
+local RandomBase = {}
+---@class RandomSub: RandomBase
+---@field shot string
+local RandomSub = {}
+return RandomSub
+",
     "return {}\n",
 ];
 
@@ -378,6 +698,8 @@ const MAIN_VARIANTS: &[&str] = &[
     "---@class Local\nlocal L = {}\nlocal M = require(\"{mod}\")\nlocal x = M.value\nreturn x\n",
     "---@namespace Ns\nlocal t = Thing\nreturn t\n",
     "local s = Shared\nreturn s\n",
+    "local M = require(\"{mod}\")\nlocal value = M.child.hit\nreturn value\n",
+    "local M = require(\"{mod}\")\nlocal value = M.hit\nreturn value\n",
 ];
 
 const CONSUMER_VARIANTS: &[&str] = &[
@@ -385,6 +707,7 @@ const CONSUMER_VARIANTS: &[&str] = &[
     "local t = {}\nfunction t.f()\n    return 1\nend\nreturn t.f()\n",
     "---@class Child: Lib\nlocal C = {}\nreturn C\n",
     "---@return string\n---@return nil, string err\nfunction f()\nend\nreturn f\n",
+    "local M = require(\"{mod}\")\nlocal value = M.child.hit\nreturn value\n",
 ];
 
 struct Scenario {
