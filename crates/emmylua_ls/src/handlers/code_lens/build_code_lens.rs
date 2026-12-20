@@ -39,7 +39,10 @@ impl SemanticIdData {
     }
 
     pub fn to_semantic_id(&self) -> Option<SemanticId> {
-        let file_id = emmylua_code_analysis::FileId::new(self.file_id);
+        let file_id = emmylua_code_analysis::FileId::new(self.file_id).ok()?;
+        if self.range.0 > self.range.1 {
+            return None;
+        }
         let range = rowan::TextRange::new(self.range.0.into(), self.range.1.into());
         match self.kind.as_str() {
             "Decl" => Some(SemanticId::decl(file_id, range)),

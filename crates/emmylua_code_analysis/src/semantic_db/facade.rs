@@ -664,7 +664,7 @@ impl<'db> AnalysisView<'db> {
             }
             // Anonymous table literal: projected to TableConst (preserves synthetic identity (file, range) for member queries).
             TypeShell::Table(table_id) => LuaType::TableConst(InFiled::new(
-                FileId::new(table_id.file_id),
+                FileId::new(table_id.file_id).expect("valid file id"),
                 TextRange::new(TextSize::from(table_id.start), TextSize::from(table_id.end)),
             )),
             // Array: recursively project the base type.

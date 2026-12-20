@@ -1,11 +1,53 @@
 use std::cmp;
+use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Eq, PartialEq, Hash, Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct FileId {
     pub id: u32,
 }
+
+/// Why a raw `u32` cannot be used as a [`FileId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidFileIdReason {
+    /// `u32::MAX` is reserved for the virtual/removed slot marker.
+    Virtual,
+    /// Above the documented [`FileId::MAX_ID`] hard limit.
+    OutOfRange,
+    /// Not a live file id in the target database.
+    NotInDatabase,
+}
+
+/// Validation error returned when constructing or addressing a [`FileId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidFileId {
+    pub id: u32,
+    pub reason: InvalidFileIdReason,
+}
+
+impl InvalidFileId {
+    pub fn new(id: u32, reason: InvalidFileIdReason) -> Self {
+        Self { id, reason }
+    }
+}
+
+impl fmt::Display for InvalidFileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.reason {
+            InvalidFileIdReason::Virtual => write!(f, "file id {} is the virtual marker", self.id),
+            InvalidFileIdReason::OutOfRange => {
+                write!(f, "file id {} is outside the valid id space", self.id)
+            }
+            InvalidFileIdReason::NotInDatabase => {
+                write!(f, "file id {} does not belong to this database", self.id)
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidFileId {}
 
 impl Serialize for FileId {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -22,22 +64,40 @@ impl<'de> Deserialize<'de> for FileId {
         D: Deserializer<'de>,
     {
         let id = u32::deserialize(deserializer)?;
-        Ok(FileId { id })
+        FileId::new(id).map_err(serde::de::Error::custom)
     }
 }
 
 impl FileId {
-    pub fn new(id: u32) -> Self {
+    /// Hard upper bound for user-visible file ids.
+    ///
+    /// Kept well below `u32::MAX` so a corrupted/adversarial raw id cannot
+    /// collide with [`FileId::VIRTUAL`] or be mistaken for a valid allocator
+    /// result. Normal databases allocate ids sequentially from zero.
+    pub const MAX_ID: u32 = (1 << 30) - 1;
+
+    /// Validates and constructs a file id.
+    ///
+    /// The virtual marker and ids above [`FileId::MAX_ID`] are rejected. A
+    /// syntactically valid id still has to belong to the target database when
+    /// passed to a database write API.
+    pub fn new(id: u32) -> Result<Self, InvalidFileId> {
+        if id == FileId::VIRTUAL.id {
+            Err(InvalidFileId::new(id, InvalidFileIdReason::Virtual))
+        } else if id > FileId::MAX_ID {
+            Err(InvalidFileId::new(id, InvalidFileIdReason::OutOfRange))
+        } else {
+            Ok(FileId { id })
+        }
+    }
+
+    /// Trusted constructor for ids produced by the database allocator or
+    /// already validated by deserialization.
+    pub(crate) fn from_raw(id: u32) -> Self {
         FileId { id }
     }
 
     pub const VIRTUAL: FileId = FileId { id: u32::MAX };
-}
-
-impl From<u32> for FileId {
-    fn from(id: u32) -> Self {
-        FileId { id }
-    }
 }
 
 impl PartialOrd for FileId {
@@ -81,11 +141,28 @@ mod tests {
 
     #[test]
     fn test_file_id_new_and_virtual() {
-        let new_file_id = FileId::new(0);
+        let new_file_id = FileId::new(0).expect("zero is a valid file id");
         assert_eq!(new_file_id.id, 0);
 
         let virtual_id = FileId::VIRTUAL;
         assert_eq!(virtual_id.id, u32::MAX);
+
+        assert_eq!(
+            FileId::new(u32::MAX)
+                .expect_err("virtual id must be rejected")
+                .reason,
+            InvalidFileIdReason::Virtual
+        );
+        assert_eq!(
+            FileId::new(FileId::MAX_ID + 1)
+                .expect_err("out of range id must be rejected")
+                .reason,
+            InvalidFileIdReason::OutOfRange
+        );
+        assert_eq!(
+            FileId::new(FileId::MAX_ID).expect("max id is valid").id,
+            FileId::MAX_ID
+        );
     }
 
     #[test]

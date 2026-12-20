@@ -250,7 +250,7 @@ pub struct DocModel {
 
 impl DocModel {
     pub fn build(analysis: &EmmyLuaAnalysis) -> Self {
-        let db = &analysis.db;
+        let db = analysis.db();
 
         let mut file_ids = db.file_ids();
         file_ids.sort();
@@ -1041,7 +1041,7 @@ fn member_file_id(id: &SemanticId) -> FileId {
         SemanticId::Member(key) => key.file_id,
         SemanticId::Decl(key) => key.file_id,
         SemanticId::Signature(key) => key.file_id,
-        _ => FileId::new(0),
+        _ => FileId::new(0).expect("valid file id"),
     }
 }
 

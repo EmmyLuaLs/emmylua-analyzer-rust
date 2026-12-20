@@ -24,7 +24,7 @@ pub fn resolve_code_lens(
     match data {
         CodeLensData::Member(data) => {
             let semantic_id = data.to_semantic_id()?;
-            let file_id = emmylua_code_analysis::FileId::new(data.file_id);
+            let file_id = emmylua_code_analysis::FileId::new(data.file_id).ok()?;
             let results = member_reference_ranges(db, &semantic_id, true)
                 .into_iter()
                 .filter_map(|(fid, range)| location_of(db, fid, range))
@@ -42,7 +42,7 @@ pub fn resolve_code_lens(
         }
         CodeLensData::DeclId(data) => {
             let semantic_id = data.to_semantic_id()?;
-            let file_id = emmylua_code_analysis::FileId::new(data.file_id);
+            let file_id = emmylua_code_analysis::FileId::new(data.file_id).ok()?;
             let results = decl_reference_ranges(db, &semantic_id, true)
                 .into_iter()
                 .filter_map(|(fid, range)| location_of(db, fid, range))

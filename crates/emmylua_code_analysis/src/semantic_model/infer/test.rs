@@ -252,7 +252,7 @@ fn test_substitute_nested_variants_keeps_instance_range() {
     let range = rowan::TextRange::new(rowan::TextSize::from(11), rowan::TextSize::from(22));
     let instance = LT::Instance(Rc::new(LuaInstanceType::new(
         tpl_t,
-        InFiled::new(FileId::new(7), range),
+        InFiled::new(FileId::new(7).expect("valid file id"), range),
     )));
     let substituted = substitute(&instance, &bindings);
     let LT::Instance(sub_instance) = substituted else {
