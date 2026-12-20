@@ -65,12 +65,17 @@ pub(crate) fn apply_file_to_workspace_indexes(
     // avoid holding a borrow of `db` across the mutation loop.
     let ws_ids = db.all_workspace_ids().to_vec();
     let target_ws = file_workspace_id(db, file_id).unwrap_or(WorkspaceId::Main);
+    let replacing_contribution = old_exports.is_some()
+        && new_exports.is_some()
+        && old_workspace.unwrap_or(WorkspaceId::Main) == target_ws;
 
     for ws_id in &ws_ids {
         if let Some(index) = db.workspace_index.types.get_mut(ws_id) {
             index.remove_file(file_id);
         }
-        if let Some(index) = db.workspace_index.members.get_mut(ws_id) {
+        if let Some(index) = db.workspace_index.members.get_mut(ws_id)
+            && !(replacing_contribution && *ws_id == target_ws)
+        {
             index.remove_file(file_id);
         }
         if let Some(index) = db.workspace_index.decls.get_mut(ws_id) {
@@ -79,7 +84,9 @@ pub(crate) fn apply_file_to_workspace_indexes(
         if let Some(index) = db.workspace_index.deprecated.get_mut(ws_id) {
             index.remove_file(file_id);
         }
-        if let Some(index) = db.workspace_index.references.get_mut(ws_id) {
+        if let Some(index) = db.workspace_index.references.get_mut(ws_id)
+            && !(replacing_contribution && *ws_id == target_ws)
+        {
             index.remove_file(file_id);
         }
     }
@@ -104,7 +111,11 @@ pub(crate) fn apply_file_to_workspace_indexes(
             index.add_file(target_ws, file_id, exports);
         }
         if let Some(index) = db.workspace_index.members.get_mut(&target_ws) {
-            index.add_file(file_id, exports);
+            if replacing_contribution {
+                index.replace_file(file_id, exports);
+            } else {
+                index.add_file(file_id, exports);
+            }
         }
         if let Some(index) = db.workspace_index.decls.get_mut(&target_ws) {
             index.add_file(file_id, exports);
@@ -123,6 +134,9 @@ pub(crate) fn apply_file_to_workspace_indexes(
     if let Some(references) = new_references
         && let Some(index) = db.workspace_index.references.get_mut(&target_ws)
     {
+        if replacing_contribution {
+            index.remove_file(file_id);
+        }
         index.add_file(file_id, references);
     }
 }
@@ -206,11 +220,16 @@ pub(crate) fn rebuild_file_after_write(
     );
 
     let references = Arc::new(build_file_references(db, file_id));
+    let references_unchanged = old_references.as_deref() == Some(references.as_ref());
+    let reference_entry_kept = old_exports.is_some()
+        && old_workspace.unwrap_or(WorkspaceId::Main) == workspace_id.unwrap_or(WorkspaceId::Main);
     db.files
         .get_mut(&file_id)
         .expect("file cache must exist after write")
         .references = Arc::clone(&references);
-    apply_file_reference_index(db, file_id, Arc::clone(&references));
+    if !references_unchanged || !reference_entry_kept {
+        apply_file_reference_index(db, file_id, Arc::clone(&references));
+    }
 
     // With no registered roots and no explicit main root, module names are derived
     // from the common path root, so a path change can affect other files' entries.
@@ -601,11 +620,15 @@ pub(crate) fn refresh_dependent_references(
     old_references: Option<&FileReferences>,
     new_references: Option<&FileReferences>,
 ) {
-    if let Some(references) = old_references {
-        remove_file_dependencies(db, changed_file_id, &references.deps);
-    }
-    if let Some(references) = new_references {
-        add_file_dependencies(db, changed_file_id, &references.deps);
+    if old_references.map(|references| &references.deps)
+        != new_references.map(|references| &references.deps)
+    {
+        if let Some(references) = old_references {
+            remove_file_dependencies(db, changed_file_id, &references.deps);
+        }
+        if let Some(references) = new_references {
+            add_file_dependencies(db, changed_file_id, &references.deps);
+        }
     }
 
     let mut published = ChangedKeys::default();

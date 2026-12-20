@@ -179,7 +179,14 @@ impl WorkspaceMemberIndex {
             .and_then(|bucket| bucket.named(name))
     }
 
-    pub(crate) fn remove_file(&mut self, file_id: FileId) {
+    fn remove_file_entries(
+        &mut self,
+        file_id: FileId,
+    ) -> (
+        HashSet<SemanticId>,
+        HashSet<OwnerId>,
+        HashSet<(OwnerId, Arc<[LuaMemberKey]>)>,
+    ) {
         let mut removed_by_path: HashMap<(OwnerId, Arc<[LuaMemberKey]>), HashSet<SemanticId>> =
             HashMap::new();
         if let Some(entries) = self.by_file_paths.remove(&file_id) {
@@ -201,8 +208,6 @@ impl WorkspaceMemberIndex {
                 touched_paths.insert((root, path));
             }
         }
-        self.rebuild_path_caches(touched_paths);
-
         let mut touched_raw: HashSet<SemanticId> = HashSet::new();
         let mut removed_raw: HashMap<SemanticId, HashSet<SemanticId>> = HashMap::new();
         if let Some(keys) = self.by_file.remove(&file_id) {
@@ -217,8 +222,6 @@ impl WorkspaceMemberIndex {
                 touched_raw.insert(owner);
             }
         }
-        Self::rebuild_owner_caches(&mut self.owners, touched_raw);
-
         let mut touched_canonical: HashSet<OwnerId> = HashSet::new();
         let mut removed_canonical: HashMap<OwnerId, HashSet<SemanticId>> = HashMap::new();
         if let Some(keys) = self.by_file_owner_id.remove(&file_id) {
@@ -236,7 +239,13 @@ impl WorkspaceMemberIndex {
                 touched_canonical.insert(owner);
             }
         }
-        Self::rebuild_owner_caches(&mut self.owners_by_id, touched_canonical);
+        (touched_raw, touched_canonical, touched_paths)
+    }
+
+    pub(crate) fn remove_file(&mut self, file_id: FileId) {
+        let (touched_raw, touched_canonical, touched_paths) = self.remove_file_entries(file_id);
+        self.rebuild_touched_caches(touched_raw, touched_canonical);
+        self.rebuild_path_caches(touched_paths);
     }
 
     /// Insert one file's member contributions without rebuilding aggregate caches.
@@ -332,6 +341,25 @@ impl WorkspaceMemberIndex {
         let mut touched_raw: HashSet<SemanticId> = HashSet::new();
         let mut touched_canonical: HashSet<OwnerId> = HashSet::new();
         let mut touched_paths = HashSet::new();
+        let (keys, canonical_keys, path_keys) = self.add_file_inner(
+            exports,
+            &mut touched_raw,
+            &mut touched_canonical,
+            &mut touched_paths,
+        );
+        self.rebuild_touched_caches(touched_raw, touched_canonical);
+        self.rebuild_path_caches(touched_paths);
+        self.by_file.insert(file_id, keys);
+        self.by_file_owner_id.insert(file_id, canonical_keys);
+        self.by_file_paths.insert(file_id, path_keys);
+    }
+
+    /// Replace one file's contribution and rebuild the touched owner/path
+    /// caches once, instead of rebuilding them after removal and again after
+    /// insertion.
+    pub(crate) fn replace_file(&mut self, file_id: FileId, exports: &FileExports) {
+        let (mut touched_raw, mut touched_canonical, mut touched_paths) =
+            self.remove_file_entries(file_id);
         let (keys, canonical_keys, path_keys) = self.add_file_inner(
             exports,
             &mut touched_raw,
