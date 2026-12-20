@@ -221,7 +221,7 @@ mod tests {
         let output_path = report_path("finding");
         let mut writer = GitlabOutputWriter::new(OutputDestination::File(output_path.clone()));
 
-        writer.write(&analysis.db, file_id, vec![diagnostic]);
+        writer.write(analysis.db(), file_id, vec![diagnostic]);
         writer.finish();
         let actual = serde_json::from_str::<serde_json::Value>(
             &std::fs::read_to_string(&output_path).unwrap(),

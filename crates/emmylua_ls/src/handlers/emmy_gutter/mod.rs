@@ -34,9 +34,9 @@ pub async fn on_emmy_gutter_handler(
         move |analysis| {
             let file_id = analysis.get_file_id(&uri)?;
             let model = analysis.semantic_model(file_id);
-            let document = analysis.db.document(file_id)?;
+            let document = analysis.db().document(file_id)?;
             let emmyrc = analysis.get_emmyrc();
-            build_gutter_infos(&model, &document, &analysis.db, &emmyrc)
+            build_gutter_infos(&model, &document, analysis.db(), &emmyrc)
         },
     )
     .await
@@ -185,7 +185,7 @@ pub async fn on_emmy_gutter_detail_handler(
     };
     snapshot_query(context.analysis(), cancel_token, move |analysis| {
         let locations = Mutex::new(Vec::new());
-        analysis.db.parallel_for_each_file(|file_id, model| {
+        analysis.db().parallel_for_each_file(|file_id, model| {
             let Some(facts) = model.file_facts() else {
                 return;
             };

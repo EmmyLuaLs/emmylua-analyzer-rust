@@ -21,11 +21,11 @@ pub async fn on_document_link_handler(
         let file_id = analysis.get_file_id(&uri)?;
         let semantic_model = analysis.semantic_model(file_id);
         let root = semantic_model.chunk()?;
-        let document = analysis.db.document(file_id)?;
+        let document = analysis.db().document(file_id)?;
         let emmyrc = analysis.get_emmyrc();
 
         build_links(
-            &analysis.db,
+            analysis.db(),
             &semantic_model,
             root.syntax(),
             &document,

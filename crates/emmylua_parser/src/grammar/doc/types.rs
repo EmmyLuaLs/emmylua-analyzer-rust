@@ -11,6 +11,15 @@ use super::tag::parse_generic_decl_list;
 use super::{expect_token, if_token_bump, parse_description};
 
 pub fn parse_type(p: &mut LuaDocParser) -> DocParseResult {
+    if !p.try_enter_recursion() {
+        return Err(p.report_recursion_limit());
+    }
+    let result = parse_type_impl(p);
+    p.leave_recursion();
+    result
+}
+
+fn parse_type_impl(p: &mut LuaDocParser) -> DocParseResult {
     if p.current_token() == LuaTokenKind::TkDocContinueOr {
         return parse_multi_line_union_type(p);
     }
@@ -104,6 +113,15 @@ fn parse_extends_conditional_type(
 // keyof <type>, -1
 // <type> | <type> , <type> & <type>, <type> in keyof <type>
 fn parse_sub_type(p: &mut LuaDocParser, limit: i32) -> DocParseResult {
+    if !p.try_enter_recursion() {
+        return Err(p.report_recursion_limit());
+    }
+    let result = parse_sub_type_impl(p, limit);
+    p.leave_recursion();
+    result
+}
+
+fn parse_sub_type_impl(p: &mut LuaDocParser, limit: i32) -> DocParseResult {
     let uop = LuaOpKind::to_type_unary_operator(p.current_token());
     let mut cm = if uop != LuaTypeUnaryOperator::None {
         let range = p.current_token_range();

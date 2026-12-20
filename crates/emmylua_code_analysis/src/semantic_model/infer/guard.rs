@@ -121,7 +121,11 @@ mod tests {
     use crate::FileId;
 
     fn table(id: u32, start: u32, end: u32) -> InferGuardKey {
-        InFiled::new(FileId::new(id), TextRange::new(start.into(), end.into())).into()
+        InFiled::new(
+            FileId::new(id).expect("valid file id"),
+            TextRange::new(start.into(), end.into()),
+        )
+        .into()
     }
 
     #[test]

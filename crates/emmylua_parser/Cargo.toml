@@ -19,6 +19,9 @@ rowan.workspace = true
 rust-i18n.workspace = true
 serde.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [package.metadata.i18n]
 available-locales = ["en", "zh_CN", "zh_HK"]
 default-locale = "en"

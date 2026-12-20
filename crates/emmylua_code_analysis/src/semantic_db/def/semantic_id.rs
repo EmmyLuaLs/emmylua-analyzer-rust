@@ -46,6 +46,10 @@ pub struct SignatureKey {
 pub enum SemanticId {
     Decl(DeclKey),
     Member(MemberDeclKey),
+    /// Logical named-type identity `(scope, full_name)`, not a declaration
+    /// site. Multiple same-name definitions / partial classes intentionally
+    /// share this id; use `Decl` or `Member` when a concrete definition
+    /// location is required.
     TypeDef(ArcIntern<TypeDefKey>),
     Signature(SignatureKey),
     /// Unresolved global name reference (phase 2 associates it with the real definition).

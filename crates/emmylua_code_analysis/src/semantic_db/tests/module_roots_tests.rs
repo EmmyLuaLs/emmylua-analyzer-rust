@@ -24,7 +24,7 @@ fn setup(roots: &[&str], mapping: Option<(&str, &str)>) -> SemanticDatabase {
     db
 }
 fn file(db: &mut SemanticDatabase, id: u32, path: &str, source: &str) -> FileId {
-    let id = FileId::new(id);
+    let id = FileId::new(id).expect("valid file id");
     db.set_file(id, Some(root().join(path)), source.into());
     id
 }
@@ -145,7 +145,7 @@ fn callers_without_registered_roots_keep_global_resolution() {
     file(&mut db, 1, "a/helper.lua", "return {}");
     file(&mut db, 2, "b/helper.lua", "return {}");
     let outside = file(&mut db, 3, "outside/control.lua", "");
-    for caller in [outside, FileId::new(12345)] {
+    for caller in [outside, FileId::new(12345).expect("valid file id")] {
         for name in ["helper", "missing"] {
             assert_eq!(db.module_file_from(name, caller), db.module_file_of(name));
         }

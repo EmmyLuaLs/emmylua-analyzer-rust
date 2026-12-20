@@ -505,7 +505,7 @@ fn build_node_semantic_token(
                 LuaVarExpr::IndexExpr(index_expr) => {
                     let name = index_expr.get_index_name_token()?;
                     builder.push_with_modifier(
-                        &name,
+                        name.syntax(),
                         SemanticTokenTypeKind::Method,
                         SemanticTokenModifierKind::DECLARATION,
                     );
@@ -522,13 +522,11 @@ fn build_node_semantic_token(
             }
         }
         LuaAst::LuaIndexExpr(index_expr) => {
-            if let Some(name_token) = index_expr.get_index_name_token()
-                && name_token.kind() == LuaTokenKind::TkName.into()
-            {
-                if builder.contains_token(&name_token) {
+            if let Some(name_token) = index_expr.get_index_name_token() {
+                if builder.contains_token(name_token.syntax()) {
                     return Some(());
                 }
-                handle_name_node(model, builder, index_expr.syntax(), &name_token);
+                handle_name_node(model, builder, index_expr.syntax(), name_token.syntax());
             }
         }
         LuaAst::LuaDocTagAttributeUse(tag_use) => {

@@ -1,3 +1,4 @@
+use crate::util;
 mod analysis_state;
 mod client;
 mod client_id;
@@ -5,6 +6,7 @@ mod diagnostic_service;
 mod lsp_features;
 mod pull_cache;
 mod query_runner;
+mod recovery;
 mod snapshot;
 mod status_bar;
 mod update_queue;
@@ -20,6 +22,7 @@ use lsp_server::{Connection, ErrorCode, RequestId, Response};
 use lsp_types::ClientCapabilities;
 pub use pull_cache::RequestManager;
 pub use query_runner::{CancelSource, RequestOutcome, analysis_query, snapshot_query};
+pub(crate) use recovery::RecoverySettings;
 pub use snapshot::ServerContextSnapshot;
 pub use status_bar::ProgressTask;
 pub use status_bar::StatusBar;
@@ -33,7 +36,6 @@ use crate::context::snapshot::ServerContextInner;
 use crate::util::catch_unwind;
 
 pub struct ServerContext {
-    cancellations: Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
     inner: Arc<ServerContextInner>,
 }
 
@@ -59,6 +61,7 @@ impl ServerContext {
         )));
 
         let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (fatal_tx, _) = tokio::sync::watch::channel(None);
         let inner = Arc::new(ServerContextInner {
             analysis,
             client,
@@ -68,13 +71,14 @@ impl ServerContext {
             lsp_features,
             request_manager: Arc::new(RequestManager::new()),
             update_tx,
+            cancellations: Arc::new(Mutex::new(HashMap::new())),
+            recovery_lock: Arc::new(Mutex::new(())),
+            recovery_settings: Arc::new(std::sync::Mutex::new(RecoverySettings::default())),
+            fatal_tx,
         });
         spawn_update_queue(inner.clone(), update_rx);
 
-        ServerContext {
-            cancellations: Arc::new(Mutex::new(HashMap::new())),
-            inner,
-        }
+        ServerContext { inner }
     }
 
     pub fn snapshot(&self) -> ServerContextSnapshot {
@@ -94,16 +98,24 @@ impl ServerContext {
         let cancel_token = CancellationToken::new();
 
         {
-            let mut cancellations = self.cancellations.lock().await;
+            let mut cancellations = self.inner.cancellations.lock().await;
             cancellations.insert(req_id.clone(), cancel_token.clone());
         }
 
         let client = self.inner.client.clone();
-        let cancellations = self.cancellations.clone();
+        let cancellations = self.inner.cancellations.clone();
+        let snapshot = self.snapshot();
 
         tokio::spawn(async move {
             // Catch panics so every request still gets a response.
-            let res = catch_unwind(exec(cancel_token.clone())).await;
+            let res = catch_unwind(async {
+                #[cfg(test)]
+                if test_hooks::take_request_panic(&req_id) {
+                    panic!("injected request handler panic");
+                }
+                exec(cancel_token.clone()).await
+            })
+            .await;
 
             let response = match res {
                 Ok(RequestOutcome::Ready(value)) => Response::new_ok(req_id.clone(), value),
@@ -115,11 +127,32 @@ impl ServerContext {
                     ErrorCode::RequestCanceled as i32,
                     "cancel".to_string(),
                 ),
-                Err(_) => Response::new_err(
-                    req_id.clone(),
-                    ErrorCode::InternalError as i32,
-                    "internal error".to_string(),
-                ),
+                Err(payload) => {
+                    let detail = util::describe_panic(payload.as_ref());
+                    log::error!("request {:?} panicked: {}", req_id, detail);
+                    match snapshot
+                        .recover_after_panic(&format!("request {:?}", req_id))
+                        .await
+                    {
+                        Ok(()) => Response::new_err(
+                            req_id.clone(),
+                            ErrorCode::InternalError as i32,
+                            "internal error: request handler panicked; analysis state was rebuilt"
+                                .to_string(),
+                        ),
+                        Err(error) => {
+                            let message = format!(
+                                "internal error: request handler panicked ({detail}); analysis recovery failed: {error}"
+                            );
+                            snapshot.report_fatal(message.clone());
+                            Response::new_err(
+                                req_id.clone(),
+                                ErrorCode::InternalError as i32,
+                                message,
+                            )
+                        }
+                    }
+                }
             };
             client.send_response(response);
 
@@ -129,10 +162,18 @@ impl ServerContext {
     }
 
     pub async fn cancel(&self, req_id: RequestId) {
-        let cancellations = self.cancellations.lock().await;
+        let cancellations = self.inner.cancellations.lock().await;
         if let Some(cancel_token) = cancellations.get(&req_id) {
             cancel_token.cancel();
         }
+    }
+
+    pub(crate) fn fatal_receiver(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.inner.fatal_tx.subscribe()
+    }
+
+    pub(crate) fn fatal_error(&self) -> Option<String> {
+        self.inner.fatal_tx.borrow().clone()
     }
 
     pub async fn close(&self) {
@@ -145,5 +186,65 @@ impl ServerContext {
 
     pub async fn send_response(&self, response: Response) {
         self.inner.client.on_response(response).await;
+    }
+}
+
+/// Test-only panic/failure injection points. They are keyed by request id,
+/// notification URI or recovery origin so tests running in parallel cannot
+/// consume each other's armed hook.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use lsp_server::RequestId;
+    use lsp_types::Uri;
+    use std::sync::Mutex;
+
+    static REQUEST_PANIC: Mutex<Option<RequestId>> = Mutex::new(None);
+    static UPDATE_PANIC: Mutex<Option<Uri>> = Mutex::new(None);
+    static REBUILD_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+    pub(crate) fn arm_request_panic(id: &RequestId) {
+        *REQUEST_PANIC
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.clone());
+    }
+
+    pub(crate) fn take_request_panic(id: &RequestId) -> bool {
+        take_if_matches(&REQUEST_PANIC, |armed| armed == id)
+    }
+
+    pub(crate) fn arm_update_panic(uri: &Uri) {
+        *UPDATE_PANIC
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(uri.clone());
+    }
+
+    pub(crate) fn take_update_panic(uri: &Uri) -> bool {
+        take_if_matches(&UPDATE_PANIC, |armed| armed == uri)
+    }
+
+    pub(crate) fn maybe_panic_update(uri: &Uri) {
+        if take_update_panic(uri) {
+            panic!("injected update worker panic");
+        }
+    }
+
+    pub(crate) fn arm_rebuild_failure(origin: &str) {
+        *REBUILD_FAILURE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(origin.to_string());
+    }
+
+    pub(crate) fn take_rebuild_failure(origin: &str) -> bool {
+        take_if_matches(&REBUILD_FAILURE, |armed| armed == origin)
+    }
+
+    fn take_if_matches<T>(slot: &Mutex<Option<T>>, matches: impl FnOnce(&T) -> bool) -> bool {
+        let mut armed = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if armed.as_ref().is_some_and(matches) {
+            *armed = None;
+            true
+        } else {
+            false
+        }
     }
 }

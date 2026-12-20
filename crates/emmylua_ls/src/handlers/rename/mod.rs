@@ -49,7 +49,7 @@ pub async fn on_prepare_rename_handler(
     snapshot_query(context.analysis(), cancel_token, move |analysis| {
         let file_id = analysis.get_file_id(&uri)?;
         let model = analysis.semantic_model(file_id);
-        let document = analysis.db.document(file_id)?;
+        let document = analysis.db().document(file_id)?;
         let root = model.chunk()?;
         let position_offset =
             document.get_offset(position.line as usize, position.character as usize)?;
@@ -94,7 +94,7 @@ pub fn rename(
     new_name: String,
 ) -> Option<WorkspaceEdit> {
     let model = analysis.semantic_model(file_id);
-    let document = analysis.db.document(file_id)?;
+    let document = analysis.db().document(file_id)?;
     let root = model.chunk()?;
     let position_offset =
         document.get_offset(position.line as usize, position.character as usize)?;
@@ -117,7 +117,7 @@ pub fn rename(
         }
     };
 
-    rename_references(&model, &analysis.db, token, new_name)
+    rename_references(&model, analysis.db(), token, new_name)
 }
 
 #[allow(clippy::mutable_key_type)]

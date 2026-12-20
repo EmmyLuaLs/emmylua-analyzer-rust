@@ -3503,10 +3503,8 @@ fn format_index_access_ir(
 }
 
 fn format_named_index_key_ir(expr: &LuaIndexExpr) -> Vec<DocIR> {
-    if let Some(name_token) = expr.get_index_name_token()
-        && name_token.kind() == LuaTokenKind::TkName.into()
-    {
-        return vec![ir::source_token(name_token)];
+    if let Some(name_token) = expr.get_index_name_token() {
+        return vec![ir::source_token(name_token.syntax().clone())];
     }
 
     match expr.get_index_key() {

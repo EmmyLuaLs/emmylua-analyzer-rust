@@ -39,7 +39,10 @@ impl SemanticIdData {
     }
 
     pub fn to_semantic_id(&self) -> Option<SemanticId> {
-        let file_id = emmylua_code_analysis::FileId::new(self.file_id);
+        let file_id = emmylua_code_analysis::FileId::new(self.file_id).ok()?;
+        if self.range.0 > self.range.1 {
+            return None;
+        }
         let range = rowan::TextRange::new(self.range.0.into(), self.range.1.into());
         match self.kind.as_str() {
             "Decl" => Some(SemanticId::decl(file_id, range)),
@@ -79,7 +82,7 @@ fn add_func_stat_code_lens(
             let semantic_id = model.find_decl(index_expr.syntax().clone().into())?;
             let data = CodeLensData::Member(SemanticIdData::from_semantic_id(&semantic_id));
             let index_name_token = index_expr.get_index_name_token()?;
-            let range = document.to_lsp_range(index_name_token.text_range())?;
+            let range = document.to_lsp_range(index_name_token.get_range())?;
             result.push(CodeLens {
                 range,
                 command: None,

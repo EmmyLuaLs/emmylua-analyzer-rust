@@ -146,6 +146,11 @@ impl<'db> SemanticModel<'db> {
     pub(crate) fn db(&self) -> &'db SemanticDatabase {
         self.view.db()
     }
+
+    /// Revision of the database this model was created from.
+    pub fn revision(&self) -> crate::semantic_db::SemanticRevision {
+        self.view.db().revision()
+    }
     pub(crate) fn analysis(&self) -> AnalysisView<'db> {
         self.view.analysis()
     }

@@ -272,7 +272,7 @@ fn is_setmetatable_call(call: &LuaCallExpr) -> bool {
         }
         LuaExpr::IndexExpr(index_expr) => index_expr
             .get_index_name_token()
-            .is_some_and(|name| name.text() == "setmetatable"),
+            .is_some_and(|name| name.get_name_text() == "setmetatable"),
         _ => false,
     })
 }

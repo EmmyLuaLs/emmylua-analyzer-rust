@@ -35,7 +35,7 @@ fn setup() -> SemanticDatabase {
 /// `C:/ws/a.lua` are absolute on Windows only, so using them made URI- and
 /// workspace-dependent tests pass there and fail elsewhere.
 fn set_test_file(db: &mut SemanticDatabase, file_id: u32, path: &str, source: &str) -> FileId {
-    let fid = FileId::new(file_id);
+    let fid = FileId::new(file_id).expect("valid file id");
     db.set_file(
         fid,
         Some(portable_test_file_in_root(path)),
@@ -62,7 +62,7 @@ fn set_test_file_portable(
     name: &str,
     source: &str,
 ) -> FileId {
-    let fid = FileId::new(file_id);
+    let fid = FileId::new(file_id).expect("valid file id");
     db.set_file(fid, Some(portable_test_path(name)), source.to_string());
     fid
 }
@@ -218,21 +218,21 @@ fn test_resolve_type_def_public_cross_file() {
 
     let def = db
         .analysis()
-        .resolve_type_def(FileId::new(2), "Foo")
+        .resolve_type_def(FileId::new(2).expect("valid file id"), "Foo")
         .expect("Foo resolves from other file");
     assert_eq!(def.name, "Foo");
     assert_eq!(def.full_name, "Foo");
-    assert_eq!(def.file_id, FileId::new(1));
+    assert_eq!(def.file_id, FileId::new(1).expect("valid file id"));
     assert_eq!(def.kind, TypeDefKind::Class);
     assert_eq!(def.visibility, TypeVisibility::Public);
     assert!(
         db.analysis()
-            .resolve_type_def(FileId::new(2), "Bar")
+            .resolve_type_def(FileId::new(2).expect("valid file id"), "Bar")
             .is_none()
     );
     assert!(
         db.analysis()
-            .resolve_type_def(FileId::new(2), "Missing")
+            .resolve_type_def(FileId::new(2).expect("valid file id"), "Missing")
             .is_none()
     );
 }
@@ -251,7 +251,7 @@ local Foo = {}",
 
     assert!(
         db.analysis()
-            .resolve_type_def(FileId::new(2), "Foo")
+            .resolve_type_def(FileId::new(2).expect("valid file id"), "Foo")
             .is_some(),
         "Foo should resolve before the text update"
     );
@@ -260,7 +260,7 @@ local Foo = {}",
     set_test_file(&mut db, 1, "def.lua", "local x = 1");
     assert!(
         db.analysis()
-            .resolve_type_def(FileId::new(2), "Foo")
+            .resolve_type_def(FileId::new(2).expect("valid file id"), "Foo")
             .is_none(),
         "Foo should no longer resolve after the text update"
     );
@@ -281,12 +281,12 @@ fn test_resolve_type_def_private_same_file_only() {
     // Resolves from the same file; not from other files (scope isolation).
     let in_file = db
         .analysis()
-        .resolve_type_def(FileId::new(1), "Foo")
+        .resolve_type_def(FileId::new(1).expect("valid file id"), "Foo")
         .expect("same file");
     assert_eq!(in_file.visibility, TypeVisibility::Private);
     assert!(
         db.analysis()
-            .resolve_type_def(FileId::new(2), "Foo")
+            .resolve_type_def(FileId::new(2).expect("valid file id"), "Foo")
             .is_none()
     );
 }
@@ -305,17 +305,17 @@ fn test_resolve_type_def_prefers_same_file_private_over_global() {
 
     let in_a = db
         .analysis()
-        .resolve_type_def(FileId::new(1), "Foo")
+        .resolve_type_def(FileId::new(1).expect("valid file id"), "Foo")
         .expect("file1 Foo");
-    assert_eq!(in_a.file_id, FileId::new(1));
+    assert_eq!(in_a.file_id, FileId::new(1).expect("valid file id"));
     assert_eq!(in_a.visibility, TypeVisibility::Private);
 
     // file2 has no private Foo → resolves to the global Foo (defined in file2).
     let in_b = db
         .analysis()
-        .resolve_type_def(FileId::new(2), "Foo")
+        .resolve_type_def(FileId::new(2).expect("valid file id"), "Foo")
         .expect("file2 Foo");
-    assert_eq!(in_b.file_id, FileId::new(2));
+    assert_eq!(in_b.file_id, FileId::new(2).expect("valid file id"));
 }
 
 #[test]
@@ -333,15 +333,15 @@ fn test_resolve_type_def_namespace_qualified() {
     // In a namespace file, the bare name resolves through the qualified name to Global("pkg.Foo").
     let def = db
         .analysis()
-        .resolve_type_def(FileId::new(1), "Foo")
+        .resolve_type_def(FileId::new(1).expect("valid file id"), "Foo")
         .expect("qualified");
     assert_eq!(def.full_name, "pkg.Foo");
-    assert_eq!(def.file_id, FileId::new(1));
+    assert_eq!(def.file_id, FileId::new(1).expect("valid file id"));
 
     // In a non-namespace file, the bare name does not resolve (pkg.Foo is not a bare-name global).
     assert!(
         db.analysis()
-            .resolve_type_def(FileId::new(2), "Foo")
+            .resolve_type_def(FileId::new(2).expect("valid file id"), "Foo")
             .is_none()
     );
 }
@@ -442,7 +442,7 @@ fn test_decl_type_doc_annotation_named_type() {
         "a.lua",
         "---@class Foo\nlocal Foo = {}\n---@type Foo\nlocal a",
     );
-    let fid = FileId::new(1);
+    let fid = FileId::new(1).expect("valid file id");
 
     let facts = db.analysis().file_facts(fid).expect("facts");
     let a = decl_local(&facts, "a");
@@ -797,7 +797,7 @@ fn test_member_phase2_cross_file_resolution() {
         .find(|m| m.name == "x")
         .expect("member x")
         .clone();
-    assert_eq!(x_member.file_id, FileId::new(2));
+    assert_eq!(x_member.file_id, FileId::new(2).expect("valid file id"));
     assert_primitive(
         &db.analysis()
             .member_type(x_member.file_id, x_member.id.clone())
@@ -823,7 +823,10 @@ fn test_member_phase2_name_chain_resolution() {
         matches!(&n_member, SemanticId::Member(_)),
         "Name(\"M.N\") 应解析为成员"
     );
-    let facts_b = db.analysis().file_facts(FileId::new(2)).expect("facts B");
+    let facts_b = db
+        .analysis()
+        .file_facts(FileId::new(2).expect("valid file id"))
+        .expect("facts B");
     let _ = facts_b;
     // z is a member of N: members are declared with Name("M.N") as key and looked up by name key (cross-file).
     let zs = db
@@ -2448,7 +2451,7 @@ fn test_relative_fixture_paths_are_rejected_by_uri_and_workspace_lookup() {
     // A bare file name is relative everywhere, so both path-keyed layers reject it
     // on every platform: no URI can be derived, and no root is seen to contain it.
     let bare = PathBuf::from("a.lua");
-    let fid_bare = FileId::new(1);
+    let fid_bare = FileId::new(1).expect("valid file id");
     db.set_file(fid_bare, Some(bare.clone()), "local a = 1".to_string());
     assert_eq!(file_path_to_uri(&bare), None);
     assert_eq!(db.file_uri(fid_bare), None);
@@ -2460,7 +2463,7 @@ fn test_relative_fixture_paths_are_rejected_by_uri_and_workspace_lookup() {
     // way, so it belongs to no workspace on both.)
     let drive_letter_literal = format!("{}:/ws/a.lua", 'C');
     let drive_relative = PathBuf::from(&drive_letter_literal);
-    let fid_drive = FileId::new(2);
+    let fid_drive = FileId::new(2).expect("valid file id");
     db.set_file(
         fid_drive,
         Some(drive_relative.clone()),
@@ -2475,7 +2478,7 @@ fn test_relative_fixture_paths_are_rejected_by_uri_and_workspace_lookup() {
     );
 
     // Recorded under an absolute root, the same content resolves in both layers.
-    let fid_abs = FileId::new(3);
+    let fid_abs = FileId::new(3).expect("valid file id");
     db.set_file(
         fid_abs,
         Some(portable_test_file_in_root("a.lua")),
@@ -2869,7 +2872,8 @@ fn test_named_members_are_the_full_list_filtered_by_name() {
         .expect("local C");
     let all = query::members_of_owner(&db, owner.clone());
     assert!(
-        all.iter().any(|member| member.file_id == FileId::new(2)),
+        all.iter()
+            .any(|member| member.file_id == FileId::new(2).expect("valid file id")),
         "n.lua's members reach the owner through the canonical module bucket: {all:?}"
     );
     for name in ["f", "g", "x"] {

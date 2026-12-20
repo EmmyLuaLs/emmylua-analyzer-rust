@@ -57,6 +57,18 @@ use guards::{guarded_on_all_paths, literal_comparison, normalize_condition, unpa
 pub(super) use receiver::LocalTableFlow;
 use receiver::{member_type_after_receiver_assignment, receiver_assignment_keeps_value};
 
+/// Maximum nesting of branch-merge expansion while backtracking flow types.
+///
+/// `walk_decl` and `walk_member` recurse once per merge that cannot be skipped
+/// as pure. Long chains of `if` guards would otherwise consume one large stack
+/// frame per guard and overflow the default thread stack. The nesting depth is
+/// carried explicitly as `walk_depth` through the trace helpers (no global or
+/// thread-local state, so independent queries and re-entrant calls stay
+/// isolated). When the budget is exhausted the walk falls back to the
+/// declaration/member base type with the narrowings collected so far instead of
+/// recursing further; the existing memo still keeps the total work polynomial.
+const MAX_FLOW_WALK_DEPTH: usize = 64;
+
 /// Backtracking mode: point queries (within a path) versus branch-merge contributions (unreachable branches do not merge).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TraceMode {
@@ -142,6 +154,7 @@ fn type_of_decl_read_at(
         TraceMode::Point,
         &mut visited,
         &mut path,
+        0,
     )
     .unwrap_or_else(fallback)
 }
@@ -164,6 +177,7 @@ pub fn type_of_decl_at_flow_id(model: &SemanticModel, decl: &SemanticId, start: 
         TraceMode::Point,
         &mut visited,
         &mut path,
+        0,
     )
     .unwrap_or_else(fallback)
 }
@@ -182,8 +196,17 @@ pub fn type_of_member_at_flow_id(
     evaluate_member_trace(model, || {
         let mut visited = HashSet::new();
         let mut path = PathState::default();
-        trace_member(model, member, None, &tree, start, &mut visited, &mut path)
-            .map(|ty| ty.unwrap_or_else(fallback))
+        trace_member(
+            model,
+            member,
+            None,
+            &tree,
+            start,
+            &mut visited,
+            &mut path,
+            0,
+        )
+        .map(|ty| ty.unwrap_or_else(fallback))
     })
 }
 
@@ -234,6 +257,7 @@ fn type_of_decl_assign_contract_at(
         TraceMode::Point,
         &mut visited,
         &mut path,
+        0,
     )
     .unwrap_or_else(fallback)
 }
@@ -269,6 +293,7 @@ pub(super) fn original_decl_signatures_at(
         TraceMode::Point,
         &mut HashSet::new(),
         &mut PathState::default(),
+        0,
     );
     #[cfg(test)]
     flow_metrics::record_original_trace_work(
@@ -716,6 +741,7 @@ fn member_type_at(
                 assign_flow,
                 &mut visited,
                 &mut path,
+                0,
             )? {
                 #[cfg(test)]
                 flow_metrics::record_fast_member_hit();
@@ -730,10 +756,17 @@ fn member_type_at(
         ignore_guards,
         ..PathState::default()
     };
-    Ok(
-        trace_member(model, member, access, &tree, start, &mut visited, &mut path)?
-            .unwrap_or_else(fallback),
-    )
+    Ok(trace_member(
+        model,
+        member,
+        access,
+        &tree,
+        start,
+        &mut visited,
+        &mut path,
+        0,
+    )?
+    .unwrap_or_else(fallback))
 }
 
 fn runtime_member_matches_use(facts: &FileFacts, member: &Member, usage: &MemberUse) -> bool {
@@ -809,6 +842,7 @@ pub fn type_of_decl_before_at(
         TraceMode::Point,
         &mut visited,
         &mut path,
+        0,
     )
     .unwrap_or_else(fallback)
 }
@@ -840,6 +874,7 @@ pub fn type_of_member_before_at(
             node.antecedent.as_ref(),
             &mut visited,
             &mut path,
+            0,
         )
         .map(|ty| ty.unwrap_or_else(fallback))
     })
@@ -900,6 +935,7 @@ pub(super) fn type_of_expr_at_node(
                         skip_own_member_assign(&member_id, &flow_tree, flow_id, offset),
                         &mut HashSet::new(),
                         &mut PathState::default(),
+                        0,
                     )?;
                     match traced {
                         Some(ty) => ty,
@@ -2304,6 +2340,7 @@ fn finish_decl_frames(
     mut frames: Vec<DeclTraceFrame>,
     purpose: &DeclTracePurpose,
     mode: TraceMode,
+    walk_depth: usize,
 ) -> Option<LuaType> {
     while let Some(frame) = frames.pop() {
         match frame {
@@ -2317,6 +2354,7 @@ fn finish_decl_frames(
                     TraceMode::MergeBranch,
                     &mut HashSet::new(),
                     &mut PathState::default(),
+                    walk_depth,
                 );
             }
             DeclTraceFrame::FilterSignatures(casts) => {
@@ -2415,11 +2453,14 @@ fn trace_decl(
     mode: TraceMode,
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
+    walk_depth: usize,
 ) -> Option<LuaType> {
     // Only nodes on a cycle depend on the visited path. Cache the other states
     // so repeated branches do not walk the same history exponentially often.
     if tree.is_in_cycle(flow_id) {
-        return trace_decl_uncached(model, decl, tree, flow_id, purpose, mode, visited, path);
+        return trace_decl_uncached(
+            model, decl, tree, flow_id, purpose, mode, visited, path, walk_depth,
+        );
     }
     // Ordinary guards apply to the cached value. Correlations must pass through
     // assignments, which can invalidate them, so retain them in the cache key.
@@ -2443,6 +2484,7 @@ fn trace_decl(
             mode,
             visited,
             &mut correlated_path,
+            walk_depth,
         )?;
         return Some(finalize(model, state, &path.for_origin(None)));
     }
@@ -2460,7 +2502,9 @@ fn trace_decl(
         .trace_state
         .insert(key.clone(), cache::CacheEntry::InProgress);
     let revision = model.cache.borrow().revision();
-    let result = trace_decl_uncached(model, decl, tree, flow_id, purpose, mode, visited, path);
+    let result = trace_decl_uncached(
+        model, decl, tree, flow_id, purpose, mode, visited, path, walk_depth,
+    );
     let mut cache = model.cache.borrow_mut();
     let entry = cache::CacheEntry::finish(result.clone(), cache.is_complete(revision));
     cache.trace_state.insert(key, entry);
@@ -2476,6 +2520,7 @@ fn trace_decl_uncached(
     mut mode: TraceMode,
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
+    walk_depth: usize,
 ) -> Option<LuaType> {
     #[cfg(test)]
     flow_metrics::record_trace_decl_entry();
@@ -2646,6 +2691,7 @@ fn trace_decl_uncached(
                                 TraceMode::Point,
                                 &mut before_visited,
                                 &mut before_path,
+                                walk_depth,
                             )
                             .unwrap_or_else(|| finalize(model, frame.base_before.clone(), path));
                             let (ControlFlow::Break(result) | ControlFlow::Continue(result)) =
@@ -2813,6 +2859,7 @@ fn trace_decl_uncached(
                         mode,
                         visited,
                         path,
+                        walk_depth,
                     );
                 }
                 // When there are already assignment frames on the explicit stack, first use walk_decl to compute the merged "pre-assignment state",
@@ -2826,6 +2873,7 @@ fn trace_decl_uncached(
                     mode,
                     visited,
                     path,
+                    walk_depth,
                 )
                 .unwrap_or_else(|| {
                     finalize(
@@ -2838,7 +2886,9 @@ fn trace_decl_uncached(
             }
         }
     };
-    finish_decl_frames(model, decl, tree, result, frames, purpose, root_mode)
+    finish_decl_frames(
+        model, decl, tree, result, frames, purpose, root_mode, walk_depth,
+    )
 }
 
 /// The `---@type` annotation type on a member declaration/assignment statement (used for assignment fallback).
@@ -2862,6 +2912,7 @@ fn trace_member(
     flow_id: FlowId,
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
+    walk_depth: usize,
 ) -> MemberTrace {
     if tree.is_in_cycle(flow_id)
         || path
@@ -2869,7 +2920,9 @@ fn trace_member(
             .iter()
             .any(|narrowing| matches!(narrowing, Narrowing::Correlated(_)))
     {
-        return trace_member_uncached(model, member, access, tree, flow_id, visited, path);
+        return trace_member_uncached(
+            model, member, access, tree, flow_id, visited, path, walk_depth,
+        );
     }
     // The memo holds the state for an empty path, and what the path collected applies to
     // that state. Walking on with it visits both sides of every earlier guard on this
@@ -2886,6 +2939,7 @@ fn trace_member(
                 ignore_guards: path.ignore_guards,
                 ..PathState::default()
             },
+            walk_depth,
         )?;
         return Ok(state.map(|ty| finalize(model, ty, path)));
     }
@@ -2911,7 +2965,9 @@ fn trace_member(
         .trace_state
         .insert(key.clone(), cache::CacheEntry::InProgress);
     let revision = model.cache.borrow().revision();
-    let result = trace_member_uncached(model, member, access, tree, flow_id, visited, path);
+    let result = trace_member_uncached(
+        model, member, access, tree, flow_id, visited, path, walk_depth,
+    );
     let mut cache = model.cache.borrow_mut();
     match &result {
         Ok(ty) => {
@@ -3044,6 +3100,7 @@ fn trace_member_uncached(
     flow_id: FlowId,
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
+    walk_depth: usize,
 ) -> MemberTrace {
     let mut current = flow_id;
     loop {
@@ -3120,6 +3177,7 @@ fn trace_member_uncached(
                     node.antecedent.as_ref(),
                     visited,
                     path,
+                    walk_depth,
                 );
             }
         }
@@ -6352,13 +6410,27 @@ fn walk_decl(
     mode: TraceMode,
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
+    walk_depth: usize,
 ) -> Option<LuaType> {
+    if walk_depth >= MAX_FLOW_WALK_DEPTH {
+        // Budget exhausted: stop expanding branches and use the base value
+        // narrowed by the guards collected on this path.
+        return decl_trace_base(model, decl, purpose, path);
+    }
     match antecedent {
         // Backtracked to the start: use the declaration type as the base and apply guards / casts collected on the path.
         None => decl_trace_base(model, decl, purpose, path),
-        Some(FlowAntecedent::Single(next)) => {
-            trace_decl(model, decl, tree, *next, purpose, mode, visited, path)
-        }
+        Some(FlowAntecedent::Single(next)) => trace_decl(
+            model,
+            decl,
+            tree,
+            *next,
+            purpose,
+            mode,
+            visited,
+            path,
+            walk_depth + 1,
+        ),
         Some(FlowAntecedent::Multiple(multi_id)) => {
             // Branch merge: each branch backtracks independently (visited / path must not be shared across branches).
             // Value reads take the union; assignment targets take the intersection — casts unique to one branch do not leak after the merge,
@@ -6372,7 +6444,17 @@ fn walk_decl(
                     .iter()
                     .all(|branch| decl_branch_is_pure(model, tree, decl, purpose, *branch, common))
             {
-                return trace_decl(model, decl, tree, common, purpose, mode, visited, path);
+                return trace_decl(
+                    model,
+                    decl,
+                    tree,
+                    common,
+                    purpose,
+                    mode,
+                    visited,
+                    path,
+                    walk_depth + 1,
+                );
             }
             let mut merged = LuaType::Unknown;
             let branch_mode = TraceMode::MergeBranch;
@@ -6388,6 +6470,7 @@ fn walk_decl(
                     branch_mode,
                     &mut branch_visited,
                     &mut branch_path,
+                    walk_depth + 1,
                 ) {
                     if branch_ty.is_never() {
                         continue;
@@ -6488,13 +6571,26 @@ fn walk_member(
     antecedent: Option<&FlowAntecedent>,
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
+    walk_depth: usize,
 ) -> MemberTrace {
+    if walk_depth >= MAX_FLOW_WALK_DEPTH {
+        // Budget exhausted: stop expanding branches and use the base member
+        // value narrowed by the casts/guards collected on this path.
+        return Ok(flow_member_value_type(model, member).map(|ty| finalize(model, ty, path)));
+    }
     match antecedent {
         // Backtracked to the start: use the member's declaration type as the base and apply cast widening collected on the path.
         None => Ok(flow_member_value_type(model, member).map(|ty| finalize(model, ty, path))),
-        Some(FlowAntecedent::Single(next)) => {
-            trace_member(model, member, access, tree, *next, visited, path)
-        }
+        Some(FlowAntecedent::Single(next)) => trace_member(
+            model,
+            member,
+            access,
+            tree,
+            *next,
+            visited,
+            path,
+            walk_depth + 1,
+        ),
         Some(FlowAntecedent::Multiple(multi_id)) => {
             let Some(branches) = tree.get_multi_antecedents(*multi_id) else {
                 return Ok(None);
@@ -6504,7 +6600,16 @@ fn walk_member(
                     member_branch_is_pure(model, tree, member, access, *branch, common)
                 })
             {
-                return trace_member(model, member, access, tree, common, visited, path);
+                return trace_member(
+                    model,
+                    member,
+                    access,
+                    tree,
+                    common,
+                    visited,
+                    path,
+                    walk_depth + 1,
+                );
             }
             let mut merged = LuaType::Unknown;
             for branch in branches {
@@ -6518,6 +6623,7 @@ fn walk_member(
                     *branch,
                     &mut branch_visited,
                     &mut branch_path,
+                    walk_depth + 1,
                 )? {
                     merged = merge_types(merged, branch_ty);
                 }

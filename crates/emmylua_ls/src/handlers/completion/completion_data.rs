@@ -2,8 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 
+use emmylua_code_analysis::SemanticRevision;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompletionData {
+    /// Database revision that produced this completion item; resolve requests
+    /// carrying an older revision must not resolve it against current state.
+    pub revision: SemanticRevision,
     /// Triggering file.
     pub field_id: u32,
     /// Trigger offset.

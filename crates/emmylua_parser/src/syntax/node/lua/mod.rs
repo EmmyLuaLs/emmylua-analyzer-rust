@@ -4,7 +4,7 @@ mod stat;
 mod test;
 
 use crate::{
-    LuaCommentOwner, LuaSyntaxNode,
+    LuaCommentOwner, LuaSyntaxElement, LuaSyntaxNode,
     kind::{LuaSyntaxKind, LuaTokenKind},
     syntax::traits::{LuaAstChildren, LuaAstNode, LuaAstToken},
 };
@@ -276,42 +276,18 @@ impl LuaTableField {
             return None;
         }
 
-        let mut meet_left_bracket = false;
-        for child in self.syntax.children_with_tokens() {
-            if meet_left_bracket {
-                match child {
-                    rowan::NodeOrToken::Node(node) => {
-                        if LuaLiteralExpr::can_cast(node.kind().into()) {
-                            let literal_expr = LuaLiteralExpr::cast(node.clone()).unwrap();
-                            if let Some(literal_token) = literal_expr.get_literal() {
-                                match literal_token {
-                                    LuaLiteralToken::String(token) => {
-                                        return Some(LuaIndexKey::String(token.clone()));
-                                    }
-                                    LuaLiteralToken::Number(token) => {
-                                        return Some(LuaIndexKey::Integer(token.clone()));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-
-                        return Some(LuaIndexKey::Expr(LuaExpr::cast(node).unwrap()));
-                    }
-                    _ => return None,
-                }
-            } else if let Some(token) = child.as_token() {
-                if token.kind() == LuaTokenKind::TkLeftBracket.into() {
-                    meet_left_bracket = true;
-                } else if token.kind() == LuaTokenKind::TkName.into() {
-                    return Some(LuaIndexKey::Name(
-                        LuaNameToken::cast(token.clone()).unwrap(),
-                    ));
-                }
+        let mut children = self.non_trivia_children();
+        match children.next()? {
+            rowan::NodeOrToken::Token(token) if token.kind() == LuaTokenKind::TkName.into() => {
+                LuaNameToken::cast(token).map(LuaIndexKey::Name)
             }
+            rowan::NodeOrToken::Token(token)
+                if token.kind() == LuaTokenKind::TkLeftBracket.into() =>
+            {
+                index_key_from_element(children.next()?)
+            }
+            _ => None,
         }
-
-        None
     }
 
     pub fn get_value_expr(&self) -> Option<LuaExpr> {
@@ -330,6 +306,27 @@ pub enum LuaIndexKey {
     Integer(LuaNumberToken),
     Expr(LuaExpr),
     Idx(usize),
+}
+
+/// Converts a non-trivia direct child of an index expression or bracketed
+/// table field into its key. Shared by `LuaIndexExpr::get_index_key` and
+/// `LuaTableField::get_field_key` so both apply exactly the same rules.
+fn index_key_from_element(element: LuaSyntaxElement) -> Option<LuaIndexKey> {
+    match element {
+        rowan::NodeOrToken::Token(token) => LuaNameToken::cast(token).map(LuaIndexKey::Name),
+        rowan::NodeOrToken::Node(node) => {
+            if let Some(literal_expr) = LuaLiteralExpr::cast(node.clone())
+                && let Some(literal_token) = literal_expr.get_literal()
+            {
+                match literal_token {
+                    LuaLiteralToken::String(token) => return Some(LuaIndexKey::String(token)),
+                    LuaLiteralToken::Number(token) => return Some(LuaIndexKey::Integer(token)),
+                    _ => {}
+                }
+            }
+            LuaExpr::cast(node).map(LuaIndexKey::Expr)
+        }
+    }
 }
 
 impl LuaIndexKey {
@@ -510,12 +507,10 @@ impl LuaAstNode for LuaIndexMemberExpr {
     where
         Self: Sized,
     {
-        if LuaIndexExpr::can_cast(syntax.kind().into()) {
-            Some(Self::IndexExpr(LuaIndexExpr::cast(syntax).unwrap()))
-        } else if LuaTableField::can_cast(syntax.kind().into()) {
-            Some(Self::TableField(LuaTableField::cast(syntax).unwrap()))
+        if let Some(expr) = LuaIndexExpr::cast(syntax.clone()) {
+            Some(Self::IndexExpr(expr))
         } else {
-            None
+            LuaTableField::cast(syntax).map(Self::TableField)
         }
     }
 }

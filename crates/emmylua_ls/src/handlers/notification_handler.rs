@@ -1,3 +1,4 @@
+use crate::util;
 use std::error::Error;
 
 use log::warn;
@@ -37,8 +38,21 @@ macro_rules! dispatch_notification {
                 <$sync_notif>::METHOD => {
                     if let Ok(params) = $notification.extract::<<$sync_notif as LspNotification>::Params>(<$sync_notif>::METHOD) {
                         let snapshot = $context.snapshot();
+                        let recovery = snapshot.clone();
                         // Catch panics locally so a handler cannot kill the main loop.
-                        let _ = crate::util::catch_unwind($sync_handler(snapshot, params)).await;
+                        if let Err(payload) = crate::util::catch_unwind($sync_handler(snapshot, params)).await {
+                            let detail = crate::util::describe_panic(payload.as_ref());
+                            log::error!("notification {} panicked: {detail}", <$sync_notif>::METHOD);
+                            if let Err(error) = recovery
+                                .recover_after_panic(&format!("notification {}", <$sync_notif>::METHOD))
+                                .await
+                            {
+                                recovery.report_fatal(format!(
+                                    "notification {} panicked ({detail}) and analysis recovery failed: {error}",
+                                    <$sync_notif>::METHOD
+                                ));
+                            }
+                        }
                     }
                 }
             )*
@@ -46,7 +60,20 @@ macro_rules! dispatch_notification {
                 <$async_notif>::METHOD => {
                     if let Ok(params) = $notification.extract::<<$async_notif as LspNotification>::Params>(<$async_notif>::METHOD) {
                         let snapshot = $context.snapshot();
-                        let _ = crate::util::catch_unwind($async_handler(snapshot, params)).await;
+                        let recovery = snapshot.clone();
+                        if let Err(payload) = crate::util::catch_unwind($async_handler(snapshot, params)).await {
+                            let detail = crate::util::describe_panic(payload.as_ref());
+                            log::error!("notification {} panicked: {detail}", <$async_notif>::METHOD);
+                            if let Err(error) = recovery
+                                .recover_after_panic(&format!("notification {}", <$async_notif>::METHOD))
+                                .await
+                            {
+                                recovery.report_fatal(format!(
+                                    "notification {} panicked ({detail}) and analysis recovery failed: {error}",
+                                    <$async_notif>::METHOD
+                                ));
+                            }
+                        }
                     }
                 }
             )*
@@ -66,8 +93,29 @@ pub async fn on_notification_handler(
             notification.extract::<DidChangeConfigurationParams>(DidChangeConfiguration::METHOD)
         {
             let snapshot = server_context.snapshot();
+            let recovery = snapshot.clone();
             tokio::spawn(async move {
-                on_did_change_configuration(snapshot, params).await;
+                if let Err(payload) =
+                    util::catch_unwind(on_did_change_configuration(snapshot, params)).await
+                {
+                    let detail = util::describe_panic(payload.as_ref());
+                    log::error!(
+                        "notification {} panicked: {detail}",
+                        DidChangeConfiguration::METHOD
+                    );
+                    if let Err(error) = recovery
+                        .recover_after_panic(&format!(
+                            "notification {}",
+                            DidChangeConfiguration::METHOD
+                        ))
+                        .await
+                    {
+                        recovery.report_fatal(format!(
+                            "notification {} panicked ({detail}) and analysis recovery failed: {error}",
+                            DidChangeConfiguration::METHOD
+                        ));
+                    }
+                }
             });
         }
         return Ok(());

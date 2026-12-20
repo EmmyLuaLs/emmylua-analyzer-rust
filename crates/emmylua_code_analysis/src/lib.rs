@@ -9,6 +9,7 @@
 )]
 
 mod check;
+pub mod compute;
 mod config;
 mod locale;
 mod resources;
@@ -70,12 +71,59 @@ pub fn set_locale(locale: &str) {
 
 #[derive(Debug)]
 pub struct EmmyLuaAnalysis {
-    pub db: SemanticDatabase,
-    pub diagnostic: LuaDiagnostic,
-    pub emmyrc: Arc<Emmyrc>,
+    db: SemanticDatabase,
+    diagnostic: LuaDiagnostic,
+    emmyrc: Arc<Emmyrc>,
 }
 
 impl EmmyLuaAnalysis {
+    /// Read-only view of the semantic database owned by this analysis.
+    pub fn db(&self) -> &SemanticDatabase {
+        &self.db
+    }
+
+    /// Current database revision. Use [`Self::is_current`] to validate a
+    /// revision captured earlier (for example by an asynchronous job).
+    pub fn revision(&self) -> SemanticRevision {
+        self.db.revision()
+    }
+
+    /// Whether `revision` still describes this exact database state.
+    pub fn is_current(&self, revision: &SemanticRevision) -> bool {
+        self.db.is_current(revision)
+    }
+
+    /// The one bounded CPU executor used by parallel per-file queries.
+    pub fn set_compute(&mut self, compute: compute::Compute) {
+        self.db.set_compute(compute);
+    }
+
+    /// Current effective configuration shared by the database and diagnostics.
+    pub fn emmyrc(&self) -> &Emmyrc {
+        &self.emmyrc
+    }
+
+    /// Read-only view of the diagnostic configuration wrapper.
+    pub fn diagnostic(&self) -> &LuaDiagnostic {
+        &self.diagnostic
+    }
+
+    /// Restricts diagnostics to a single code without changing analysis config.
+    ///
+    /// This is a diagnostic-only override used by focused tests and profiling;
+    /// it does not modify the parser/semantic configuration.
+    pub fn enable_only_diagnostic(&mut self, code: DiagnosticCode) {
+        self.diagnostic.enable_only(code);
+    }
+
+    /// Replaces only the diagnostic configuration wrapper.
+    ///
+    /// Prefer [`Self::update_config`] when the parser/semantic configuration
+    /// changes as well; this method is for diagnostic toggles.
+    pub fn update_diagnostic_config(&mut self, config: Arc<Emmyrc>) {
+        self.diagnostic.update_config(config);
+    }
+
     pub fn new() -> Self {
         let emmyrc = Arc::new(Emmyrc::default());
         let mut db = SemanticDatabase::new();
@@ -146,7 +194,7 @@ impl EmmyLuaAnalysis {
             },
             None => FileChange::Remove { file_id },
         };
-        let _ = self.db.apply_file_change(change);
+        let _ = self.db.apply_file_change_unchecked(change);
         Some(file_id)
     }
 
@@ -178,7 +226,9 @@ impl EmmyLuaAnalysis {
 
     pub fn remove_file_by_uri(&mut self, uri: &Uri) -> Option<FileId> {
         let file_id = self.db.lookup_file_id(uri)?;
-        let _ = self.db.apply_file_change(FileChange::Remove { file_id });
+        let _ = self
+            .db
+            .apply_file_change_unchecked(FileChange::Remove { file_id });
         Some(file_id)
     }
 
@@ -202,13 +252,33 @@ impl EmmyLuaAnalysis {
     }
 
     pub fn update_config(&mut self, config: Arc<Emmyrc>) {
+        let reparses_files = !self.emmyrc.parse_config_equivalent(&config);
         self.emmyrc = config.clone();
         self.diagnostic.update_config(config.clone());
-        self.db.update_config(config);
+        if reparses_files {
+            self.db.update_config(config);
+        } else {
+            self.db.update_config_without_reparse(config);
+        }
     }
 
     pub fn get_emmyrc(&self) -> Arc<Emmyrc> {
         self.emmyrc.clone()
+    }
+
+    /// Next file id the allocator would hand out.
+    ///
+    /// Used by embedders (for example an LSP panic supervisor that recreates
+    /// the analysis) to keep old `FileId`/`SemanticId` values from silently
+    /// addressing newly allocated files.
+    pub fn file_id_high_water_mark(&self) -> u32 {
+        self.db.file_id_high_water_mark()
+    }
+
+    /// Raises the allocator high-water mark so ids below `next` are never
+    /// reused by this database.
+    pub fn reserve_file_ids_from(&mut self, next: u32) {
+        self.db.reserve_file_ids_from(next);
     }
 
     /// Semantic model: accesses only the semantic analysis layer.
@@ -290,5 +360,10 @@ impl Default for EmmyLuaAnalysis {
     }
 }
 
-unsafe impl Send for EmmyLuaAnalysis {}
-unsafe impl Sync for EmmyLuaAnalysis {}
+// Compile-time proof that the aggregate root (and everything it owns) is
+// automatically `Send + Sync`. Blanket `unsafe impl`s would hide manual
+// `Rc`/`RefCell` fields; fix the field types instead.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<EmmyLuaAnalysis>;
+};

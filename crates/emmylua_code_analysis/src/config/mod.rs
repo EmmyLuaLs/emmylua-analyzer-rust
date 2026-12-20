@@ -94,6 +94,45 @@ impl Emmyrc {
         )
     }
 
+    /// Whether two configurations produce the same parser behaviour.
+    ///
+    /// Only language level, `runtime.special`, require-like functions and
+    /// non-standard symbols feed `ParserConfig`; diagnostic/completion/etc.
+    /// settings do not require reparsing existing syntax trees.
+    pub fn parse_config_equivalent(&self, other: &Self) -> bool {
+        if self.get_language_level() != other.get_language_level() {
+            return false;
+        }
+        let special_functions = |config: &Self| {
+            let mut map = std::collections::BTreeMap::new();
+            for (name, symbol) in &config.runtime.special {
+                let function: Option<SpecialFunction> = (*symbol).into();
+                if let Some(function) = function {
+                    map.insert(name.clone(), function);
+                }
+            }
+            for name in &config.runtime.require_like_function {
+                map.insert(name.clone(), SpecialFunction::Require);
+            }
+            map
+        };
+        if special_functions(self) != special_functions(other) {
+            return false;
+        }
+        let nonstandard_symbols = |config: &Self| {
+            let mut symbols: Vec<u8> = config
+                .runtime
+                .nonstandard_symbol
+                .iter()
+                .map(|symbol| *symbol as u8)
+                .collect();
+            symbols.sort_unstable();
+            symbols.dedup();
+            symbols
+        };
+        nonstandard_symbols(self) == nonstandard_symbols(other)
+    }
+
     pub fn get_language_level(&self) -> LuaLanguageLevel {
         self.runtime.version.get_language_level()
     }
