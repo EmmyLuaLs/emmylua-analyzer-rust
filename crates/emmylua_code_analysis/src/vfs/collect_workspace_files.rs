@@ -88,6 +88,7 @@ pub fn build_workspace_folders(
 #[derive(Debug, Clone)]
 pub struct WorkspaceFileMatcher {
     include: Vec<String>,
+    compiled_include: Option<wax::Any<'static>>,
     entries: Vec<WorkspaceMatchEntry>,
     watch_roots: HashSet<PathBuf>,
 }
@@ -97,7 +98,43 @@ struct WorkspaceMatchEntry {
     root: PathBuf,
     is_library: bool,
     exclude: Vec<String>,
+    compiled_exclude: Option<wax::Any<'static>>,
     exclude_dir: Vec<PathBuf>,
+}
+
+/// Compile glob strings once for the matcher's lifetime. `wax::Any` borrows
+/// its pattern strings, so intern them process-wide: the set is bounded by
+/// distinct configured patterns rather than by matcher construction calls.
+fn compile_wax_any(patterns: &[String]) -> Option<wax::Any<'static>> {
+    use std::sync::{Mutex, OnceLock};
+
+    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    if patterns.is_empty() {
+        return None;
+    }
+    let mut interned = INTERNED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut statics = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let value = if let Some(found) = interned.get(pattern.as_str()) {
+            *found
+        } else {
+            let leaked: &'static str = Box::leak(pattern.clone().into_boxed_str());
+            interned.insert(leaked);
+            leaked
+        };
+        statics.push(value);
+    }
+    drop(interned);
+    match wax::any(statics) {
+        Ok(matcher) => Some(matcher),
+        Err(error) => {
+            log::error!("Invalid glob pattern: {:?}", error);
+            None
+        }
+    }
 }
 
 pub fn collect_workspace_files(
@@ -122,14 +159,22 @@ pub fn collect_workspace_files(
         extend_loaded_files(
             &mut files,
             &mut loaded_paths,
-            load_workspace_files(
+            match load_workspace_files(
                 &entry.root,
                 matcher.source_file_globs(),
                 &entry.exclude,
                 &entry.exclude_dir,
                 Some(encoding),
-            )
-            .ok(),
+            ) {
+                Ok(files) => Some(files),
+                Err(error) => {
+                    log::warn!(
+                        "failed to scan workspace root {}: {error}",
+                        entry.root.display()
+                    );
+                    None
+                }
+            },
         );
     }
 
@@ -205,13 +250,26 @@ fn build_workspace_file_matcher(
 ) -> WorkspaceFileMatcher {
     let (include, mut entries) =
         build_workspace_matcher_parts(workspace_folders, emmyrc, extra_include, extra_exclude);
-    let watch_roots = entries.iter().map(|entry| entry.root.clone()).collect();
+    let compiled_include = compile_wax_any(&include);
     entries.sort_by_key(|entry| {
         std::cmp::Reverse((entry.root.components().count(), entry.is_library))
     });
+    // The same directory can be named by the client, emmyrc roots and
+    // library/package entries at once. Keep the highest-priority entry (the
+    // stable sort above preserves the previous precedence) and scan it once.
+    let mut seen_roots = HashSet::new();
+    entries.retain(|entry| {
+        let key = entry
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| entry.root.clone());
+        seen_roots.insert(key)
+    });
+    let watch_roots = entries.iter().map(|entry| entry.root.clone()).collect();
 
     WorkspaceFileMatcher {
         include,
+        compiled_include,
         entries,
         watch_roots,
     }
@@ -254,12 +312,10 @@ impl WorkspaceFileMatcher {
     }
 
     pub fn is_match(&self, path: &Path) -> bool {
-        let include_set = match wax::any(self.include.iter().map(|s| s.as_str())) {
-            Ok(include_set) => include_set,
-            Err(_) => {
-                log::error!("Invalid include pattern");
-                return true;
-            }
+        let Some(include_set) = &self.compiled_include else {
+            // Invalid include patterns historically meant match-all; the
+            // error is logged once when the matcher is built.
+            return true;
         };
 
         for entry in &self.entries {
@@ -271,17 +327,13 @@ impl WorkspaceFileMatcher {
                 continue;
             }
 
-            if !entry.exclude.is_empty() {
-                match wax::any(entry.exclude.iter().map(|s| s.as_str())) {
-                    Ok(exclude_set) if wax::Pattern::is_match(&exclude_set, relative_path) => {
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(_) => log::error!("Invalid exclude pattern"),
-                }
+            if let Some(exclude_set) = &entry.compiled_exclude
+                && wax::Pattern::is_match(exclude_set, relative_path)
+            {
+                continue;
             }
 
-            if wax::Pattern::is_match(&include_set, relative_path) {
+            if wax::Pattern::is_match(include_set, relative_path) {
                 return true;
             }
         }
@@ -354,6 +406,7 @@ impl WorkspaceMatchEntry {
             root,
             is_library,
             exclude: exclude.to_vec(),
+            compiled_exclude: compile_wax_any(exclude),
             exclude_dir,
         }
     }
@@ -406,8 +459,10 @@ fn extend_loaded_files(
 
 impl Default for WorkspaceFileMatcher {
     fn default() -> Self {
+        let include = vec!["**/*.lua".to_string()];
         Self {
-            include: vec!["**/*.lua".to_string()],
+            compiled_include: compile_wax_any(&include),
+            include,
             entries: Vec::new(),
             watch_roots: HashSet::new(),
         }

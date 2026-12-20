@@ -147,16 +147,16 @@ pub(crate) fn rebuild_file_after_write(
     old_workspace: Option<WorkspaceId>,
     metadata_changed: bool,
     old_module_entry: Option<ModuleEntry>,
-) {
+) -> bool {
     if db.config().is_none() {
-        return;
+        return false;
     }
     let is_new_file = db.file_facts_of(file_id).is_none();
     if is_new_file {
         db.refresh_module_fallback_root();
     }
     let Some(data) = db.file_data(file_id) else {
-        return;
+        return false;
     };
     let text = data.text.clone();
     let path = data.path.clone();
@@ -262,6 +262,7 @@ pub(crate) fn rebuild_file_after_write(
             Some(references.as_ref()),
         );
     }
+    structural_change
 }
 
 pub(crate) fn rebuild_file_after_remove(
@@ -843,16 +844,14 @@ impl SemanticDatabase {
                 path,
                 uri,
                 text,
-            } => {
-                if self.set_file_inner(file_id, path, uri, text) {
-                    UpdateSummary {
-                        updated: 1,
-                        ..UpdateSummary::default()
-                    }
-                } else {
-                    UpdateSummary::default()
-                }
-            }
+            } => match self.set_file_inner(file_id, path, uri, text) {
+                Some(full_rebuild) => UpdateSummary {
+                    updated: 1,
+                    full_rebuild,
+                    ..UpdateSummary::default()
+                },
+                None => UpdateSummary::default(),
+            },
             FileChange::Remove { file_id } => {
                 let existed = self.vfs.file(file_id).is_some();
                 self.remove_file_inner(file_id);

@@ -37,6 +37,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Incremental determinism**: require alias contributions are emitted in source order instead of hash-map iteration order.
 - **Incremental performance**: batch member removal per owner bucket instead of rescanning `order`/named buckets for every removed member, avoiding quadratic work when one file contributes many members to the same owner.
 - **Incremental index maintenance**: same-file edits replace the member contribution with one owner/path cache rebuild instead of rebuilding twice, and skip dependency-index/reference-index churn when the computed references or dependencies are unchanged.
+- **Workspace scanning**: the initial workspace scan and watched-file reads now run on blocking workers instead of the async executor; watched files are read after releasing the workspace lock, and filesystem walk/scan errors are logged instead of silently dropped.
+- **Workspace matching**: compiled include/exclude globs are cached per matcher and interned across matcher rebuilds, so watcher and open-file checks no longer recompile `wax` patterns on every path.
+- **Batch edits**: batches consisting only of existing-file content updates now use the per-file incremental path (`full_rebuild: false`) instead of rebuilding the whole workspace; structural batches keep the single full rebuild.
+- **Config updates**: parser-relevant settings are compared explicitly; diagnostic-only configuration changes keep existing syntax trees instead of reparsing every file.
 - **Member id description**: Fixed an issue with member id description rendering.
 - **emmylua_doc_cli**: Render Markdown tables in HTML documentation descriptions.
 - **emmylua_doc_cli**: Sort HTML member lists and type index groups alphabetically.
