@@ -15,7 +15,7 @@ use super::def::{
     AccessPath, ChangedKeys, ConstructorAttribute, DeclKind, DependencyKey, DocGenericParam,
     ExportKey, LuaMemberKey, MemberPathKey, MemberRef, MemberSource, MemberUse, ModuleExport,
     ModuleInfo, ModuleNode, ModuleNodeId, ModuleVisibility, OwnerId, SemanticId, TypeDef,
-    TypeDefKind,
+    TypeDefKind, version_conds_match,
 };
 use super::exports::{
     FileExports, GlobalExport, MemberExport, module_export_owner_file, owner_id_from_semantic_id,
@@ -29,7 +29,7 @@ use crate::types::{GenericInstanceRef, StrTplRef};
 use emmylua_parser::{
     BinaryOperator, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaDocType, LuaExpr, LuaIndexExpr,
     LuaLiteralExpr, LuaLiteralToken, LuaReturnStat, LuaSyntaxId, LuaSyntaxTree,
-    LuaTypeBinaryOperator, LuaVersionCondition, UnaryOperator,
+    LuaTypeBinaryOperator, LuaVersionCondition, LuaVersionNumber, UnaryOperator,
 };
 use rowan::{TextRange, TextSize};
 
@@ -1368,6 +1368,8 @@ fn module_file_in_root(
     } else {
         rewritten
     };
+    let version = db.lua_version();
+    let version_ref = version.as_ref();
     let lookup = |find: &dyn Fn(&ModuleIndex) -> Option<FileId>| {
         db.workspace_lookup_order()
             .iter()
@@ -1383,30 +1385,31 @@ fn module_file_in_root(
     // Keep upstream's path-style imports ahead of fuzzy matches: otherwise
     // `src/helper.lua` could resolve to an unrelated module named `lua`.
     if literal.contains('/')
-        && let Some(file) = lookup(&|index| index.resolve_literal_path(&literal, source_root))
+        && let Some(file) =
+            lookup(&|index| index.resolve_literal_path(&literal, source_root, version_ref))
     {
         return Some(file);
     }
     // Already-mapped aliases must not be rewritten a second time. Exact names
     // across all roots take precedence over any fuzzy fallback.
-    if let Some(file) = lookup(&|index| index.exact(&name, source_root)) {
+    if let Some(file) = lookup(&|index| index.exact(&name, source_root, version_ref)) {
         return Some(file);
     }
     if mapped != name {
-        if let Some(file) = lookup(&|index| index.exact(&mapped, source_root)) {
+        if let Some(file) = lookup(&|index| index.exact(&mapped, source_root, version_ref)) {
             return Some(file);
         }
     }
     let patterns = config.module_patterns();
     for query in [mapped.as_str(), name.as_str()] {
-        if let Some(file) = lookup(&|index| index.fuzzy_prefix(query, source_root)) {
+        if let Some(file) = lookup(&|index| index.fuzzy_prefix(query, source_root, version_ref)) {
             return Some(file);
         }
-        if let Some(file) = lookup(&|index| index.fuzzy(query, source_root)) {
+        if let Some(file) = lookup(&|index| index.fuzzy(query, source_root, version_ref)) {
             return Some(file);
         }
     }
-    lookup(&|index| index.resolve_by_pattern(&mapped, &patterns, source_root))
+    lookup(&|index| index.resolve_by_pattern(&mapped, &patterns, source_root, version_ref))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1505,24 +1508,40 @@ impl ModuleIndex {
         self.root = root;
     }
 
+    fn entry_of(&self, file_id: FileId) -> Option<&ModuleEntry> {
+        self.entry_by_file_id
+            .get(&file_id)
+            .and_then(|&index| self.entries.get(index))
+    }
+
+    fn version_visible(&self, file_id: FileId, version: Option<&LuaVersionNumber>) -> bool {
+        let Some(version) = version else {
+            return true;
+        };
+        self.entry_of(file_id)
+            .is_some_and(|entry| version_conds_match(&entry.version_conds, version))
+    }
+
     fn root_preference(&self, file_id: FileId, source_root: Option<&Path>) -> bool {
         source_root.is_some()
             && self
-                .entry_by_file_id
-                .get(&file_id)
-                .and_then(|&index| self.entries.get(index))
+                .entry_of(file_id)
                 .map(|entry| entry.source_root.as_path())
                 != source_root
     }
 
-    fn exact(&self, name: &str, source_root: Option<&Path>) -> Option<FileId> {
+    fn exact(
+        &self,
+        name: &str,
+        source_root: Option<&Path>,
+        version: Option<&LuaVersionNumber>,
+    ) -> Option<FileId> {
         let node = self.nodes.get(&self.find_module_node(name)?)?;
         node.file_ids
             .iter()
-            .filter_map(|file| {
-                self.entry_by_file_id
-                    .get(file)
-                    .and_then(|&index| self.entries.get(index))
+            .filter_map(|file| self.entry_of(*file))
+            .filter(|entry| {
+                version.is_none_or(|version| version_conds_match(&entry.version_conds, version))
             })
             .min_by_key(|entry| {
                 (
@@ -1548,11 +1567,18 @@ impl ModuleIndex {
     }
 
     /// Match a literal relative path containing `/` (`signalstrings/signalstrings.lua`).
-    fn resolve_literal_path(&self, name: &str, source_root: Option<&Path>) -> Option<FileId> {
+    fn resolve_literal_path(
+        &self,
+        name: &str,
+        source_root: Option<&Path>,
+        version: Option<&LuaVersionNumber>,
+    ) -> Option<FileId> {
         let rel = name.replace('\\', "/");
         for root in self.preferred_roots(source_root) {
             let candidate = root.join(&rel);
-            if let Some(file_id) = self.by_path.get(&normalize_path(&candidate)) {
+            if let Some(file_id) = self.by_path.get(&normalize_path(&candidate))
+                && self.version_visible(*file_id, version)
+            {
                 return Some(*file_id);
             }
         }
@@ -1563,12 +1589,17 @@ impl ModuleIndex {
     ///
     /// Longest remaining suffix wins, so an exact longer module name is always
     /// preferred over a shorter prefix match.
-    fn fuzzy_prefix(&self, name: &str, source_root: Option<&Path>) -> Option<FileId> {
+    fn fuzzy_prefix(
+        &self,
+        name: &str,
+        source_root: Option<&Path>,
+        version: Option<&LuaVersionNumber>,
+    ) -> Option<FileId> {
         let mut parts: Vec<&str> = name.split('.').collect();
         while parts.len() > 1 {
             parts.remove(0);
             let candidate = parts.join(".");
-            if let Some(file_id) = self.exact(&candidate, source_root) {
+            if let Some(file_id) = self.exact(&candidate, source_root, version) {
                 return Some(file_id);
             }
         }
@@ -1577,17 +1608,24 @@ impl ModuleIndex {
 
     /// Suffix fuzzy matching (old `fuzzy_find_module`): `event` matches `lua.cmp.utils.event`;
     /// prefer the fewest leading segments, then take one stably in module-name lexicographic order.
-    fn fuzzy(&self, name: &str, source_root: Option<&Path>) -> Option<FileId> {
+    fn fuzzy(
+        &self,
+        name: &str,
+        source_root: Option<&Path>,
+        version: Option<&LuaVersionNumber>,
+    ) -> Option<FileId> {
         let last_name = name.rsplit('.').next().unwrap_or(name);
         let file_ids = self.module_name_to_file_ids.get(last_name)?;
         let suffix = format!(".{name}");
         file_ids
             .iter()
             .filter_map(|&file_id| {
-                let entry = self
-                    .entry_by_file_id
-                    .get(&file_id)
-                    .and_then(|&index| self.entries.get(index))?;
+                let entry = self.entry_of(file_id)?;
+                if let Some(version) = version
+                    && !version_conds_match(&entry.version_conds, version)
+                {
+                    return None;
+                }
                 let full_module_name = entry.full_module_name.as_str();
                 let leading_segment_count = if full_module_name == name {
                     Some(0)
@@ -1613,13 +1651,16 @@ impl ModuleIndex {
         name: &str,
         patterns: &[SmolStr],
         source_root: Option<&Path>,
+        version: Option<&LuaVersionNumber>,
     ) -> Option<FileId> {
         let rel = name.replace('.', "/");
         for root in self.preferred_roots(source_root) {
             for pattern in patterns {
                 let candidate = pattern.replace('?', &rel);
                 let candidate = root.join(candidate);
-                if let Some(file_id) = self.by_path.get(&normalize_path(&candidate)) {
+                if let Some(file_id) = self.by_path.get(&normalize_path(&candidate))
+                    && self.version_visible(*file_id, version)
+                {
                     return Some(*file_id);
                 }
             }
