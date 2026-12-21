@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod test {
-    use crate::{DiagnosticCode, ModuleVisibility, VirtualWorkspace};
+    use crate::{DiagnosticCode, LuaType, ModuleVisibility, VirtualWorkspace};
 
     #[test]
     fn test_module_annotation() {
@@ -164,6 +164,115 @@ mod test {
                 "#,
         ));
     }
+    #[test]
+    fn test_require_module_aliased_function_member_return_type() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "m.lua",
+            r#"
+                ---@class foo.bar
+                ---A foo object.
+                ---@field x integer
+                local M = {}
+
+                ---@return foo.bar?
+                local function new() end
+                M.new = new
+                return M
+            "#,
+        );
+        let use_file = ws.def_file(
+            "use.lua",
+            r#"
+                local m = require('m')
+                local s = m.new()
+            "#,
+        );
+        let expected = ws.ty("foo.bar?");
+        assert_eq!(ws.expr_ty("require('m').new()"), expected);
+        assert!(matches!(
+            ws.expr_ty("require('m').new"),
+            LuaType::DocFunction(_)
+        ));
+        let model = ws.analysis.semantic_model(use_file);
+        let facts = model.file_facts().expect("file facts");
+        let decl = facts.decl_named("s").expect("s declaration");
+        assert_eq!(model.type_of_decl(&decl.id), Some(expected));
+    }
+
+    #[test]
+    fn test_require_module_aliased_function_member_return_type_without_class() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "m.lua",
+            r#"
+                local M = {}
+
+                ---@return integer?
+                local function new() end
+                M.new = new
+                return M
+            "#,
+        );
+        let use_file = ws.def_file(
+            "use.lua",
+            r#"
+                local m = require('m')
+                local s = m.new()
+            "#,
+        );
+        let expected = ws.ty("integer?");
+        assert_eq!(ws.expr_ty("require('m').new()"), expected);
+        let model = ws.analysis.semantic_model(use_file);
+        let facts = model.file_facts().expect("file facts");
+        let decl = facts.decl_named("s").expect("s declaration");
+        assert_eq!(model.type_of_decl(&decl.id), Some(expected));
+    }
+
+    #[test]
+    fn test_require_module_aliased_function_member_expression_forms() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "m.lua",
+            r#"
+                local M = {}
+
+                ---@return integer?
+                local function new() end
+                local holder = {}
+                holder.new = new
+                M.by_name = new
+                M.by_index = holder.new
+                M.by_paren = (new)
+                return M
+            "#,
+        );
+        let expected = ws.ty("integer?");
+        for member in ["by_name", "by_index", "by_paren"] {
+            assert_eq!(ws.expr_ty(&format!("require('m').{member}()")), expected);
+            assert!(matches!(
+                ws.expr_ty(&format!("require('m').{member}")),
+                LuaType::DocFunction(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_require_module_aliased_function_member_cycle() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "m.lua",
+            r#"
+                local M = {}
+                M.a = M.b
+                M.b = M.a
+                return M
+            "#,
+        );
+        let ty = ws.expr_ty("require('m').a");
+        assert!(matches!(ty, LuaType::Unknown));
+    }
+
     #[test]
     fn test_require_inference_uses_source_root() {
         use emmylua_parser::{LuaAstToken, LuaLocalName};

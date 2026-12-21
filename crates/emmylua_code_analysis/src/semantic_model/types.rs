@@ -982,14 +982,22 @@ impl<'db> SemanticModel<'db> {
                 let tree = self.syntax_tree_of(member_file)?;
                 let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
                 let expr = LuaExpr::cast(node)?;
-                let eval = if self.is_initializer_table_field(&member_def) {
+                // Besides initializer fields, evaluate calls and alias expressions
+                // (`M.f = f`, `M.f = other.f`, `M.f = (f)`) with flow inference:
+                // TypeShell loses inferred signatures and annotated returns here.
+                let eval = if self.is_initializer_table_field(&member_def)
+                    || matches!(
+                        expr,
+                        LuaExpr::CallExpr(_)
+                            | LuaExpr::NameExpr(_)
+                            | LuaExpr::IndexExpr(_)
+                            | LuaExpr::ParenExpr(_)
+                    ) {
                     flow::type_of_expr_with_cast(
                         self,
                         expr.get_syntax_id(),
                         flow::ExprCastMode::AsOnly,
                     )
-                } else if matches!(expr, LuaExpr::CallExpr(_)) {
-                    flow::type_of_expr_with_cast(self, value_syntax, flow::ExprCastMode::AsOnly)
                 } else {
                     return None;
                 };

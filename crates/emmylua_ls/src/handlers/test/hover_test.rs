@@ -1088,6 +1088,48 @@ mod tests {
     }
 
     #[gtest]
+    fn test_hover_require_module_aliased_function_result() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "m.lua",
+            r#"
+                ---@class foo.bar
+                ---A foo object.
+                ---@field x integer
+                local M = {}
+
+                ---@return foo.bar?
+                local function new() end
+                M.new = new
+                return M
+            "#,
+        );
+        let (content, position) = ProviderVirtualWorkspace::handle_file_content(
+            r#"
+                local m = require('m')
+                local <??>s = m.new()
+            "#,
+        )
+        .unwrap();
+        let file_id = ws.def(&content);
+        let result = hover(&ws.analysis, file_id, position).unwrap();
+        let HoverContents::Markup(content) = result.contents else {
+            panic!("expected markup hover");
+        };
+        assert!(
+            content.value.contains("foo.bar?"),
+            "hover lost the annotated return type:\n{}",
+            content.value
+        );
+        assert!(
+            !content.value.contains("unknown"),
+            "hover returned unknown:\n{}",
+            content.value
+        );
+        Ok(())
+    }
+
+    #[gtest]
     fn test_quoted_field_type_hover_stays_literal() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
         check!(ws.check_hover(
