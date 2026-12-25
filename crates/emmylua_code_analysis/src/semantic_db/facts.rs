@@ -44,16 +44,22 @@ pub struct DiagnosticDisable {
 /// Whether a doc-comment owner declares a function value (and therefore an
 /// `---@overload` tag belongs to its signature, not to a surrounding class).
 fn doc_owner_has_function_value(owner: &LuaAst) -> bool {
+    fn is_function_value(mut expr: LuaExpr) -> bool {
+        while let LuaExpr::ParenExpr(paren) = expr {
+            let Some(inner) = paren.get_expr() else {
+                return false;
+            };
+            expr = inner;
+        }
+        matches!(expr, LuaExpr::ClosureExpr(_))
+    }
+
     match owner {
         LuaAst::LuaFuncStat(_) | LuaAst::LuaLocalFuncStat(_) => true,
-        LuaAst::LuaLocalStat(stat) => stat
-            .get_value_exprs()
-            .any(|expr| matches!(expr, LuaExpr::ClosureExpr(_))),
+        LuaAst::LuaLocalStat(stat) => stat.get_value_exprs().any(is_function_value),
         LuaAst::LuaAssignStat(stat) => {
             let (_, exprs) = stat.get_var_and_expr_list();
-            exprs
-                .iter()
-                .any(|expr| matches!(expr, LuaExpr::ClosureExpr(_)))
+            exprs.into_iter().any(is_function_value)
         }
         _ => false,
     }
