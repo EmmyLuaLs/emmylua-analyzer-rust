@@ -2457,6 +2457,91 @@ return items
     }
 
     #[test]
+    fn test_meta_dotted_class_path_fields_are_declared() {
+        // Reduced from Neovim's runtime: `---@class vim.bo` + `vim.bo = vim.bo` in a `---@meta`
+        // file, its fields written as `vim.bo.commentstring = ...`, and another file assigning
+        // `vim.bo = accessor()` typed `vim.bo`. A write of a declared field is not an injection,
+        // whichever file loads first; `zzz` on a `vim.bo` reference still is one. (A top-level
+        // `vim.bo.zzz = 1` would itself declare `zzz` on the global path, as for any global table.)
+        let files = [
+            (
+                "ftplugin/arduino.lua",
+                r#"
+                vim.bo.commentstring = '// %s'
+                ---@param b vim.bo
+                local function set(b)
+                    b.commentstring = ''
+                    b.zzz = 1
+                end
+                "#,
+            ),
+            (
+                "lua/vim/_core/options.lua",
+                r#"
+                --- @return vim.bo
+                local function new_buf_opt_accessor(bufnr) end
+                vim.bo = new_buf_opt_accessor()
+                "#,
+            ),
+            (
+                "lua/vim/_meta/options.gen.lua",
+                r#"
+                --- @meta _
+                ---@class vim.bo
+                vim.bo = vim.bo
+                --- @type string
+                vim.o.commentstring = ""
+                vim.bo.commentstring = vim.o.commentstring
+                "#,
+            ),
+            (
+                "lua/vim/_meta.lua",
+                r#"
+                ---@meta
+                vim = {}
+                ---@class vim.o
+                vim.o = {}
+                "#,
+            ),
+        ];
+        let inject = Some(lsp_types::NumberOrString::String(
+            DiagnosticCode::InjectField.get_name().to_string(),
+        ));
+        for reversed in [false, true] {
+            let mut ws = VirtualWorkspace::new();
+            ws.enable_full_diagnostic();
+            let mut ordered: Vec<_> = files.iter().collect();
+            if reversed {
+                ordered.reverse();
+            }
+            let mut use_file = None;
+            for (name, content) in ordered {
+                let id = ws.def_file(name, content);
+                if name.starts_with("ftplugin/") {
+                    use_file = Some(id);
+                }
+            }
+            let diagnostics = ws
+                .analysis
+                .diagnose_file(
+                    use_file.unwrap(),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .unwrap_or_default();
+            let injected: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == inject)
+                .map(|d| d.message.as_str())
+                .collect();
+            assert_eq!(
+                injected,
+                ["Fields cannot be injected into the reference of `vim.bo` for `zzz`. "],
+                "reversed load order: {reversed}"
+            );
+        }
+    }
+
+    #[test]
     fn test_record_fields_distinguish_optional_and_required_values() {
         let source = r#"
             ---@param opts {label?: string, values?: table<string, string>}
