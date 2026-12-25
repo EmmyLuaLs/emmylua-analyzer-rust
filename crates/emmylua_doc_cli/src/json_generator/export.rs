@@ -225,6 +225,15 @@ fn export_function(
             })
             .collect(),
         return_overloads,
+        raises: func
+            .raises
+            .iter()
+            .map(|raise| FnParam {
+                name: None,
+                typ: Some(render_typ(model, &raise.ty, RenderLevel::Simple)),
+                desc: raise.description.clone(),
+            })
+            .collect(),
         overloads: func
             .overloads
             .iter()

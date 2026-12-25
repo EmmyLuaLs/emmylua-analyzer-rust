@@ -521,6 +521,52 @@ items.<??>
     }
 
     #[gtest]
+    fn test_raises_type_completion() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let items = get_completion_items(
+            &mut ws,
+            r#"
+                ---@class ParseError
+                ---@raises <??>
+                function parse() end
+            "#,
+            CompletionTriggerKind::INVOKED,
+        )?;
+        assert!(
+            items.iter().any(|item| {
+                item.label == "ParseError" && item.kind == Some(CompletionItemKind::CLASS)
+            }),
+            "expected ParseError class completion after @raises: {items:?}"
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_raises_tag_completion_has_documentation() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let items = get_completion_items(&mut ws, r#"---@ra<??>"#, CompletionTriggerKind::INVOKED)?;
+        let raises = items
+            .iter()
+            .find(|item| item.label == "raises")
+            .ok_or("missing `raises` tag completion")
+            .or_fail()?;
+        let documentation = raises
+            .documentation
+            .as_ref()
+            .ok_or("missing `raises` completion documentation")
+            .or_fail()?;
+        let text = match documentation {
+            lsp_types::Documentation::String(text) => text.clone(),
+            lsp_types::Documentation::MarkupContent(content) => content.value.clone(),
+        };
+        assert!(
+            text.contains("`raises`") && !text.contains("tags.raises"),
+            "unexpected `raises` completion documentation: {text}"
+        );
+        Ok(())
+    }
+
+    #[gtest]
     fn test_4() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
         check!(ws.check_completion(
