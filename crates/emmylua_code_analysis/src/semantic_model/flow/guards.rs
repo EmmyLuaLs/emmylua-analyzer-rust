@@ -10,15 +10,17 @@ use crate::semantic_db::flow::{FlowAntecedent, FlowId, FlowNodeKind, FlowTree, L
 
 use super::{SemanticModel, flow_condition_expr, literal_type};
 
-/// Each incoming path must reach a guard in the same function before a loop,
-/// goto boundary, or entry point. Callers decide which assignments are safe.
-pub(super) fn guarded_on_all_paths(
+/// Each incoming path must reach a guard in the same function before a loop, goto boundary, or
+/// entry point. `guard` says what a condition proves on its branch (`None`: it is no guard); the
+/// result is each path's proof, in walk order. Callers decide which assignments are safe.
+pub(super) fn guarded_on_all_paths<G>(
     model: &SemanticModel,
     index: &LuaIndexExpr,
     offset: TextSize,
-    mut is_guard: impl FnMut(LuaExpr, bool) -> bool,
+    mut guard: impl FnMut(LuaExpr, bool) -> Option<G>,
     check_assignment: impl Fn(&FlowTree, FlowId) -> Option<()>,
-) -> Option<()> {
+) -> Option<Vec<G>> {
+    let mut proofs = Vec::new();
     let tree = model.flow_tree()?;
     if !tree.has_condition() {
         return None;
@@ -40,7 +42,10 @@ pub(super) fn guarded_on_all_paths(
                 if LuaClosureId::from_node(cond.syntax()) != closure {
                     return None;
                 }
-                if is_guard(cond, matches!(node.kind, FlowNodeKind::TrueCondition(_))) {
+                if let Some(proof) =
+                    guard(cond, matches!(node.kind, FlowNodeKind::TrueCondition(_)))
+                {
+                    proofs.push(proof);
                     continue;
                 }
             }
@@ -55,7 +60,7 @@ pub(super) fn guarded_on_all_paths(
             FlowAntecedent::Multiple(multi) => pending.extend(tree.get_multi_antecedents(*multi)?),
         }
     }
-    Some(())
+    Some(proofs)
 }
 
 pub(super) fn unparenthesized(mut expr: LuaExpr) -> Option<LuaExpr> {
