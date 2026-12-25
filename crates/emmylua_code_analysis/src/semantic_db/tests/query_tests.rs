@@ -2926,3 +2926,51 @@ fn test_named_members_are_the_full_list_filtered_by_name() {
         "repeated `f` declarations are all listed: {f:?}"
     );
 }
+
+#[test]
+fn test_decl_type_missing_and_unknown_multi_return_slots() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "multi_return_slots.lua",
+        r#"
+local a, b = 1
+
+---@return string
+local function single()
+    return "ok"
+end
+local c, d = single()
+
+local function forward(x)
+    return 1, x
+end
+local e, f = forward()
+"#,
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let b = decl_local(&facts, "b");
+    let d = decl_local(&facts, "d");
+    let e = decl_local(&facts, "e");
+    let f = decl_local(&facts, "f");
+
+    assert_primitive(
+        &db.analysis().decl_type(fid, b).expect("b type"),
+        PrimitiveType::Nil,
+    );
+    assert_primitive(
+        &db.analysis().decl_type(fid, d).expect("d type"),
+        PrimitiveType::Nil,
+    );
+    assert_primitive(
+        &db.analysis().decl_type(fid, e).expect("e type"),
+        PrimitiveType::Integer,
+    );
+    assert_eq!(
+        db.analysis().decl_type(fid, f).expect("f type"),
+        TypeShell::None,
+        "an unknown final return is not a missing (nil) slot"
+    );
+}

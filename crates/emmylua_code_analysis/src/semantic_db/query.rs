@@ -2129,7 +2129,12 @@ pub(crate) fn decl_type(
     }
 
     if let Some(value_expr_syntax) = decl.value_expr_syntax {
-        let shell = expr_type_of(db, file_id, config, value_expr_syntax);
+        let mut shell = expr_type_of(db, file_id, config, value_expr_syntax);
+        if let Some(return_index) = decl.multi_return_index
+            && let Some(slot) = shell.clone().result_slot(return_index)
+        {
+            shell = slot;
+        }
         if !shell.is_unknown() {
             // Globals cannot carry generic parameters not instantiated inside the function body (the `a` in `function f(x) a = x end` is unknown outside).
             if matches!(decl.kind, DeclKind::Global) {
@@ -2739,6 +2744,13 @@ pub(crate) fn decl_references(
     facts.references_to(decl).collect()
 }
 
+/// In a return expression list, only a final call or `...` can supply multiple values.
+fn expands_return_value(expr: &LuaExpr) -> bool {
+    matches!(expr, LuaExpr::CallExpr(_))
+        || matches!(expr, LuaExpr::LiteralExpr(literal)
+            if matches!(literal.get_literal(), Some(LuaLiteralToken::Dots(_))))
+}
+
 /// Doc annotations use one shell per return slot. Inferred returns use one shell
 /// containing complete return-row alternatives, so shorter rows retain missing values.
 pub(crate) fn signature_returns(
@@ -2828,7 +2840,7 @@ pub(crate) fn signature_returns(
                 _ => None,
             }
             .unwrap_or_else(|| expr_type_of(db, file, config, expr.get_syntax_id()));
-            let shell = if index + 1 < exprs.len() {
+            let shell = if index + 1 < exprs.len() || !expands_return_value(&expr) {
                 shell.first_result()
             } else {
                 shell

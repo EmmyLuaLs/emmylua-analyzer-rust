@@ -213,6 +213,55 @@ impl TypeShell {
         }
     }
 
+    /// Value produced by this shell at result slot `index` in a multi-assignment
+    /// context. Missing slots in a finite result row are `nil`; unions keep each
+    /// alternative's slot. `TypeShell::None` stays unknown at slot 0 instead of
+    /// being reported as a missing (`nil`) value.
+    pub fn result_slot(self, index: usize) -> Option<TypeShell> {
+        match self {
+            TypeShell::None => (index == 0).then_some(TypeShell::None),
+            TypeShell::Multi(slots) => {
+                let last_idx = slots.len().checked_sub(1)?;
+                if index < last_idx {
+                    return slots.into_iter().nth(index).map(TypeShell::first_result);
+                }
+                let last = slots.into_iter().nth(last_idx)?;
+                let offset = index - last_idx;
+                let expands = matches!(last, TypeShell::Variadic(_) | TypeShell::Repeat(_));
+                match last.result_slot(offset) {
+                    Some(slot) => Some(slot),
+                    None if !expands => Some(TypeShell::Primitive(PrimitiveType::Nil)),
+                    None => None,
+                }
+            }
+            TypeShell::Union(members) => {
+                let slots: Vec<_> = members
+                    .into_iter()
+                    .map(|member| member.result_slot(index))
+                    .collect();
+                if !slots.iter().any(Option::is_some) {
+                    return None;
+                }
+                let mut result = TypeShell::None;
+                for slot in slots {
+                    result.merge(slot.unwrap_or(TypeShell::Primitive(PrimitiveType::Nil)));
+                }
+                Some(result)
+            }
+            TypeShell::Variadic(base) => match unwrap_shell_arc(base) {
+                TypeShell::Tuple(types) => types
+                    .into_iter()
+                    .nth(index)
+                    .map(TypeShell::first_result)
+                    .or(Some(TypeShell::Primitive(PrimitiveType::Nil))),
+                other => Some(other.first_result()),
+            },
+            TypeShell::Repeat(base) => Some(unwrap_shell_arc(base).first_result()),
+            other if index == 0 => Some(other),
+            _ => Some(TypeShell::Primitive(PrimitiveType::Nil)),
+        }
+    }
+
     pub fn union_retain_mut<F>(&mut self, mut f: F)
     where
         F: FnMut(&mut TypeShell) -> bool,
@@ -270,5 +319,86 @@ fn type_shell_from_union_members(mut members: Vec<TypeShell>) -> TypeShell {
         0 => TypeShell::None,
         1 => members.pop().expect("len checked"),
         _ => TypeShell::Union(members),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn nil() -> TypeShell {
+        TypeShell::Primitive(PrimitiveType::Nil)
+    }
+
+    fn int() -> TypeShell {
+        TypeShell::Primitive(PrimitiveType::Integer)
+    }
+
+    fn string() -> TypeShell {
+        TypeShell::Primitive(PrimitiveType::String)
+    }
+
+    #[test]
+    fn result_slot_scalar_missing_slot_is_nil() {
+        assert_eq!(int().result_slot(0), Some(int()));
+        assert_eq!(int().result_slot(1), Some(nil()));
+        assert_eq!(int().result_slot(5), Some(nil()));
+    }
+
+    #[test]
+    fn result_slot_unknown_shell_keeps_unknown_at_first_slot() {
+        assert_eq!(TypeShell::None.result_slot(0), Some(TypeShell::None));
+        assert_eq!(TypeShell::None.result_slot(1), None);
+    }
+
+    #[test]
+    fn result_slot_finite_multi_pads_missing_slots_with_nil() {
+        let row = TypeShell::Multi(vec![int(), string()]);
+        assert_eq!(row.clone().result_slot(0), Some(int()));
+        assert_eq!(row.clone().result_slot(1), Some(string()));
+        assert_eq!(row.result_slot(2), Some(nil()));
+    }
+
+    #[test]
+    fn result_slot_multi_with_unknown_last_slot_keeps_it_unknown() {
+        let row = TypeShell::Multi(vec![int(), TypeShell::None]);
+        assert_eq!(row.clone().result_slot(0), Some(int()));
+        assert_eq!(row.clone().result_slot(1), Some(TypeShell::None));
+        assert_eq!(row.result_slot(2), Some(nil()));
+    }
+
+    #[test]
+    fn result_slot_union_keeps_alternatives_and_missing_slots() {
+        let row = TypeShell::Union(vec![int(), TypeShell::Multi(vec![int(), string()])]);
+        assert_eq!(row.clone().result_slot(0), Some(int()));
+        let mut expected_second = TypeShell::None;
+        expected_second.merge(nil());
+        expected_second.merge(string());
+        assert_eq!(row.clone().result_slot(1), Some(expected_second));
+        assert_eq!(row.result_slot(2), Some(nil()));
+
+        let scalar_union = TypeShell::Union(vec![int(), string()]);
+        assert_eq!(scalar_union.result_slot(1), Some(nil()));
+    }
+
+    #[test]
+    fn result_slot_variadic_and_repeat_tails() {
+        let repeated_row = TypeShell::Multi(vec![
+            TypeShell::Primitive(PrimitiveType::Boolean),
+            TypeShell::Repeat(Arc::new(int())),
+        ]);
+        assert_eq!(repeated_row.clone().result_slot(1), Some(int()));
+        assert_eq!(repeated_row.result_slot(5), Some(int()));
+
+        let variadic = TypeShell::Variadic(Arc::new(int()));
+        assert_eq!(variadic.clone().result_slot(0), Some(int()));
+        assert_eq!(variadic.result_slot(4), Some(int()));
+
+        let tuple_variadic = TypeShell::Variadic(Arc::new(TypeShell::Tuple(vec![int(), string()])));
+        assert_eq!(tuple_variadic.clone().result_slot(0), Some(int()));
+        assert_eq!(tuple_variadic.clone().result_slot(1), Some(string()));
+        assert_eq!(tuple_variadic.result_slot(2), Some(nil()));
     }
 }
