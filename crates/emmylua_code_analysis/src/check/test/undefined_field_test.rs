@@ -856,6 +856,71 @@ mod test {
         ));
     }
 
+    /// A module function annotated in its own file and re-assigned from another file (a test mock)
+    /// types a callback's params by its annotation, whichever file was loaded first: the load order
+    /// is directory order, so it differs between machines (guh.nvim `util.system` and its spec).
+    #[test]
+    fn test_callback_param_typed_by_the_annotated_member_in_any_file_order() {
+        let util = r#"
+            ---@class Res
+            ---@field ok boolean
+
+            local M = {}
+
+            ---@param cb fun(r: Res)
+            function M.system(cb) end
+
+            return M
+        "#;
+        let spec = r#"
+            local util = require('m.util')
+            util.system = function(cb) end
+        "#;
+        let main = r#"
+            local util = require('m.util')
+            util.system(function(r)
+              local _ = r.code
+            end)
+        "#;
+        for spec_first in [false, true] {
+            let mut ws = VirtualWorkspace::new();
+            // One batch, as `emmylua_check` loads a workspace: file ids follow the batch's order.
+            let files = if spec_first {
+                vec![
+                    ("test/spec.lua", spec),
+                    ("m/util.lua", util),
+                    ("m/main.lua", main),
+                ]
+            } else {
+                vec![
+                    ("m/util.lua", util),
+                    ("m/main.lua", main),
+                    ("test/spec.lua", spec),
+                ]
+            };
+            let ids = ws.def_files(files.clone());
+            let main_index = files
+                .iter()
+                .position(|(name, _)| *name == "m/main.lua")
+                .unwrap();
+            let main_id = ids[main_index];
+            ws.analysis
+                .diagnostic
+                .enable_only(DiagnosticCode::UndefinedField);
+            let diagnostics = ws
+                .analysis
+                .diagnose_file(main_id, tokio_util::sync::CancellationToken::new())
+                .unwrap_or_default();
+            assert!(
+                diagnostics.iter().any(|d| d.code
+                    == Some(lsp_types::NumberOrString::String(
+                        DiagnosticCode::UndefinedField.get_name().to_string()
+                    ))),
+                "spec_first={spec_first}: `r.code` on `r: Res` is not reported"
+            );
+        }
+    }
+
     #[test]
     fn test_export() {
         let mut ws = VirtualWorkspace::new();
