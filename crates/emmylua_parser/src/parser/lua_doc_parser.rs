@@ -23,6 +23,9 @@ pub struct LuaDocParser<'a, 'b> {
     current_token_range: SourceRange,
     origin_token_index: usize,
     pub state: LuaDocParserState,
+    /// While parsing a `fun(...)` parameter type, an unparenthesized nested
+    /// `fun(): T` return list must stop at a comma so it belongs to the outer parameter list.
+    pub stop_fun_return_at_comma: bool,
 }
 
 impl MarkerEventContainer for LuaDocParser<'_, '_> {
@@ -55,6 +58,7 @@ impl<'b> LuaDocParser<'_, 'b> {
             current_token_range: SourceRange::EMPTY,
             origin_token_index: 0,
             state: LuaDocParserState::Normal,
+            stop_fun_return_at_comma: false,
         };
 
         parser.init();

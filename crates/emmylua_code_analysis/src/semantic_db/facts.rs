@@ -92,6 +92,8 @@ pub struct FileFacts {
     pub member_uses: Vec<MemberUse>,
     pub signatures: Vec<Signature>,
     pub module_export: ModuleExport,
+    /// Position of the return expression chosen for [`Self::module_export`] (used for flow-aware export typing).
+    pub module_export_position: Option<TextSize>,
     /// Module export visibility (`---@meta no-require` → Hide; export target `---@internal/@public` tags).
     pub module_visibility: ModuleVisibility,
     /// Whether the file contains `---@meta`.
@@ -659,6 +661,7 @@ pub struct FactsBuilder {
     member_use_by_syntax: HashMap<LuaSyntaxId, usize>,
     signatures: Vec<Signature>,
     module_export: ModuleExport,
+    module_export_position: Option<TextSize>,
     operators: Vec<OperatorDef>,
     namespace: Option<SmolStr>,
     usings: Vec<SmolStr>,
@@ -1044,6 +1047,7 @@ impl FactsBuilder {
             member_use_by_syntax: HashMap::new(),
             signatures: Vec::new(),
             module_export: ModuleExport::None,
+            module_export_position: None,
             operators: Vec::new(),
             namespace: None,
             usings: Vec::new(),
@@ -1278,6 +1282,7 @@ impl FactsBuilder {
             member_uses: self.member_uses,
             signatures: self.signatures,
             module_export: self.module_export,
+            module_export_position: self.module_export_position,
             module_visibility: self.module_visibility,
             is_meta: self.is_meta,
             version_conds: self.module_version_conds,
@@ -2755,8 +2760,10 @@ impl FactsBuilder {
         let flow = module_block_flow(block, &|_| false);
         let Some(expr) = flow.first_expr else {
             self.module_export = ModuleExport::None;
+            self.module_export_position = None;
             return;
         };
+        self.module_export_position = Some(expr.get_position());
         self.module_export = match &expr {
             LuaExpr::NameExpr(name_expr) => {
                 let name = name_expr.get_name_text().unwrap_or_default();

@@ -460,17 +460,26 @@ pub fn parse_fun_type(p: &mut LuaDocParser) -> DocParseResult {
         parse_generic_decl_list(p, true)?;
     }
 
-    expect_token(p, LuaTokenKind::TkLeftParen)?;
+    // A nested unparenthesized `fun(): T` inside a parameter type must not consume
+    // the comma separating this function's parameters (e.g. `fun(f: fun(): T, x: T)`).
+    let prev_stop_fun_return_at_comma = p.stop_fun_return_at_comma;
+    p.stop_fun_return_at_comma = true;
+    let params_result: Result<(), LuaParseError> = (|| {
+        expect_token(p, LuaTokenKind::TkLeftParen)?;
 
-    if p.current_token() != LuaTokenKind::TkRightParen {
-        parse_typed_param(p)?;
-        while p.current_token() == LuaTokenKind::TkComma {
-            p.bump();
+        if p.current_token() != LuaTokenKind::TkRightParen {
             parse_typed_param(p)?;
+            while p.current_token() == LuaTokenKind::TkComma {
+                p.bump();
+                parse_typed_param(p)?;
+            }
         }
-    }
 
-    expect_token(p, LuaTokenKind::TkRightParen)?;
+        expect_token(p, LuaTokenKind::TkRightParen)?;
+        Ok(())
+    })();
+    p.stop_fun_return_at_comma = prev_stop_fun_return_at_comma;
+    params_result?;
 
     if p.current_token() == LuaTokenKind::TkColon {
         p.bump();
@@ -494,7 +503,8 @@ fn parse_fun_return_list(p: &mut LuaDocParser) -> DocParseResult {
 
     parse_fun_return_type(p)?;
 
-    while p.current_token() == LuaTokenKind::TkComma {
+    while p.current_token() == LuaTokenKind::TkComma && (parse_paren || !p.stop_fun_return_at_comma)
+    {
         p.bump();
         parse_fun_return_type(p)?;
     }
