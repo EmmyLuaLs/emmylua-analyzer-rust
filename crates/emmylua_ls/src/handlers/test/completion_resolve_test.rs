@@ -159,6 +159,91 @@ mod tests {
         Ok(())
     }
 
+    // A module table can have a runtime function that shares its key with a class
+    // `@field`; resolving `M.fn` must use the runtime declaration's documentation.
+    #[gtest]
+    fn test_module_function_preferred_over_same_named_class_field() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "uuid.lua",
+            r#"
+                ---@class uuid
+                ---@field bin fun(self: uuid): string Object bin method.
+
+                local uuid = {}
+
+                ---Module bin function.
+                ---@return string
+                function uuid.bin() end
+
+                return uuid
+            "#,
+        );
+        check!(ws.check_completion_resolve(
+            r#"
+                local uuid = require('uuid')
+                uuid.<??>
+            "#,
+            VirtualCompletionResolveItem {
+                detail: "function uuid.bin() -> string".to_string(),
+                documentation: Some("\nModule bin function.".to_string()),
+            },
+        ));
+        Ok(())
+    }
+
+    // Direct class-table access (`M.`) also uses the runtime declaration.
+    #[gtest]
+    fn test_class_table_function_preferred_over_same_named_class_field() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_completion_resolve(
+            r#"
+                ---@class uuid
+                ---@field bin fun(self: uuid): string Object bin method.
+
+                local uuid = {}
+
+                ---Module bin function.
+                ---@return string
+                function uuid.bin() end
+
+                uuid.<??>
+            "#,
+            VirtualCompletionResolveItem {
+                detail: "function uuid.bin() -> string".to_string(),
+                documentation: Some("\nModule bin function.".to_string()),
+            },
+        ));
+        Ok(())
+    }
+
+    // Access through an instance keeps the declared `@field` documentation.
+    #[gtest]
+    fn test_instance_field_kept_over_same_named_runtime_function() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_completion_resolve(
+            r#"
+                ---@class uuid
+                ---@field bin fun(self: uuid): string Object bin method.
+
+                local uuid = {}
+
+                ---Module bin function.
+                ---@return string
+                function uuid.bin() end
+
+                ---@type uuid
+                local u
+                u.<??>
+            "#,
+            VirtualCompletionResolveItem {
+                detail: "(method) uuid:bin() -> string".to_string(),
+                documentation: Some("\nObject bin method.".to_string()),
+            },
+        ));
+        Ok(())
+    }
+
     #[gtest]
     fn test_quoted_field_description() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
