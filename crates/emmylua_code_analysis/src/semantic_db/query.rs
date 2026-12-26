@@ -3671,30 +3671,21 @@ fn expr_type_call(
             return shell;
         }
     }
-    let callee = match callee_closure_syntax(facts, prefix.clone()) {
-        Some(closure_syntax) => Some((file, closure_syntax)),
-        None => match &prefix {
-            LuaExpr::IndexExpr(index_expr) => {
-                member_closure_across_files(db, facts, file, config, index_expr)
-            }
-            _ => None,
-        },
+    let own_closure = callee_closure_syntax(facts, prefix.clone());
+    let callee = match (own_closure, &prefix) {
+        (Some(closure_syntax), _) => Some((file, closure_syntax)),
+        (None, LuaExpr::IndexExpr(index_expr)) => {
+            member_closure_across_files(db, facts, file, config, index_expr)
+        }
+        _ => None,
     };
     match callee {
         Some((callee_file, closure_syntax)) => {
             let mut slots = signature_returns(db, callee_file, config, closure_syntax);
-            // The shell does not bind arguments, so the callee's own generics stay uninstantiated:
-            // unknown, not a `T` that projects as a global name (`local M = defer('m', {...})`).
-            if let Some(docs) = db
-                .file_facts_of(callee_file)
-                .and_then(|facts| facts.signature_by_closure(closure_syntax))
-                .and_then(|sig| sig.docs.as_ref())
-                && !docs.generic_params.is_empty()
-            {
-                let unbound = vec![TypeShell::None; docs.generic_params.len()];
-                for slot in &mut slots {
-                    *slot = substitute_generics(slot, &docs.generic_params, &unbound);
-                }
+            // The shell binds no call arguments, and a generic means nothing outside its own file:
+            // such a result of a closure found through its owner stays unknown.
+            if own_closure.is_none() && slots.iter().any(mentions_generic) {
+                return TypeShell::None;
             }
             if slots.is_empty() {
                 TypeShell::None
@@ -3720,6 +3711,25 @@ fn expr_type_call(
     }
 }
 
+fn mentions_generic(shell: &TypeShell) -> bool {
+    match shell {
+        TypeShell::Generic(_) | TypeShell::StrTpl(_) => true,
+        TypeShell::Multi(items) | TypeShell::Tuple(items) | TypeShell::Union(items) => {
+            items.iter().any(mentions_generic)
+        }
+        TypeShell::Array(base) | TypeShell::Variadic(base) | TypeShell::Repeat(base) => {
+            mentions_generic(base)
+        }
+        TypeShell::GenericInstance(instance) => instance.args.iter().any(mentions_generic),
+        TypeShell::Function(fun) => {
+            mentions_generic(&fun.returns)
+                || fun.params.iter().any(mentions_generic)
+                || fun.returns_multi.iter().any(mentions_generic)
+        }
+        _ => false,
+    }
+}
+
 /// The closure behind a member call whose function lives in another file (`req.f()` with
 /// `function M.f() ... end` in the required module). A closure-valued member's shell is a bare
 /// `function`, so its returns come from the closure's own signature in its declaring file;
@@ -3734,7 +3744,16 @@ fn member_closure_across_files(
     let closure_of = |file_id: FileId, member_id: &SemanticId| {
         let member_facts = db.file_facts_of(file_id)?;
         let value_syntax = member_facts.member_by_id(member_id)?.value_syntax?;
-        member_facts.signature_by_closure(value_syntax)?;
+        let signature = member_facts.signature_by_closure(value_syntax)?;
+        // `---@version` hides the closure from other runtimes (`table.maxn` in 5.3), as
+        // member selection does: its returns must not type the call either.
+        let versions = signature.docs.as_ref().map(|docs| docs.versions.as_slice());
+        if let (Some(version), Some(versions)) = (db.lua_version(), versions)
+            && !versions.is_empty()
+            && !versions.iter().any(|condition| condition.check(&version))
+        {
+            return None;
+        }
         Some((file_id, value_syntax))
     };
     let member_use = facts.member_use(index_expr.get_syntax_id())?;
@@ -3898,17 +3917,6 @@ fn substitute_generics(
                 fun.is_colon_define,
                 fun.is_variadic,
             ));
-        }
-        // `Box<V>`: the instance's arguments name the generics too.
-        TypeShell::GenericInstance(instance) => {
-            out.merge(TypeShell::GenericInstance(Arc::new(GenericInstanceRef {
-                name: instance.name.clone(),
-                args: instance
-                    .args
-                    .iter()
-                    .map(|arg| substitute_generics(arg, params, args))
-                    .collect(),
-            })));
         }
         _ => out.merge(shell.clone()),
     }
