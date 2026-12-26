@@ -4,7 +4,7 @@ use emmylua_code_analysis::{
     DeclKind, FileId, LuaAliasCallKind, LuaFunctionType, LuaGenericType, LuaMemberKey, LuaType,
     LuaTypeDeclId, MemberInfo, SemanticId, SemanticModel, TypeDef, TypeDefKind,
 };
-use emmylua_parser::{LuaAstNode, LuaAstToken, LuaIndexExpr, LuaStringToken};
+use emmylua_parser::{LuaAstNode, LuaAstToken, LuaIndexExpr, LuaLexer, LuaStringToken};
 use lsp_types::{CompletionItem, CompletionItemKind, CompletionItemLabelDetails, InsertTextFormat};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -537,6 +537,16 @@ fn add_member_completion(
     status: CompletionTriggerStatus,
 ) -> Option<()> {
     let member_key = &info.key;
+    // The enum table can contain numeric keys, keywords and quoted names.
+    // After a dot only offer fields that can be inserted as bare Lua names.
+    if status == CompletionTriggerStatus::Dot
+        && matches!(info.typ, LuaType::FlagConst(..))
+        && !member_key.name().is_some_and(|name| {
+            name.is_ascii() && LuaLexer::is_identifier(name, Default::default())
+        })
+    {
+        return Some(());
+    }
     let mut can_add_snippet = true;
     let index_alias = matches!(member_key, LuaMemberKey::Integer(_))
         .then(|| index_alias_name(builder, info.file_id))
@@ -572,7 +582,7 @@ fn add_member_completion(
     // Prefix filtering: `T.pa<??>` only keeps members starting with the current partial name.
     let partial = builder.partial_name();
     if !partial.is_empty() && !label.starts_with(&partial) {
-        return None;
+        return matches!(info.typ, LuaType::FlagConst(..)).then_some(());
     }
 
     let raw_typ = &info.typ;

@@ -97,6 +97,24 @@ Intelligent mouse hover hint system that provides rich contextual information an
 - 📊 **Table Fields**: Field types, access permissions, inheritance relationships
 - 📦 **Module Information**: Export content, dependencies, version information
 
+### Integer flag enums
+
+Use `---@enum (flags)` for an integer bitmask. The analyzer accepts zero and combinations of the declared bits. Here, assigning `2` to `access` reports a type mismatch because the mask lacks that bit.
+
+```lua
+---@enum (flags) Permission
+local Bits = { None = 0, Read = 1, Write = 4, Both = 5 }
+
+---@type Permission
+local access = 5
+access = Bits.Read | Bits.Write
+access = access & ~Bits.Write
+```
+
+Hover over `5` to see which flags are set. `Both` requires both bits, and `None` is active only for zero. Completion suggests expressions such as `Bits.Read`. It inserts a numeric value when the table is out of scope, shadowed, reassigned or local to an `---@meta` file.
+
+Editors can send `emmy/flags` with LSP `TextDocumentPositionParams` at a signed integer literal. The result contains the literal `range`, enum `name`, current `value` and a `flags` array. Each entry has a `name`, a `value` and an optional `description`. All values are decimal strings to preserve signed 64-bit integers. When writing `-9223372036854775808` back to Lua, use `0x8000000000000000` so Lua parses it as an integer. The server returns `null` when there is no unambiguous editable literal. Before replacing the range, check that the document version is unchanged and preserve any unknown bits.
+
 ### 🚀 Advanced Features
 
 <div align="center">

@@ -3,7 +3,7 @@ pub(crate) mod desc;
 mod keyword_hover;
 pub(crate) mod render;
 
-use super::RegisterCapabilities;
+use super::{RegisterCapabilities, flags};
 use crate::context::{RequestOutcome, ServerContextSnapshot, analysis_query};
 use build_hover::build_semantic_info_hover;
 use emmylua_code_analysis::{EmmyLuaAnalysis, FileId};
@@ -44,6 +44,9 @@ pub fn hover(analysis: &EmmyLuaAnalysis, file_id: FileId, position: Position) ->
     }
     let model = analysis.semantic_model(file_id);
     let document = analysis.db.document(file_id)?;
+    if let Some(hover) = flags::literal_hover(&model, &document, position) {
+        return Some(hover);
+    }
     let root = model.chunk()?;
     let position_offset =
         document.get_offset(position.line as usize, position.character as usize)?;

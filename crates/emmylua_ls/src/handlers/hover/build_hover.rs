@@ -15,6 +15,7 @@ use rowan::TextRange;
 
 use crate::handlers::common::{resolve_alias_origin, semantic_id_file};
 use crate::handlers::completion::providers::callable_candidates;
+use crate::handlers::flags::{render as render_flags, value_hover};
 use crate::handlers::hover::desc::HoverDescription;
 
 use super::desc::{
@@ -104,43 +105,58 @@ pub fn build_semantic_info_hover(
         .as_ref()
         .map(|decl| member_context_infos(model, decl, &token))
         .unwrap_or_default();
-    let (mut code, description) = if let Some(decl) = info.decl.as_ref() {
-        // Alias tracing: `local f = t.func` / `local a = b` show the signature and comments of the real function definition.
-        let origin = resolve_alias_origin(model, decl).unwrap_or_else(|| decl.clone());
+    // Function aliases borrow the original docs. Flag values retain
+    // the name of the local or field that holds the copy.
+    let origin = info.decl.as_ref().map(|decl| {
+        let Some(alias) = resolve_alias_origin(model, decl) else {
+            return decl.clone();
+        };
+        if model.display_flag_enum(&info.typ).is_some()
+            || matches!(&alias, SemanticId::Member(_) if matches!(model.type_of_member(&alias), Some(LuaType::FlagConst(..))))
+        {
+            return decl.clone();
+        }
+        alias
+    });
+    let member_access = token.parent().and_then(LuaIndexExpr::cast);
+    let target = info.decl.as_ref().zip(origin.as_ref());
+    let (mut code, description) = if let Some((decl, origin)) = target {
         if let Some(origin_model) =
             // workaround
-            semantic_id_file(&origin).map(|file_id| model.model_for(file_id))
+            semantic_id_file(origin).map(|file_id| model.model_for(file_id))
         {
-            let origin_is_param = if let SemanticId::Decl(origin_key) = &origin {
+            let origin_is_param = if let SemanticId::Decl(origin_key) = origin {
                 origin_model
                     .file_facts_of(origin_key.file_id)
-                    .and_then(|facts| facts.decl_by_id(&origin))
+                    .and_then(|facts| facts.decl_by_id(origin))
                     .is_some_and(|decl| matches!(decl.kind, DeclKind::Param))
             } else {
                 false
             };
-            let hover_typ = if &origin == decl || origin_is_param {
+            let hover_typ = if origin == decl || origin_is_param {
                 info.typ.clone()
             } else {
-                semantic_type_of(&origin_model, &origin)
+                semantic_type_of(&origin_model, origin)
             };
-            match &origin {
+            match origin {
                 SemanticId::Decl(_) => build_decl_hover(
                     &origin_model,
                     &hover_typ,
-                    &origin,
+                    origin,
+                    (origin == decl).then_some((model, &token)),
                     decl_call_fun.as_ref(),
                     decl_call_bindings.as_ref(),
                 ),
                 SemanticId::Member(_) => build_member_hover(
                     &origin_model,
                     member_call_typ.as_ref().unwrap_or(&hover_typ),
-                    &origin,
+                    origin,
                     member_call_typ.is_some(),
                     member_context_infos.as_slice(),
+                    member_access.as_ref().map(|index| (model, index)),
                 ),
                 SemanticId::TypeDef(_) => {
-                    build_type_hover(&origin_model, &hover_typ, &origin, &token)
+                    build_type_hover(&origin_model, &hover_typ, origin, &token)
                 }
                 _ => (humanize(&origin_model, &hover_typ), None),
             }
@@ -150,6 +166,7 @@ pub fn build_semantic_info_hover(
                     model,
                     &info.typ,
                     decl,
+                    Some((model, &token)),
                     decl_call_fun.as_ref(),
                     decl_call_bindings.as_ref(),
                 ),
@@ -159,11 +176,18 @@ pub fn build_semantic_info_hover(
                     decl,
                     member_call_typ.is_some(),
                     member_context_infos.as_slice(),
+                    member_access.as_ref().map(|index| (model, index)),
                 ),
                 SemanticId::TypeDef(_) => build_type_hover(model, &info.typ, decl, &token),
                 _ => (humanize(model, &info.typ), None),
             }
         }
+    } else if let LuaType::FlagConst(_, value) = &info.typ
+        && let Some(flags) = model.flag_enum(&info.typ)
+    {
+        // A global table may have a value at the use site without a member declaration.
+        let target = model.document(model.file_id())?.to_lsp_range(range)?;
+        return Some(value_hover(model, &flags, *value, range.start(), target));
     } else {
         (humanize(model, &info.typ), None)
     };
@@ -181,8 +205,7 @@ pub fn build_semantic_info_hover(
             value.push_str(owner_line);
         }
         let extra_tags = description.tags.clone();
-        if let Some(decl) = info.decl.as_ref() {
-            let origin = resolve_alias_origin(model, decl).unwrap_or_else(|| decl.clone());
+        if let Some(origin) = origin {
             let origin_model = semantic_id_file(&origin).map(|file_id| model.model_for(file_id));
             let tags = match &origin {
                 SemanticId::Decl(_) => origin_model
@@ -972,6 +995,7 @@ fn build_decl_hover(
     model: &SemanticModel<'_>,
     typ: &LuaType,
     decl: &SemanticId,
+    site: Option<(&SemanticModel<'_>, &LuaSyntaxToken)>,
     call_fun: Option<&LuaFunctionType>,
     call_bindings: Option<&HashMap<GenericTplId, LuaType>>,
 ) -> (String, Option<HoverDescription>) {
@@ -987,6 +1011,19 @@ fn build_decl_hover(
         DeclKind::Local { .. } => "local ",
         DeclKind::Global => "(global) ",
     };
+
+    let token = site
+        .filter(|(file, _)| file.file_id() == model.file_id())
+        .map(|(_, token)| token);
+    if let Some((flags, value)) = model.flags_for_decl(decl_info, typ, token) {
+        let (reader, at) = site
+            .map(|(file, token)| (file, token.text_range().start()))
+            .unwrap_or((model, decl_info.name_offset()));
+        let (code, table) = render_flags(reader, &flags, value, at);
+        let mut description = decl_description(model, decl);
+        description.tags.insert(0, table);
+        return (format!("{prefix}{name}: {code}"), Some(description));
+    }
 
     // Parameter declaration: prefer the passed hover type (may carry flow narrowing at an alias),
     // otherwise fall back to the signature `@param` projection.
@@ -1492,12 +1529,52 @@ fn runtime_non_nil_value_type(
     }
 }
 
+fn flag_field_hover(
+    model: &SemanticModel,
+    typ: &LuaType,
+    member: &Member,
+    access: Option<(&SemanticModel, &LuaIndexExpr)>,
+    description: &mut HoverDescription,
+) -> Option<String> {
+    let flags = model.display_flag_enum(typ);
+    // Fields added after construction can have a widened integer type.
+    // Check the value at the hover site, including the RHS of a write.
+    if flags.is_none() && *typ != LuaType::Integer {
+        return None;
+    }
+    let (site, at, flags, value) = match access {
+        Some((site, index)) => {
+            let at = index.get_position();
+            let ty = site
+                .assignment_target_value_type(&LuaExpr::IndexExpr(index.clone()))
+                .unwrap_or_else(|| site.type_of_expr_at(index.get_syntax_id(), at));
+            let flags = flags.or_else(|| site.display_flag_enum(&ty))?;
+            (site, at, flags, ty.as_integer_const())
+        }
+        None => (
+            model,
+            member.id.member_key_range()?.start(),
+            flags?,
+            member
+                .value_syntax
+                .and_then(|syntax| model.flag_value(syntax)),
+        ),
+    };
+    let Some(value) = value else {
+        return Some(humanize(model, typ));
+    };
+    let (code, table) = render_flags(site, &flags, value, at);
+    description.tags.insert(0, table);
+    Some(code)
+}
+
 fn build_member_hover(
     model: &SemanticModel<'_>,
     typ: &LuaType,
     member: &SemanticId,
     call_site_substituted: bool,
     context_infos: &[MemberContextInfo],
+    access: Option<(&SemanticModel, &LuaIndexExpr)>,
 ) -> (String, Option<HoverDescription>) {
     let Some(members) = model.members() else {
         return (humanize(model, typ), None);
@@ -1707,6 +1784,15 @@ fn build_member_hover(
     } else {
         typ.clone()
     };
+    if let Some(code) = flag_field_hover(
+        model,
+        &effective_typ,
+        &runtime_member,
+        access,
+        &mut description,
+    ) {
+        return (format!("(field) {member_name}: {code}"), Some(description));
+    }
     let runtime_literal_ty = runtime_member.value_syntax.and_then(|syntax| {
         let ty = model.type_of_expr(syntax);
         matches!(

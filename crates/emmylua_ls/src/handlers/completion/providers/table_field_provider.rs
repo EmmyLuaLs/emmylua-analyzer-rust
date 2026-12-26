@@ -1,6 +1,6 @@
 //! Table-field completion: `{ name = <??> }` / `{ <??> }` / expected types for table constructor arguments.
 
-use emmylua_code_analysis::{LuaMemberKey, LuaType, MemberInfo, SemanticId};
+use emmylua_code_analysis::{LuaMemberKey, LuaType, LuaTypeNode, MemberInfo, SemanticId};
 use emmylua_parser::{
     LuaAst, LuaAstNode, LuaCallExpr, LuaExpr, LuaKind, LuaTableExpr, LuaTableField, LuaTokenKind,
 };
@@ -12,7 +12,7 @@ use crate::handlers::signature_helper::get_current_param_index;
 
 use super::{
     CompletionProvider, ProviderDecision,
-    function_provider::{callable_candidates, dispatch_type},
+    function_provider::{callable_candidates, dedup_new_items, dispatch_type},
 };
 
 pub struct TableFieldProvider;
@@ -209,6 +209,14 @@ fn add_table_field_value_completion(
                     });
                     return Some(ProviderDecision::Stop);
                 }
+                if builder.semantic_model.display_flag_enum(&typ).is_some()
+                    && matches!(
+                        builder.trigger_token.parent().and_then(LuaAst::cast),
+                        Some(LuaAst::LuaIndexExpr(_))
+                    )
+                {
+                    return None;
+                }
                 dispatch_type(builder, &typ);
                 return Some(ProviderDecision::Stop);
             }
@@ -235,28 +243,7 @@ fn add_table_field_value_completion(
             dispatch_type(builder, &expected);
         }
     }
-    // `Name | Name[]` may dispatch the same alias repeatedly; deduplicate the newly produced candidates.
-    let mut seen = Vec::new();
-    let mut keep = Vec::new();
-    let items = builder.get_completion_items_mut();
-    for (index, item) in items.iter().enumerate() {
-        if index < before {
-            keep.push(true);
-            continue;
-        }
-        let key = (item.label.clone(), item.kind);
-        if seen.contains(&key) {
-            keep.push(false);
-        } else {
-            seen.push(key);
-            keep.push(true);
-        }
-    }
-    for index in (0..items.len()).rev() {
-        if !keep[index] {
-            items.remove(index);
-        }
-    }
+    dedup_new_items(builder, before);
     Some(ProviderDecision::Stop)
 }
 
@@ -305,11 +292,20 @@ fn expected_call_arg_table_type(
     let arg_idx = args
         .iter()
         .position(|arg| arg.get_syntax_id() == table_expr.get_syntax_id())?;
+    if let Some(expected) = builder
+        .semantic_model
+        .expected_argument_type(&call, arg_idx)
+        && expected.any_type(|ty| builder.semantic_model.display_flag_enum(ty).is_some())
+    {
+        return Some(expected);
+    }
     let prefix = call.get_prefix_expr()?;
     // Rich parameter projection: structured annotations like `---@param a { foo: { bar: number } }`
     // are often lowered to a broad `Table` in `LuaFunctionType`; restore the object structure here
     // from the signature doc source.
-    if let Some(rich) = expected_rich_param_type(builder, &call, arg_idx) {
+    if matches!(prefix, LuaExpr::NameExpr(_))
+        && let Some(rich) = builder.semantic_model.declared_arg_type(&call, arg_idx)
+    {
         return Some(rich);
     }
     for func in callable_candidates(&builder.semantic_model, &prefix) {
@@ -327,39 +323,6 @@ fn expected_call_arg_table_type(
         }
     }
     None
-}
-
-/// Get the rich projection of a parameter type from the callee's `---@param` doc source.
-fn expected_rich_param_type(
-    builder: &CompletionBuilder,
-    call: &LuaCallExpr,
-    param_idx: usize,
-) -> Option<LuaType> {
-    let prefix = call.get_prefix_expr()?;
-    let LuaExpr::NameExpr(name_expr) = prefix else {
-        return None;
-    };
-    let decl = builder
-        .semantic_model
-        .resolve_name(name_expr.get_position())?;
-    let SemanticId::Decl(ref key) = decl else {
-        return None;
-    };
-    let facts = builder.semantic_model.file_facts_of(key.file_id)?;
-    let decl_info = facts.decl_by_id(&decl)?;
-    let closure = decl_info.value_expr_syntax?;
-    let signature = facts.signature_by_closure(closure)?;
-    let param_name = signature.param_names.get(param_idx)?;
-    let (_, syntax) = signature
-        .docs
-        .as_ref()?
-        .param_types
-        .iter()
-        .find(|(name, _)| name == param_name)?;
-    let ty = builder
-        .semantic_model
-        .project_doc_type(key.file_id, *syntax, &[]);
-    (!matches!(ty, LuaType::Unknown)).then_some(ty)
 }
 
 fn local_table_decl_type(
