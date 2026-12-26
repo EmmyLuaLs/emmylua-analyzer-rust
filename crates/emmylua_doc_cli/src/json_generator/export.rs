@@ -22,15 +22,13 @@ fn export_modules(model: &DocModel) -> Vec<Module> {
         .modules
         .iter()
         .map(|module| {
-            let (members, typ) = match &module.export_type {
-                LuaType::TableConst(_) | LuaType::Instance(_) => (
-                    export_members(model, &model.members_of_type(&module.export_type)),
-                    None,
-                ),
-                typ => (
-                    Vec::new(),
-                    Some(render_typ(model, typ, RenderLevel::Simple)),
-                ),
+            // Members and `typ` are independent: `typ` describes the exported
+            // value for non-table exports, while `members` covers both runtime
+            // members and members of the exported type. Both may be present.
+            let members = export_members(model, &model.members_for_module(module));
+            let typ = match &module.export_type {
+                LuaType::TableConst(_) | LuaType::Instance(_) => None,
+                typ => Some(render_typ(model, typ, RenderLevel::Simple)),
             };
 
             Module {
@@ -70,15 +68,22 @@ fn export_globals(model: &DocModel) -> Vec<Global> {
                     name: global.name.clone(),
                     property,
                     loc,
-                    members: export_members(model, &model.members_of_type(&global.ty)),
+                    members: export_members(model, &model.members_for_global(global)),
                 }),
-                typ => Global::Field(GlobalField {
-                    name: global.name.clone(),
-                    property,
-                    loc,
-                    typ: render_typ(model, typ, RenderLevel::Simple),
-                    literal: render_const(typ),
-                }),
+                typ => {
+                    let return_overloads = model
+                        .function_info(typ, global.signature.as_ref())
+                        .map(|func| export_return_overloads(model, &func))
+                        .unwrap_or_default();
+                    Global::Field(GlobalField {
+                        name: global.name.clone(),
+                        property,
+                        loc,
+                        typ: render_typ(model, typ, RenderLevel::Simple),
+                        literal: render_const(typ),
+                        return_overloads,
+                    })
+                }
             }
         })
         .collect()
@@ -170,6 +175,21 @@ fn export_members(model: &DocModel, members: &[DocMember]) -> Vec<Member> {
         .collect()
 }
 
+fn export_return_overloads(model: &DocModel, func: &DocFunctionInfo) -> Vec<Vec<FnParam>> {
+    func.return_overloads
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|slot| FnParam {
+                    name: slot.name.clone(),
+                    typ: Some(render_typ(model, &slot.ty, RenderLevel::Simple)),
+                    desc: slot.description.clone(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn export_function(
     model: &DocModel,
     name: &str,
@@ -177,6 +197,7 @@ fn export_function(
     loc: Option<Loc>,
     func: DocFunctionInfo,
 ) -> Fn {
+    let return_overloads = export_return_overloads(model, &func);
     Fn {
         name: name.to_string(),
         property,
@@ -203,6 +224,7 @@ fn export_function(
                 desc: None,
             })
             .collect(),
+        return_overloads,
         overloads: func
             .overloads
             .iter()

@@ -559,34 +559,41 @@ impl LuaDocTagReturn {
     }
 
     pub fn get_info_list(&self) -> Vec<(LuaDocType, Option<LuaNameToken>)> {
-        let mut result = Vec::new();
-        let mut current_type = None;
-        let mut current_name = None;
-        for child in self.syntax.children_with_tokens() {
-            match child.kind() {
-                LuaKind::Token(LuaTokenKind::TkComma) => {
-                    if let Some(type_) = current_type {
-                        result.push((type_, current_name));
-                    }
-                    current_type = None;
-                    current_name = None;
-                }
-                LuaKind::Token(LuaTokenKind::TkName) => {
-                    current_name = Some(LuaNameToken::cast(child.into_token().unwrap()).unwrap());
-                }
-                k if LuaDocType::can_cast(k.into()) => {
-                    current_type = Some(LuaDocType::cast(child.into_node().unwrap()).unwrap());
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(type_) = current_type {
-            result.push((type_, current_name));
-        }
-
-        result
+        doc_return_info_list(&self.syntax)
     }
+}
+
+/// Collects `(type, optional name)` pairs from a tag that uses the shared
+/// comma-separated `type [name], type [name]` layout (`@return` and
+/// `@return_overload`).
+fn doc_return_info_list(syntax: &LuaSyntaxNode) -> Vec<(LuaDocType, Option<LuaNameToken>)> {
+    let mut result = Vec::new();
+    let mut current_type = None;
+    let mut current_name = None;
+    for child in syntax.children_with_tokens() {
+        match child.kind() {
+            LuaKind::Token(LuaTokenKind::TkComma) => {
+                if let Some(type_) = current_type {
+                    result.push((type_, current_name));
+                }
+                current_type = None;
+                current_name = None;
+            }
+            LuaKind::Token(LuaTokenKind::TkName) => {
+                current_name = Some(LuaNameToken::cast(child.into_token().unwrap()).unwrap());
+            }
+            k if LuaDocType::can_cast(k.into()) => {
+                current_type = Some(LuaDocType::cast(child.into_node().unwrap()).unwrap());
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(type_) = current_type {
+        result.push((type_, current_name));
+    }
+
+    result
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -627,6 +634,10 @@ impl LuaDocTagReturnOverload {
 
     pub fn get_types(&self) -> LuaAstChildren<LuaDocType> {
         self.children()
+    }
+
+    pub fn get_info_list(&self) -> Vec<(LuaDocType, Option<LuaNameToken>)> {
+        doc_return_info_list(&self.syntax)
     }
 }
 

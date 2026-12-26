@@ -1,8 +1,11 @@
+mod event;
 mod lua_doc_parser;
 mod lua_parser;
 mod marker;
 mod parser_config;
 
+pub(crate) use event::EventOrder;
+pub use event::LuaParseEvent;
 pub use lua_doc_parser::LuaDocParser;
 pub use lua_doc_parser::LuaDocParserState;
 pub use lua_parser::LuaParser;

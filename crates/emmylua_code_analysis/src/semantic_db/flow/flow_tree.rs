@@ -16,6 +16,8 @@ pub struct FlowTree {
     node_effects: HashMap<FlowId, Vec<FlowEffect>>,
     has_tag_cast: bool,
     multiple_antecedents: Vec<Vec<FlowId>>,
+    /// Loop paths used to detect writes that value inference may omit.
+    loop_antecedents: HashMap<FlowId, Vec<FlowId>>,
     // labels: HashMap<LuaClosureId, HashMap<SmolStr, FlowId>>,
     bindings: HashMap<LuaSyntaxId, FlowId>,
     /// Sorted binding ranges; used as a fallback for offsets that are not exactly
@@ -46,18 +48,69 @@ pub struct FlowTree {
     has_complex_control: bool,
     /// Per node: whether a loop / label / break / continue node can reach it by
     /// following antecedent edges (computed by forward propagation from those
-    /// nodes). Unmarked nodes can memoize trace states even when another function
-    /// in the same file has loops.
+    /// nodes).
     loop_reachable: Vec<bool>,
+    /// Per node: whether it lies on a cycle of the flow graph (a backward `goto`).
+    /// A backward walk from any other node never returns to a node it came from,
+    /// so unmarked nodes can memoize trace states even inside or after a loop.
+    in_cycle: Vec<bool>,
 }
 
 impl FlowTree {
+    /// Remove paths from labels that had no reachable entry after goto binding.
+    pub(super) fn prune_disconnected_antecedents(
+        start: FlowId,
+        flow_nodes: &mut [FlowNode],
+        multiple_antecedents: &mut [Vec<FlowId>],
+        loop_antecedents: &mut HashMap<FlowId, Vec<FlowId>>,
+    ) {
+        let mut successors = Self::successors(flow_nodes, multiple_antecedents);
+        for (node, antecedents) in loop_antecedents.iter() {
+            for antecedent in antecedents {
+                successors[antecedent.0 as usize].push(node.0);
+            }
+        }
+        let mut reachable = vec![false; flow_nodes.len()];
+        let mut pending = vec![start.0];
+        while let Some(node) = pending.pop() {
+            let index = node as usize;
+            if !std::mem::replace(&mut reachable[index], true) {
+                pending.extend_from_slice(&successors[index]);
+            }
+        }
+
+        let is_reachable = |flow: &FlowId| reachable[flow.0 as usize];
+        for antecedents in multiple_antecedents.iter_mut() {
+            antecedents.retain(is_reachable);
+        }
+        for node in flow_nodes {
+            match node.antecedent {
+                Some(FlowAntecedent::Single(prev)) if !is_reachable(&prev) => {
+                    node.antecedent = None;
+                }
+                Some(FlowAntecedent::Multiple(index)) => {
+                    match multiple_antecedents[index as usize].as_slice() {
+                        [] => node.antecedent = None,
+                        [prev] => node.antecedent = Some(FlowAntecedent::Single(*prev)),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        loop_antecedents.retain(|node, antecedents| {
+            antecedents.retain(is_reachable);
+            is_reachable(node) && !antecedents.is_empty()
+        });
+    }
+
     pub fn new(
         decl_bind_expr_ref: HashMap<SemanticId, LuaAstPtr<LuaExpr>>,
         decl_multi_return_ref: HashMap<SemanticId, Vec<DeclMultiReturnRefAt>>,
         flow_nodes: Vec<FlowNode>,
         node_effects: HashMap<FlowId, Vec<FlowEffect>>,
         multiple_antecedents: Vec<Vec<FlowId>>,
+        loop_antecedents: HashMap<FlowId, Vec<FlowId>>,
         // labels: HashMap<LuaClosureId, HashMap<SmolStr, FlowId>>,
         bindings: HashMap<LuaSyntaxId, FlowId>,
     ) -> Self {
@@ -79,10 +132,14 @@ impl FlowTree {
                     | FlowNodeKind::Continue
             )
         });
-        let loop_reachable = if has_complex_control {
-            Self::compute_loop_reachable(&flow_nodes, &multiple_antecedents)
+        let (loop_reachable, in_cycle) = if has_complex_control {
+            let successors = Self::successors(&flow_nodes, &multiple_antecedents);
+            (
+                Self::compute_loop_reachable(&flow_nodes, &successors),
+                Self::compute_in_cycle(&successors),
+            )
         } else {
-            vec![false; flow_nodes.len()]
+            (vec![false; flow_nodes.len()], vec![false; flow_nodes.len()])
         };
         for node in &flow_nodes {
             let flow_id = node.id;
@@ -158,6 +215,7 @@ impl FlowTree {
             node_effects,
             has_tag_cast,
             multiple_antecedents,
+            loop_antecedents,
             bindings,
             binding_ranges,
             binding_starts,
@@ -171,21 +229,14 @@ impl FlowTree {
             unpositioned_branch,
             has_complex_control,
             loop_reachable,
+            in_cycle,
         }
     }
 
-    /// Marks every node that a loop / label / break / continue node can reach by
-    /// following antecedent edges. Computed by propagating forward from those nodes
-    /// along successor edges, so each node is visited once.
-    fn compute_loop_reachable(
-        flow_nodes: &[FlowNode],
-        multiple_antecedents: &[Vec<FlowId>],
-    ) -> Vec<bool> {
-        let mut reachable = vec![false; flow_nodes.len()];
+    /// Successor edges of every node, the reverse of its antecedent edges.
+    fn successors(flow_nodes: &[FlowNode], multiple_antecedents: &[Vec<FlowId>]) -> Vec<Vec<u32>> {
         let mut successors: Vec<Vec<u32>> = vec![Vec::new(); flow_nodes.len()];
-        let mut queue = VecDeque::new();
         for node in flow_nodes {
-            let id = node.id.0;
             let antecedents: &[FlowId] = match &node.antecedent {
                 Some(FlowAntecedent::Single(prev)) => std::slice::from_ref(prev),
                 Some(FlowAntecedent::Multiple(multi_id)) => multiple_antecedents
@@ -201,9 +252,21 @@ impl FlowTree {
                     prev.0
                 );
                 if let Some(list) = successors.get_mut(prev.0 as usize) {
-                    list.push(id);
+                    list.push(node.id.0);
                 }
             }
+        }
+        successors
+    }
+
+    /// Marks every node that a loop / label / break / continue node can reach by
+    /// following antecedent edges. Computed by propagating forward from those nodes
+    /// along successor edges, so each node is visited once.
+    fn compute_loop_reachable(flow_nodes: &[FlowNode], successors: &[Vec<u32>]) -> Vec<bool> {
+        let mut reachable = vec![false; flow_nodes.len()];
+        let mut queue = VecDeque::new();
+        for node in flow_nodes {
+            let id = node.id.0;
             if matches!(
                 node.kind,
                 FlowNodeKind::LoopLabel
@@ -232,6 +295,64 @@ impl FlowTree {
             }
         }
         reachable
+    }
+
+    /// Marks the nodes of every strongly connected component that contains a cycle.
+    /// Iterative Tarjan, so long flow chains do not grow the native stack.
+    fn compute_in_cycle(successors: &[Vec<u32>]) -> Vec<bool> {
+        const UNVISITED: usize = usize::MAX;
+        let len = successors.len();
+        let mut index = vec![UNVISITED; len];
+        let mut low_link = vec![0; len];
+        let mut on_stack = vec![false; len];
+        let mut in_cycle = vec![false; len];
+        let mut component = Vec::new();
+        let mut next_index = 0;
+        for root in 0..len {
+            if index[root] != UNVISITED {
+                continue;
+            }
+            index[root] = next_index;
+            low_link[root] = next_index;
+            next_index += 1;
+            component.push(root);
+            on_stack[root] = true;
+            // (node, position of the next successor edge to follow)
+            let mut dfs = vec![(root, 0)];
+            while let Some((node, edge)) = dfs.last_mut() {
+                let node = *node;
+                if let Some(&next) = successors[node].get(*edge) {
+                    *edge += 1;
+                    let next = next as usize;
+                    if index[next] == UNVISITED {
+                        index[next] = next_index;
+                        low_link[next] = next_index;
+                        next_index += 1;
+                        component.push(next);
+                        on_stack[next] = true;
+                        dfs.push((next, 0));
+                    } else if on_stack[next] {
+                        low_link[node] = low_link[node].min(index[next]);
+                    }
+                    continue;
+                }
+                dfs.pop();
+                if let Some(&(parent, _)) = dfs.last() {
+                    low_link[parent] = low_link[parent].min(low_link[node]);
+                }
+                if low_link[node] == index[node]
+                    && let Some(start) = component.iter().rposition(|&member| member == node)
+                {
+                    let cyclic =
+                        component.len() - start > 1 || successors[node].contains(&(node as u32));
+                    for member in component.drain(start..) {
+                        on_stack[member] = false;
+                        in_cycle[member] = cyclic;
+                    }
+                }
+            }
+        }
+        in_cycle
     }
 
     pub fn get_flow_id(&self, syntax_id: LuaSyntaxId) -> Option<FlowId> {
@@ -386,6 +507,15 @@ impl FlowTree {
             .unwrap_or(true)
     }
 
+    /// Whether `flow_id` lies on a cycle of the flow graph.
+    pub fn is_in_cycle(&self, flow_id: FlowId) -> bool {
+        // An unknown node stays on the conservative, uncached path.
+        self.in_cycle
+            .get(flow_id.0 as usize)
+            .copied()
+            .unwrap_or(true)
+    }
+
     pub fn get_multi_antecedents(&self, id: u32) -> Option<&[FlowId]> {
         self.multiple_antecedents
             .get(id as usize)
@@ -475,9 +605,9 @@ impl FlowTree {
         decl_id: &SemanticId,
         position: TextSize,
         flow_id: FlowId,
-    ) -> (Vec<DeclMultiReturnRef>, bool) {
+    ) -> (Vec<DeclMultiReturnRef>, Vec<FlowId>) {
         let mut refs = Vec::new();
-        let mut has_non_reference_origin = false;
+        let mut non_reference_origins = Vec::new();
         let mut visited = HashSet::new();
         self.collect_decl_multi_return_refs_at(
             decl_id,
@@ -485,9 +615,9 @@ impl FlowTree {
             flow_id,
             &mut visited,
             &mut refs,
-            &mut has_non_reference_origin,
+            &mut non_reference_origins,
         );
-        (refs, has_non_reference_origin)
+        (refs, non_reference_origins)
     }
 
     fn collect_decl_multi_return_refs_at(
@@ -497,7 +627,7 @@ impl FlowTree {
         flow_id: FlowId,
         visited: &mut HashSet<FlowId>,
         refs: &mut Vec<DeclMultiReturnRef>,
-        has_non_reference_origin: &mut bool,
+        non_reference_origins: &mut Vec<FlowId>,
     ) {
         if !visited.insert(flow_id) {
             return;
@@ -507,17 +637,17 @@ impl FlowTree {
             if let Some(reference) = &at.reference {
                 refs.push(reference.clone());
             } else {
-                *has_non_reference_origin = true;
+                non_reference_origins.push(flow_id);
             }
             return;
         }
 
         let Some(flow_node) = self.get_flow_node(flow_id) else {
-            *has_non_reference_origin = true;
+            non_reference_origins.push(flow_id);
             return;
         };
         let Some(antecedent) = flow_node.antecedent.as_ref() else {
-            *has_non_reference_origin = true;
+            non_reference_origins.push(flow_id);
             return;
         };
         match antecedent {
@@ -528,7 +658,7 @@ impl FlowTree {
                     *next_flow_id,
                     visited,
                     refs,
-                    has_non_reference_origin,
+                    non_reference_origins,
                 );
             }
             FlowAntecedent::Multiple(multi_id) => {
@@ -540,11 +670,11 @@ impl FlowTree {
                             next_flow_id,
                             visited,
                             refs,
-                            has_non_reference_origin,
+                            non_reference_origins,
                         );
                     }
                 } else {
-                    *has_non_reference_origin = true;
+                    non_reference_origins.push(flow_id);
                 }
             }
         }
@@ -627,16 +757,46 @@ impl FlowTree {
         }
     }
 
+    /// Test writes on paths from an initializer to a read, including loop paths.
+    pub(crate) fn has_reaching_write(
+        &self,
+        read: FlowId,
+        initializer: FlowId,
+        is_write: impl FnMut(FlowId) -> bool,
+    ) -> bool {
+        self.any_antecedent(read, Some(initializer), is_write)
+    }
+
     fn collect_antecedents(&self, flow_id: FlowId) -> Vec<FlowId> {
         let mut antecedents = Vec::new();
+        self.any_antecedent(flow_id, None, |flow_id| {
+            antecedents.push(flow_id);
+            false
+        });
+        antecedents
+    }
+
+    /// A write query also visits loop paths and stops at its initializer.
+    fn any_antecedent(
+        &self,
+        flow_id: FlowId,
+        initializer: Option<FlowId>,
+        mut predicate: impl FnMut(FlowId) -> bool,
+    ) -> bool {
         let mut pending = VecDeque::from([flow_id]);
         let mut visited = HashSet::new();
         while let Some(flow_id) = pending.pop_front() {
-            if !visited.insert(flow_id) {
+            if Some(flow_id) == initializer || !visited.insert(flow_id) {
                 continue;
             }
-
-            antecedents.push(flow_id);
+            if predicate(flow_id) {
+                return true;
+            }
+            if initializer.is_some()
+                && let Some(antecedents) = self.loop_antecedents.get(&flow_id)
+            {
+                pending.extend(antecedents.iter().copied());
+            }
             let Some(flow_node) = self.get_flow_node(flow_id) else {
                 continue;
             };
@@ -653,7 +813,7 @@ impl FlowTree {
             }
         }
 
-        antecedents
+        false
     }
 }
 

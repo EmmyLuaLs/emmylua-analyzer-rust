@@ -95,7 +95,8 @@ pub struct SignatureDoc {
     pub returns: Vec<LuaSyntaxId>,
     /// Named returns from `---@return name type` (in source order, for display).
     pub named_returns: Vec<(SmolStr, LuaSyntaxId)>,
-    /// `---@return_overload` return rows; name is always `None`.
+    /// `---@return_overload` return rows; name is the optional documented name
+    /// of that return slot.
     pub return_overloads: Vec<(Option<SmolStr>, LuaSyntaxId)>,
     /// `---@return_cast name Type else Fallback`.
     pub return_cast: Option<SignatureReturnCast>,

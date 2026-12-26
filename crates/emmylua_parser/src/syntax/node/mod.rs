@@ -103,6 +103,7 @@ pub enum LuaAst {
     LuaDocFuncType(LuaDocFuncType),
     LuaDocObjectType(LuaDocObjectType),
     LuaDocBinaryType(LuaDocBinaryType),
+    LuaDocUnionType(LuaDocUnionType),
     LuaDocUnaryType(LuaDocUnaryType),
     LuaDocConditionalType(LuaDocConditionalType),
     LuaDocTupleType(LuaDocTupleType),
@@ -193,6 +194,7 @@ impl LuaAstNode for LuaAst {
             LuaAst::LuaDocFuncType(node) => node.syntax(),
             LuaAst::LuaDocObjectType(node) => node.syntax(),
             LuaAst::LuaDocBinaryType(node) => node.syntax(),
+            LuaAst::LuaDocUnionType(node) => node.syntax(),
             LuaAst::LuaDocUnaryType(node) => node.syntax(),
             LuaAst::LuaDocConditionalType(node) => node.syntax(),
             LuaAst::LuaDocTupleType(node) => node.syntax(),
@@ -293,6 +295,7 @@ impl LuaAstNode for LuaAst {
                 | LuaSyntaxKind::TypeArray
                 | LuaSyntaxKind::TypeFun
                 | LuaSyntaxKind::TypeObject
+                | LuaSyntaxKind::TypeUnion
                 | LuaSyntaxKind::TypeBinary
                 | LuaSyntaxKind::TypeUnary
                 | LuaSyntaxKind::TypeConditional
@@ -449,6 +452,7 @@ impl LuaAstNode for LuaAst {
             LuaSyntaxKind::TypeObject => {
                 LuaDocObjectType::cast(syntax).map(LuaAst::LuaDocObjectType)
             }
+            LuaSyntaxKind::TypeUnion => LuaDocUnionType::cast(syntax).map(LuaAst::LuaDocUnionType),
             LuaSyntaxKind::TypeBinary => {
                 LuaDocBinaryType::cast(syntax).map(LuaAst::LuaDocBinaryType)
             }

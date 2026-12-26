@@ -1,20 +1,23 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rowan::TextSize;
+use emmylua_parser::{LuaAstNode, LuaIndexExpr};
+use rowan::{TextRange, TextSize};
 use smol_str::SmolStr;
 
-use super::SemanticDatabase;
-use super::def::{
-    ConstructorReturnMode, DeclKind, ModuleExport, SemanticId, TypeDefKind, TypeVisibility,
-};
-use super::facts::FileFacts;
-use super::flow::{FlowId, FlowNodeKind};
-use super::types::{PrimitiveType, TypeCandidate, TypeShell};
+use crate::SemanticDatabase;
 use crate::check::{CheckConfig, check_file};
+use crate::def::{
+    ConstructorReturnMode, DeclKind, LuaMemberKey, MemberSource, MemberUse, ModuleExport,
+    SemanticId, TypeDefKind, TypeVisibility,
+};
+use crate::facts::FileFacts;
+use crate::flow::{FlowId, FlowNodeKind};
+use crate::semantic_db::tests::portable_test_root;
+use crate::types::{LiteralShell, PrimitiveType, TypeShell};
 use crate::{
     DiagnosticCode, Emmyrc, EmmyrcWorkspaceModuleMap, FileId, LuaType, LuaTypeDeclId,
-    SemanticModel, WorkspaceFolder, WorkspaceId, file_path_to_uri,
+    SemanticModel, VirtualWorkspace, WorkspaceFolder, WorkspaceId, file_path_to_uri,
 };
 
 fn setup() -> SemanticDatabase {
@@ -52,16 +55,6 @@ pub(crate) fn portable_test_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(name)
 }
 
-/// The main workspace root the phase tests register, absolute on every platform.
-///
-/// Beyond the URI problem above, `best_workspace_root` decides ownership with
-/// `Path::strip_prefix` against each registered root. A relative `C:/ws` root
-/// therefore stops containing the test files on Unix and workspace lookups return
-/// `None`, even though the identical code passes on Windows.
-pub(crate) fn portable_test_root() -> PathBuf {
-    std::env::temp_dir().join("emmylua_phase_ws")
-}
-
 /// [`set_test_file`] but with a platform-independent absolute path.
 fn set_test_file_portable(
     db: &mut SemanticDatabase,
@@ -86,11 +79,11 @@ fn decl_local(facts: &FileFacts, name: &str) -> SemanticId {
 
 fn assert_primitive(shell: &TypeShell, p: PrimitiveType) {
     assert_eq!(
-        shell.candidates,
-        vec![TypeCandidate::Primitive(p)],
+        shell,
+        &TypeShell::Primitive(p),
         "expected {:?}, got {:?}",
         p,
-        shell.candidates
+        shell
     );
 }
 
@@ -432,11 +425,11 @@ fn test_decl_type_doc_annotation_union() {
     let a = decl_local(&facts, "a");
     let shell = db.analysis().decl_type(fid, a).expect("type");
     assert_eq!(
-        shell.candidates,
-        vec![
-            TypeCandidate::Primitive(PrimitiveType::Number),
-            TypeCandidate::Primitive(PrimitiveType::String)
-        ]
+        shell,
+        TypeShell::Union(vec![
+            TypeShell::Primitive(PrimitiveType::Number),
+            TypeShell::Primitive(PrimitiveType::String)
+        ])
     );
 }
 
@@ -454,7 +447,7 @@ fn test_decl_type_doc_annotation_named_type() {
     let facts = db.analysis().file_facts(fid).expect("facts");
     let a = decl_local(&facts, "a");
     let shell = db.analysis().decl_type(fid, a).expect("type");
-    assert_eq!(shell.candidates, vec![TypeCandidate::Named("Foo".into())]);
+    assert_eq!(shell, TypeShell::Named("Foo".into()));
 }
 
 #[test]
@@ -563,6 +556,184 @@ fn test_member_type_via_name_reference() {
         &db.analysis().member_type(fid, a_local).expect("a type"),
         PrimitiveType::Integer,
     );
+}
+
+// 两种可选字段写法在直接查询声明类型时均应保留 nil, 包括未实例化的泛型.
+#[test]
+fn test_optional_field_member_type_includes_nil() {
+    let nil = TypeShell::Primitive(PrimitiveType::Nil);
+
+    // value? string → string | nil.
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "optional.lua",
+        r#"
+---@class Optional
+---@field value? string
+"#,
+    );
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let member = facts
+        .members
+        .iter()
+        .find(|member| member.key.name() == Some("value"))
+        .expect("field");
+    let actual = db
+        .analysis()
+        .member_type(fid, member.id.clone())
+        .expect("member type");
+    let mut expected = TypeShell::Primitive(PrimitiveType::String);
+    expected.merge(nil.clone());
+    assert_eq!(actual, expected, "value? string");
+
+    // value string? → string | nil.
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "optional.lua",
+        r#"
+---@class Optional
+---@field value string?
+"#,
+    );
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let member = facts
+        .members
+        .iter()
+        .find(|member| member.key.name() == Some("value"))
+        .expect("field");
+    let actual = db
+        .analysis()
+        .member_type(fid, member.id.clone())
+        .expect("member type");
+    let mut expected = TypeShell::Primitive(PrimitiveType::String);
+    expected.merge(nil.clone());
+    assert_eq!(actual, expected, "value string?");
+
+    // value? T → T | nil, 泛型未实例化时同样保留 nil.
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "optional.lua",
+        r#"
+---@class Optional<T>
+---@field value? T
+"#,
+    );
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let member = facts
+        .members
+        .iter()
+        .find(|member| member.key.name() == Some("value"))
+        .expect("field");
+    let actual = db
+        .analysis()
+        .member_type(fid, member.id.clone())
+        .expect("member type");
+    let mut expected = TypeShell::Generic("T".into());
+    expected.merge(nil.clone());
+    assert_eq!(actual, expected, "value? T");
+
+    // value T? → T | nil.
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "optional.lua",
+        r#"
+---@class Optional<T>
+---@field value T?
+"#,
+    );
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let member = facts
+        .members
+        .iter()
+        .find(|member| member.key.name() == Some("value"))
+        .expect("field");
+    let actual = db
+        .analysis()
+        .member_type(fid, member.id.clone())
+        .expect("member type");
+    let mut expected = TypeShell::Generic("T".into());
+    expected.merge(nil.clone());
+    assert_eq!(actual, expected, "value T?");
+}
+
+// 从可选字段推导成员类型时应保留 nil, 包括泛型字段的实例化.
+#[test]
+fn test_optional_field_assignment_retains_nil_in_member_type() {
+    let nil = TypeShell::Primitive(PrimitiveType::Nil);
+
+    // 非泛型: 形参类型就是字段所属类型, 赋值后成员类型应为 string | nil.
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "optional.lua",
+        r#"
+local M = {}
+---@class Optional
+---@field value? string
+---@param optional Optional
+local function init(optional)
+    M.value = optional.value
+end
+"#,
+    );
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let member = facts
+        .members
+        .iter()
+        .find(|member| {
+            member.key.name() == Some("value")
+                && matches!(member.source, MemberSource::Runtime { .. })
+        })
+        .expect("inferred member");
+    let actual = db
+        .analysis()
+        .member_type(fid, member.id.clone())
+        .expect("member type");
+    let mut expected = TypeShell::Primitive(PrimitiveType::String);
+    expected.merge(nil.clone());
+    assert_eq!(actual, expected, "Optional");
+
+    // 泛型实例化: T 绑定为 string, 成员类型仍应为 string | nil.
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "optional.lua",
+        r#"
+local M = {}
+---@class Optional<T>
+---@field value? T
+---@param optional Optional<string>
+local function init(optional)
+    M.value = optional.value
+end
+"#,
+    );
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let member = facts
+        .members
+        .iter()
+        .find(|member| {
+            member.key.name() == Some("value")
+                && matches!(member.source, MemberSource::Runtime { .. })
+        })
+        .expect("inferred member");
+    let actual = db
+        .analysis()
+        .member_type(fid, member.id.clone())
+        .expect("member type");
+    let mut expected = TypeShell::Primitive(PrimitiveType::String);
+    expected.merge(nil.clone());
+    assert_eq!(actual, expected, "Optional<string>");
 }
 
 #[test]
@@ -692,6 +863,42 @@ fn test_member_cycle_converges() {
     let _ = db.analysis().member_type(fid, b_local);
 }
 
+/// Lowering a union merges its members one by one, so a merge must not compare the members
+/// already there with each other again (N members were O(N³)).
+#[test]
+#[ntest::timeout(5000)]
+fn test_large_doc_union_lowers_fast() {
+    const MEMBERS: usize = 2000;
+    let members: Vec<String> = (0..MEMBERS).map(|i| format!("\"k{i}\"")).collect();
+    // The repeated first member is dropped.
+    let source = format!("---@type {}|\"k0\"\nlocal x", members.join("|"));
+    let mut db = setup();
+    let fid = set_test_file(&mut db, 1, "a.lua", &source);
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let x = decl_local(&facts, "x");
+    let TypeShell::Union(shells) = db.analysis().decl_type(fid, x).expect("x") else {
+        panic!("not a union");
+    };
+    assert_eq!(shells.len(), MEMBERS);
+}
+
+/// `x or y` turns the `boolean` of `x` into `true`, which may already be a member.
+#[test]
+fn test_or_keeps_union_members_distinct() {
+    let mut db = setup();
+    let source = "---@type boolean|true|string\nlocal x\nlocal y = x or 1";
+    let fid = set_test_file(&mut db, 1, "a.lua", source);
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let y = decl_local(&facts, "y");
+    let TypeShell::Union(shells) = db.analysis().decl_type(fid, y).expect("y") else {
+        panic!("not a union");
+    };
+    for (i, shell) in shells.iter().enumerate() {
+        assert!(!shells[..i].contains(shell), "repeated member: {shells:?}");
+    }
+    assert!(shells.contains(&TypeShell::Literal(LiteralShell::Boolean(true))));
+}
+
 #[test]
 fn test_expr_logic_and_comparison() {
     let mut db = setup();
@@ -709,16 +916,7 @@ fn test_expr_logic_and_comparison() {
     let c = decl_local(&facts, "c");
 
     let a_shell = db.analysis().decl_type(fid, a).expect("a");
-    assert!(
-        a_shell
-            .candidates
-            .contains(&TypeCandidate::Primitive(PrimitiveType::String))
-    );
-    assert!(
-        a_shell
-            .candidates
-            .contains(&TypeCandidate::Primitive(PrimitiveType::Boolean))
-    );
+    assert!(a_shell == TypeShell::Primitive(PrimitiveType::String));
     assert_primitive(
         &db.analysis().decl_type(fid, b).expect("b"),
         PrimitiveType::Boolean,
@@ -812,8 +1010,8 @@ fn test_doc_generic_param_binding() {
         .param_type(fid, sig.closure_syntax, 0)
         .expect("param type");
     assert_eq!(
-        shell.candidates,
-        vec![TypeCandidate::Generic(SmolStr::new("T"))],
+        shell,
+        TypeShell::Generic(SmolStr::new("T")),
         "T 应绑定为泛型参数"
     );
 }
@@ -832,18 +1030,12 @@ fn test_doc_fun_type_structured() {
     let facts = db.analysis().file_facts(fid).expect("facts");
     let f = decl_local(&facts, "f");
     let shell = db.analysis().decl_type(fid, f).expect("f type");
-    let candidate = shell.candidates.first().expect("one candidate");
-    let TypeCandidate::Function(fun) = candidate else {
+    let candidate = shell.first_result();
+    let TypeShell::Function(fun) = candidate else {
         panic!("expected Function candidate, got {:?}", candidate);
     };
-    assert_eq!(
-        fun.params[0].candidates,
-        vec![TypeCandidate::Primitive(PrimitiveType::Number)]
-    );
-    assert_eq!(
-        fun.returns.candidates,
-        vec![TypeCandidate::Primitive(PrimitiveType::String)]
-    );
+    assert_eq!(fun.params[0], TypeShell::Primitive(PrimitiveType::Number));
+    assert_eq!(fun.returns, TypeShell::Primitive(PrimitiveType::String));
 }
 
 #[test]
@@ -858,8 +1050,8 @@ fn test_doc_named_type_resolves_cross_file() {
     let a = decl_local(&facts, "a");
     let shell = db.analysis().decl_type(fid, a).expect("a type");
     assert_eq!(
-        shell.candidates,
-        vec![TypeCandidate::Named(SmolStr::new("Foo"))],
+        shell,
+        TypeShell::Named(SmolStr::new("Foo")),
         "Foo 解析到 TypeDef 全名"
     );
 }
@@ -882,7 +1074,7 @@ fn test_cross_file_global_name_fallback() {
     let y = decl_local(&facts, "y");
     let y_shell = db.analysis().decl_type(fid, y).expect("y type");
     assert!(
-        matches!(y_shell.candidates.as_slice(), [TypeCandidate::Table(_)]),
+        matches!(y_shell, TypeShell::Table(_)),
         "M 的类型应为合成 Table: {:?}",
         y_shell
     );
@@ -890,8 +1082,8 @@ fn test_cross_file_global_name_fallback() {
     let c = decl_local(&facts, "c");
     let shell = db.analysis().decl_type(fid, c).expect("c type");
     assert_eq!(
-        shell.candidates,
-        vec![TypeCandidate::Named(SmolStr::new("C"))],
+        shell,
+        TypeShell::Named(SmolStr::new("C")),
         "纯类型名回退到 Named"
     );
 }
@@ -908,12 +1100,8 @@ fn test_require_module_resolution() {
     let m = decl_local(&facts, "m");
     let m_shell = db.analysis().decl_type(fid, m).expect("m type");
     assert!(
-        m_shell.candidates.iter().any(
-            |candidate| matches!(candidate, TypeCandidate::Table(table) if table.file_id == 2)
-        ) && m_shell
-            .candidates
-            .iter()
-            .any(|candidate| matches!(candidate, TypeCandidate::Named(name) if name == "M")),
+        m_shell.any(|candidate| matches!(candidate, TypeShell::Table(table) if table.file_id == 2))
+            && m_shell.any(|candidate| matches!(candidate, TypeShell::Named(name) if name == "M")),
         "require 返回模块导出的表 + 名字身份: {:?}",
         m_shell
     );
@@ -1171,7 +1359,7 @@ fn test_anonymous_table_module_member() {
     let m = decl_local(&facts, "m");
     let m_shell = db.analysis().decl_type(fid, m).expect("m type");
     assert!(
-        matches!(m_shell.candidates.as_slice(), [TypeCandidate::Table(_)]),
+        matches!(m_shell, TypeShell::Table(_)),
         "模块导出匿名表 → Table(合成): {:?}",
         m_shell
     );
@@ -1197,12 +1385,8 @@ fn test_anonymous_table_function_return_member() {
     let r = decl_local(&facts, "r");
     assert!(
         matches!(
-            db.analysis()
-                .decl_type(fid, r)
-                .expect("r type")
-                .candidates
-                .as_slice(),
-            [TypeCandidate::Table(_)]
+            db.analysis().decl_type(fid, r).expect("r type"),
+            TypeShell::Table(_)
         ),
         "函数返回匿名表 → Table(合成)"
     );
@@ -1970,6 +2154,32 @@ fn test_signature_doc_return_overload_unnamed() {
 }
 
 #[test]
+fn test_signature_doc_return_overload_named() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "a.lua",
+        "---@return_overload file\n---@return_overload nil, string err, integer errcode\nfunction open(path)\nend",
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let sig = facts.signatures.first().expect("signature");
+    let docs = sig.docs.as_ref().expect("doc");
+    assert_eq!(docs.return_overload_rows, vec![1, 3]);
+    assert_eq!(docs.return_overloads.len(), 4);
+    assert_eq!(docs.return_overloads[0].0, None);
+    assert_eq!(docs.return_overloads[1].0, None);
+    assert_eq!(
+        docs.return_overloads[2].0.as_deref(),
+        Some("err"),
+        "named overload return"
+    );
+    assert_eq!(docs.return_overloads[3].0.as_deref(), Some("errcode"));
+    assert!(docs.returns.is_empty());
+}
+
+#[test]
 fn test_class_field_inheritance() {
     let mut db = setup();
     let fid = set_test_file(
@@ -2021,12 +2231,8 @@ fn test_module_export_decl() {
     // Module export type = declaration identity table + name identity (both owner paths reachable).
     let shell = db.analysis().module_export_type(fid).expect("export type");
     assert!(
-        shell.candidates.iter().any(
-            |candidate| matches!(candidate, TypeCandidate::Table(table) if table.file_id == 1)
-        ) && shell
-            .candidates
-            .iter()
-            .any(|candidate| matches!(candidate, TypeCandidate::Named(name) if name == "M")),
+        shell.any(|candidate| matches!(candidate, TypeShell::Table(table) if table.file_id == 1))
+            && shell.any(|candidate| matches!(candidate, TypeShell::Named(name) if name == "M")),
         "expected exported table + name identity, got {:?}",
         shell
     );
@@ -2044,8 +2250,8 @@ fn test_module_export_nested_class_decl_uses_named_type() {
 
     let shell = db.analysis().module_export_type(fid).expect("export type");
     assert_eq!(
-        shell.candidates,
-        vec![TypeCandidate::Named("LinkedTableA.API".into())],
+        shell,
+        TypeShell::Named("LinkedTableA.API".into()),
         "nested class module exports should use the declared named type: {:?}",
         shell
     );
@@ -2061,7 +2267,7 @@ fn test_module_export_expr_and_none() {
     ));
     let shell = db.analysis().module_export_type(fid).expect("export type");
     assert!(
-        matches!(shell.candidates.as_slice(), [TypeCandidate::Table(_)]),
+        matches!(shell, TypeShell::Table(_)),
         "匿名表导出 → Table(合成 owner): {:?}",
         shell
     );
@@ -2175,10 +2381,10 @@ fn test_multi_workspace_roots_and_module_index() {
         "return {}",
     );
 
-    assert_eq!(db.workspace_id_of(std_fid), Some(WorkspaceId::STD));
-    assert_eq!(db.workspace_id_of(main_fid), Some(WorkspaceId::MAIN));
-    assert_eq!(db.workspace_id_of(lib1_fid), Some(WorkspaceId { id: 3 }));
-    assert_eq!(db.workspace_id_of(lib2_fid), Some(WorkspaceId { id: 4 }));
+    assert_eq!(db.workspace_id_of(std_fid), Some(WorkspaceId::Std));
+    assert_eq!(db.workspace_id_of(main_fid), Some(WorkspaceId::Main));
+    assert_eq!(db.workspace_id_of(lib1_fid), Some(WorkspaceId::Library(1)));
+    assert_eq!(db.workspace_id_of(lib2_fid), Some(WorkspaceId::Library(2)));
 
     assert_eq!(db.module_name_of(main_fid).as_deref(), Some("main"));
     assert_eq!(db.module_name_of(lib1_fid).as_deref(), Some("mod"));
@@ -2197,7 +2403,7 @@ fn test_multi_workspace_roots_and_module_index() {
 
     let info = db.module_info_of(lib1_fid).expect("module info");
     assert_eq!(info.full_module_name, "mod");
-    assert_eq!(info.workspace_id, WorkspaceId { id: 3 });
+    assert_eq!(info.workspace_id, WorkspaceId::Library(1));
 
     // Module tree node API
     let node_id = db.module_node("mod").expect("module node");
@@ -2205,6 +2411,23 @@ fn test_multi_workspace_roots_and_module_index() {
     assert_eq!(node.file_ids, vec![lib1_fid]);
     assert_eq!(db.module_node_file_ids(node_id), vec![lib1_fid]);
     assert!(db.module_node("lib1.mod").is_none());
+}
+
+#[test]
+fn test_file_outside_roots_without_main_workspace() {
+    let mut db = setup();
+    db.add_std_workspace(portable_test_path("emmylua_ws_std"));
+    let fid = set_test_file_portable(
+        &mut db,
+        1,
+        "emmylua_ws_outside.lua",
+        "---@class Outside\nundefined_table.",
+    );
+    assert_eq!(db.workspace_id_of(fid), None);
+    assert_eq!(db.analysis().type_def_locations(fid, "Outside").len(), 1);
+
+    db.update_config(Arc::new(Emmyrc::default()));
+    assert_eq!(db.analysis().type_def_locations(fid, "Outside").len(), 1);
 }
 
 #[test]
@@ -2295,7 +2518,7 @@ fn test_relative_fixture_paths_are_rejected_by_uri_and_workspace_lookup() {
         "local a = 1".to_string(),
     );
     assert!(db.file_uri(fid_abs).is_some());
-    assert_eq!(db.workspace_id_of(fid_abs), Some(WorkspaceId::MAIN));
+    assert_eq!(db.workspace_id_of(fid_abs), Some(WorkspaceId::Main));
 }
 
 #[test]
@@ -2312,4 +2535,442 @@ fn test_parallel_for_each_file_runs_on_shared_snapshots() {
     });
 
     assert_eq!(visited.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+fn access<'a>(facts: &'a FileFacts, source: &str, expression: &str) -> &'a MemberUse {
+    let start = source.rfind(expression).unwrap();
+    let range = TextRange::new(
+        TextSize::from(start as u32),
+        TextSize::from((start + expression.len()) as u32),
+    );
+    facts
+        .member_uses
+        .iter()
+        .find(|usage| usage.syntax.get_range() == range)
+        .unwrap()
+}
+
+fn resolved_id(model: &SemanticModel<'_>, usage: &MemberUse) -> Option<SemanticId> {
+    let root = model.syntax_tree().unwrap().get_red_root();
+    let index = LuaIndexExpr::cast(usage.syntax.to_node_from_root(&root).unwrap()).unwrap();
+    model
+        .resolve_member(&index)
+        .and_then(|member| member.member_id)
+}
+
+// 相同末级字段按完整路径和词法声明分别建立身份, 根表不枚举嵌套字段.
+#[test]
+fn member_paths_separate_receivers_and_local_scopes() {
+    let source = r#"
+local t = { a = {}, b = {} }
+t.a.x = 1
+t.b.x = "outer"
+A = t.a.x
+B = t.b.x
+do
+    local t = { a = {} }
+    t.a.x = true
+    C = t.a.x
+end
+local u = { a = {} }
+u.a.x = 2
+D = u.a.x
+"#;
+    let mut ws = VirtualWorkspace::new();
+    let file = ws.def_file("paths.lua", source);
+    assert_eq!(ws.expr_ty("A"), LuaType::IntegerConst(1));
+    assert_eq!(
+        ws.expr_ty("B"),
+        LuaType::StringConst(SmolStr::new("outer").into())
+    );
+    assert_eq!(ws.expr_ty("C"), LuaType::BooleanConst(true));
+    assert_eq!(ws.expr_ty("D"), LuaType::IntegerConst(2));
+
+    let model = ws.analysis.semantic_model(file);
+    let facts = model.file_facts().unwrap();
+    let usages: Vec<_> = facts
+        .member_uses
+        .iter()
+        .filter(|usage| usage.key == LuaMemberKey::from("x") && usage.receiver.is_some())
+        .collect();
+    let roots: std::collections::HashSet<_> = usages
+        .iter()
+        .map(|usage| usage.receiver.as_ref().unwrap().root.clone())
+        .collect();
+    assert_eq!(roots.len(), 3);
+    for root in roots {
+        assert!(
+            facts
+                .members_of_owner(&root)
+                .all(|member| member.key != LuaMemberKey::from("x"))
+        );
+    }
+    let left = access(facts, source, "t.b.x");
+    let right = access(facts, source, "u.a.x");
+    assert_ne!(resolved_id(&model, left), resolved_id(&model, right));
+}
+
+// 静态键使用 Lua 语义, 点访问与字符串索引等价, 数字键不与字符串键合并.
+#[test]
+fn member_paths_normalize_syntax_without_stringifying_keys() {
+    let source = r#"
+local t = { a = {}, [1] = {}, ["1"] = {} }
+t.a.x = 1
+t[1].x = 2
+t["1"].x = "string"
+A = (t)["a"].x
+B = t[1].x
+C = t["1"].x
+t[2] = 3
+t["[2]"] = "brackets"
+D = t[2]
+E = t["[2]"]
+"#;
+    let mut ws = VirtualWorkspace::new();
+    let file = ws.def_file("keys.lua", source);
+    assert_eq!(ws.expr_ty("A"), LuaType::IntegerConst(1));
+    assert_eq!(ws.expr_ty("B"), LuaType::IntegerConst(2));
+    assert_eq!(
+        ws.expr_ty("C"),
+        LuaType::StringConst(SmolStr::new("string").into())
+    );
+    assert_eq!(ws.expr_ty("D"), LuaType::IntegerConst(3));
+    assert_eq!(
+        ws.expr_ty("E"),
+        LuaType::StringConst(SmolStr::new("brackets").into())
+    );
+    let model = ws.analysis.semantic_model(file);
+    let facts = model.file_facts().unwrap();
+    assert_eq!(
+        access(facts, source, "t.a.x").receiver,
+        access(facts, source, "(t)[\"a\"].x").receiver
+    );
+    assert_ne!(
+        access(facts, source, "t[1].x").receiver,
+        access(facts, source, "t[\"1\"].x").receiver
+    );
+}
+
+// self 的静态归属展开到方法接收者, 原始流路径仍绑定方法自己的参数.
+#[test]
+fn member_paths_keep_self_flow_identity_and_definition_sources() {
+    let source = r#"
+---@class T
+---@field documented number
+local T = { child = {} }
+function T:init()
+    self.child.x = 1
+    local value = self.child.x
+    local key
+    self[key].x = 2
+end
+"#;
+    let mut ws = VirtualWorkspace::new();
+    let file = ws.def_file("self.lua", source);
+    let model = ws.analysis.semantic_model(file);
+    let facts = model.file_facts().unwrap();
+    let usage = access(facts, source, "self.child.x");
+    let raw = usage.access_path.as_ref().unwrap();
+    let receiver = usage.receiver.as_ref().unwrap();
+    assert!(facts.decl_by_id(&raw.root).unwrap().is_implicit_self);
+    assert_eq!(receiver.root, facts.decl_named("T").unwrap().id);
+    assert_eq!(receiver.keys, vec![LuaMemberKey::from("child")]);
+    assert_ne!(raw.root, receiver.root);
+    assert!(
+        facts
+            .members
+            .iter()
+            .any(|member| matches!(member.source, MemberSource::DocField))
+    );
+    assert!(
+        facts
+            .members
+            .iter()
+            .any(|member| matches!(member.source, MemberSource::TableField { .. }))
+    );
+    assert!(
+        facts
+            .members
+            .iter()
+            .any(|member| matches!(member.source, MemberSource::Runtime { .. }))
+    );
+    let dynamic = access(facts, source, "self[key].x");
+    assert!(!dynamic.receiver.as_ref().unwrap().is_exact());
+    assert_eq!(
+        facts
+            .members_of_receiver_key(dynamic.receiver.as_ref().unwrap(), &dynamic.key)
+            .count(),
+        0
+    );
+}
+
+// 全局路径跨文件查找时保留语义键, 含点字符串也不会变成多段路径.
+#[test]
+fn member_paths_resolve_global_writes_across_files() {
+    let mut ws = VirtualWorkspace::new();
+    ws.def_file(
+        "globals.lua",
+        r#"
+G = { a = { b = {} }, ["a.b"] = {} }
+G.a.b.x = 1
+G["a.b"].x = "literal"
+"#,
+    );
+    ws.def_file(
+        "read.lua",
+        r#"
+A = G.a.b.x
+B = G["a.b"].x
+"#,
+    );
+    assert_eq!(ws.expr_ty("A"), LuaType::Integer);
+    assert_eq!(ws.expr_ty("B"), LuaType::String);
+}
+
+// 调用推断和重复定义诊断也按接收者路径选择函数, 不串用兄弟路径的签名.
+#[test]
+fn member_paths_select_nested_callable_targets() {
+    let source = r#"
+local t = { a = {}, b = {} }
+---@return number
+function t.a.get() return 1 end
+---@return string
+function t.b.get() return "text" end
+A = t.a.get()
+B = t.b.get()
+"#;
+    let mut ws = VirtualWorkspace::new();
+    ws.def_file("calls.lua", source);
+    assert_eq!(ws.expr_ty("A"), LuaType::Number);
+    assert_eq!(ws.expr_ty("B"), LuaType::String);
+    assert!(ws.has_no_diagnostic_in_namespace(DiagnosticCode::DuplicateSetField, source));
+}
+
+// 同一路径上的后续赋值由原有 flow 选择, 兄弟路径的赋值不覆盖它.
+#[test]
+fn member_paths_keep_reassignment_flow_on_the_same_path() {
+    let mut ws = VirtualWorkspace::new();
+    ws.def(
+        r#"
+local t = { a = {}, b = {} }
+t.a.x = 1
+t.b.x = false
+t.a.x = "latest"
+A = t.a.x
+B = t.b.x
+"#,
+    );
+    assert_eq!(
+        ws.expr_ty("A"),
+        LuaType::StringConst(SmolStr::new("latest").into())
+    );
+    assert_eq!(ws.expr_ty("B"), LuaType::BooleanConst(false));
+}
+
+// 未调用的嵌套闭包不能覆盖当前闭包中已赋值的成员.
+#[test]
+fn member_paths_ignore_uncalled_closure_writes() {
+    for source in [
+        r#"
+local t = {}
+t.value = 1
+local function update()
+    t.value = "uncalled"
+end
+Result = t.value
+"#,
+        r#"
+local t = { value = 1 }
+local function update()
+    t.value = "uncalled"
+end
+Result = t.value
+"#,
+        r#"
+local t = {}
+local function read()
+    t.value = 1
+    local function update()
+        t.value = "uncalled"
+    end
+    Result = t.value
+end
+"#,
+    ] {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(source);
+        assert_eq!(ws.expr_ty("Result"), LuaType::IntegerConst(1), "{source}");
+    }
+}
+
+// 初始化字段与后续赋值共用引用身份, 显式类型注解仍按成员解析的优先级选择.
+#[test]
+fn member_paths_keep_initializer_reference_identity() {
+    for source in [
+        r#"
+local t = { value = 1 }
+t.value = 2
+local result = t.value
+"#,
+        r#"
+local t = { value = 1 }
+---@type number
+t.value = 2
+local result = t.value
+"#,
+    ] {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def_file("references.lua", source);
+        let model = ws.analysis.semantic_model(file);
+        let facts = model.file_facts().unwrap();
+        let member = resolved_id(&model, access(facts, source, "t.value")).unwrap();
+        let expected: Vec<_> = facts
+            .member_uses
+            .iter()
+            .filter(|usage| usage.key == LuaMemberKey::from("value"))
+            .map(|usage| (file, usage.key_range))
+            .collect();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(
+            ws.analysis.db.member_reference_ranges(&member),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+// 模块导出字段的初始化身份同时关联模块内赋值和跨文件读取.
+#[test]
+fn member_paths_keep_module_initializer_reference_identity() {
+    let mut ws = VirtualWorkspace::new();
+    let module = ws.def_file(
+        "member_module.lua",
+        r#"
+local M = { value = 1 }
+M.value = 2
+return M
+"#,
+    );
+    let source = r#"
+local M = require("member_module")
+local result = M.value
+"#;
+    let file = ws.def_file("read_member.lua", source);
+    let model = ws.analysis.semantic_model(file);
+    let facts = model.file_facts().unwrap();
+    let usage = access(facts, source, "M.value");
+    let member = resolved_id(&model, usage).unwrap();
+    let module_facts = model.file_facts_of(module).unwrap();
+    assert!(matches!(
+        module_facts.member_by_id(&member).unwrap().source,
+        MemberSource::TableField { .. }
+    ));
+    let mut expected: Vec<_> = module_facts
+        .member_uses
+        .iter()
+        .filter(|usage| usage.key == LuaMemberKey::from("value"))
+        .map(|usage| (module, usage.key_range))
+        .collect();
+    expected.push((file, usage.key_range));
+    assert_eq!(expected.len(), 2);
+    assert_eq!(ws.analysis.db.member_reference_ranges(&member), expected);
+}
+
+/// `resolve_member_id` reads the by-name bucket for a name key on the claim that it is the full
+/// member list filtered by that name, in the same order. Pinned here for a module owner (whose
+/// canonical bucket `merge_canonical_members` merges in), with repeated names, an `@field`
+/// beside a runtime member of one name, and a member another file adds through `require`.
+#[test]
+fn test_named_members_are_the_full_list_filtered_by_name() {
+    use crate::semantic_db::query;
+
+    let mut db = setup();
+    db.add_main_workspace(portable_test_root());
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "m.lua",
+        "---@class C\n---@field x integer\nlocal C = {}\nfunction C:f() end\nfunction C:f(a) end\nC.x = 1\nC[1] = true\nreturn C\n",
+    );
+    set_test_file(
+        &mut db,
+        2,
+        "n.lua",
+        "local C = require('m')\nfunction C:g() end\nfunction C:f(b) end\n",
+    );
+    let owner = db
+        .file_facts_of(fid)
+        .and_then(|facts| facts.decl_named("C"))
+        .map(|decl| decl.id.clone())
+        .expect("local C");
+    let all = query::members_of_owner(&db, owner.clone());
+    assert!(
+        all.iter().any(|member| member.file_id == FileId::new(2)),
+        "n.lua's members reach the owner through the canonical module bucket: {all:?}"
+    );
+    for name in ["f", "g", "x"] {
+        let filtered: Vec<_> = all
+            .iter()
+            .filter(|member| member.name == name)
+            .map(|member| (member.file_id, member.id.clone()))
+            .collect();
+        let named: Vec<_> = query::members_of_owner_named(&db, owner.clone(), SmolStr::new(name))
+            .iter()
+            .map(|member| (member.file_id, member.id.clone()))
+            .collect();
+        assert_eq!(named, filtered, "members named {name}");
+    }
+    let f = query::members_of_owner_named(&db, owner.clone(), SmolStr::new("f"));
+    assert!(
+        f.len() >= 2,
+        "repeated `f` declarations are all listed: {f:?}"
+    );
+}
+
+#[test]
+fn test_decl_type_missing_and_unknown_multi_return_slots() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "multi_return_slots.lua",
+        r#"
+local a, b = 1
+
+---@return string
+local function single()
+    return "ok"
+end
+local c, d = single()
+
+local function forward(x)
+    return 1, x
+end
+local e, f = forward()
+"#,
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let b = decl_local(&facts, "b");
+    let d = decl_local(&facts, "d");
+    let e = decl_local(&facts, "e");
+    let f = decl_local(&facts, "f");
+
+    assert_primitive(
+        &db.analysis().decl_type(fid, b).expect("b type"),
+        PrimitiveType::Nil,
+    );
+    assert_primitive(
+        &db.analysis().decl_type(fid, d).expect("d type"),
+        PrimitiveType::Nil,
+    );
+    assert_primitive(
+        &db.analysis().decl_type(fid, e).expect("e type"),
+        PrimitiveType::Integer,
+    );
+    assert_eq!(
+        db.analysis().decl_type(fid, f).expect("f type"),
+        TypeShell::None,
+        "an unknown final return is not a missing (nil) slot"
+    );
 }

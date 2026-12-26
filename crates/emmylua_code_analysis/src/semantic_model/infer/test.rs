@@ -1,5 +1,8 @@
 //! Infer-layer tests: faithful projection + name/member/expression inference.
 
+use crate::LuaTupleStatus;
+use crate::LuaTupleType;
+use crate::VirtualWorkspace;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -16,9 +19,12 @@ use crate::{
     Emmyrc, FileId, GenericTpl, GenericTplId, InFiled, LuaInstanceType, LuaType, LuaTypeDeclId,
 };
 
+use super::InferFailReason;
+use super::InferGuard;
 use super::unify::{TplBindings, substitute, unify_bindings};
 use super::vm::{closure_param_vm, infer_expr_vm};
 use crate::semantic_model::infer::infer_expr;
+use crate::semantic_model::member::member_info_impl;
 
 struct TestModel {
     db: SemanticDatabase,
@@ -626,9 +632,9 @@ fn test_vararg_packing_distinguishes_tuple_values_and_sequences() {
     "#,
     );
     let model = env.model();
-    let tuple = LuaType::Tuple(Rc::new(crate::LuaTupleType::new(
+    let tuple = LuaType::Tuple(Rc::new(LuaTupleType::new(
         vec![LuaType::String, LuaType::Integer],
-        crate::LuaTupleStatus::DocResolve,
+        LuaTupleStatus::DocResolve,
     )));
     for name in [
         "tuple_first",
@@ -697,7 +703,7 @@ fn test_vararg_packing_expands_only_the_last_unkeyed_field() {
 
 #[test]
 fn test_vararg_return_lists_preserve_value_positions() {
-    let mut ws = crate::VirtualWorkspace::new();
+    let mut ws = VirtualWorkspace::new();
     ws.def(
         r#"
         ---@param ... integer
@@ -769,9 +775,9 @@ fn test_vararg_pcall_keeps_repeated_result_types() {
     "#,
     );
     let model = env.model();
-    let pair = LuaType::Tuple(Rc::new(crate::LuaTupleType::new(
+    let pair = LuaType::Tuple(Rc::new(LuaTupleType::new(
         vec![LuaType::String, LuaType::Integer],
-        crate::LuaTupleStatus::DocResolve,
+        LuaTupleStatus::DocResolve,
     )));
     for name in ["selected_tuple", "extended_tuple"] {
         assert_eq!(
@@ -839,9 +845,9 @@ fn test_vararg_generic_callback_keeps_result_tail() {
     "#,
     );
     let model = env.model();
-    let pair = LuaType::Tuple(Rc::new(crate::LuaTupleType::new(
+    let pair = LuaType::Tuple(Rc::new(LuaTupleType::new(
         vec![LuaType::String, LuaType::Integer],
-        crate::LuaTupleStatus::DocResolve,
+        LuaTupleStatus::DocResolve,
     )));
     for (name, expected) in [
         ("third_pair", pair),
@@ -876,7 +882,7 @@ fn test_vararg_index_keys_take_the_first_value() {
 
 #[test]
 fn test_vararg_nested_returns_do_not_change_outer_result_types() {
-    let mut ws = crate::VirtualWorkspace::new();
+    let mut ws = VirtualWorkspace::new();
     ws.def(
         r#"
         ---@param ... integer
@@ -1386,6 +1392,52 @@ fn test_setmetatable_passthrough() {
     assert_eq!(model.type_of_decl(&v), Some(LuaType::IntegerConst(1)));
 }
 
+/// A table used as its own metatable must not recurse forever during member lookup.
+#[test]
+fn test_self_referential_metatable_member_lookup_terminates() {
+    let env = model_of("local mt = {}\nsetmetatable(mt, mt)\nlocal v = mt.missing");
+    let model = env.model();
+    let mt = decl_of(&model, "mt");
+    let ty = model.type_of_decl(&mt).expect("mt type");
+    let key = LuaMemberKey::Name("missing".into());
+    assert!(
+        model.member_info(&ty, &key).is_none(),
+        "self-referential metatable must not supply members"
+    );
+}
+
+/// A mutual metatable cycle must also terminate during member lookup.
+#[test]
+fn test_mutual_metatable_cycle_member_lookup_terminates() {
+    let env = model_of(
+        "local a = {}\nlocal b = {}\nsetmetatable(a, b)\nsetmetatable(b, a)\nlocal v = a.missing",
+    );
+    let model = env.model();
+    let a = decl_of(&model, "a");
+    let ty = model.type_of_decl(&a).expect("a type");
+    let key = LuaMemberKey::Name("missing".into());
+    assert!(
+        model.member_info(&ty, &key).is_none(),
+        "cyclic metatables must not supply members"
+    );
+}
+
+/// The metatable cycle is reported as `InferFailReason::Recursive`, and the guard
+/// is unwound before the error escapes.
+#[test]
+fn test_metatable_cycle_reports_recursive_inference() {
+    let env = model_of("local mt = {}\nsetmetatable(mt, mt)");
+    let model = env.model();
+    let mt = decl_of(&model, "mt");
+    let ty = model.type_of_decl(&mt).expect("mt type");
+    let key = LuaMemberKey::Name("missing".into());
+    let mut guard = InferGuard::new();
+    let err = member_info_impl(&model, &ty, &key, &mut guard)
+        .expect_err("self-referential metatable must report recursion");
+    assert_eq!(err, InferFailReason::Recursive);
+    assert_eq!(guard.depth(), 0);
+}
+
 /// require variable passing: the variable is a string constant -> module name resolution.
 #[test]
 fn test_require_via_variable() {
@@ -1448,7 +1500,7 @@ fn test_cross_file_member_cycles_keep_independent_fields() {
         ("42", LuaType::IntegerConst(42)),
         ("a.value", LuaType::Unknown),
     ] {
-        let mut ws = crate::VirtualWorkspace::new();
+        let mut ws = VirtualWorkspace::new();
         ws.def_files(vec![
             (
                 "a.lua",
@@ -1872,7 +1924,7 @@ fn test_operator_len() {
 
 #[test]
 fn expression_casts_use_the_current_file() {
-    let mut ws = crate::VirtualWorkspace::new();
+    let mut ws = VirtualWorkspace::new();
     let plain = ws.def_file(
         "plain.lua",
         "local first = 1\nlocal other = 2 --[[@as boolean]]",

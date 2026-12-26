@@ -6,16 +6,21 @@
 //! is retired; see `migration notes` §M3.
 
 use emmylua_code_analysis::{
-    Emmyrc, LuaMemberKey, MemberInfo, SemanticDatabase, SemanticId, SemanticModel, WorkspaceId,
+    Emmyrc, LuaMemberKey, MemberCollectMode, MemberInfo, SemanticDatabase, SemanticId,
+    SemanticModel, WorkspaceId,
 };
 use emmylua_parser::{
-    LuaAstNode, LuaAstToken, LuaComment, LuaDocDescription, LuaExpr, LuaIndexExpr, LuaLocalStat,
-    LuaNameExpr, LuaSyntaxToken, LuaTableExpr, LuaTableField, LuaTokenKind,
+    LuaAstNode, LuaAstToken, LuaComment, LuaDocAttributeUse, LuaDocDescription, LuaDocFieldKey,
+    LuaDocTag, LuaExpr, LuaIndexExpr, LuaLiteralExpr, LuaLiteralToken, LuaLocalStat,
+    LuaSyntaxToken, LuaTableExpr, LuaTableField, LuaTokenKind,
 };
 use lsp_types::{GotoDefinitionResponse, Location};
 use rowan::TextSize;
 
-use crate::handlers::common::resolve_alias_origin;
+use crate::handlers::common::{
+    comment_scope_types, location_of, resolve_alias_origin, resolve_doc_path_locations,
+    see_path_names,
+};
 use crate::util::parse_desc;
 
 pub fn goto_def_definition(
@@ -94,7 +99,8 @@ fn goto_member_definition(
     }
 
     for prefix_type in &prefix_types {
-        let infos = model.member_infos_with_key_all(&prefix_type, &key);
+        let infos =
+            model.member_infos_with_key_mode(&prefix_type, &key, MemberCollectMode::AllDefinitions);
         let infos = filter_overload_infos(model, token, &infos);
         for info in infos {
             if let Some(id) = info.id
@@ -198,33 +204,32 @@ fn add_field_accessor_locations(
         return;
     };
     let field = field.as_str();
-    let mut chars = field.chars();
-    let Some(first) = chars.next() else {
-        return;
-    };
-    let rest = chars.as_str();
-    let capitalized = format!("{}{}", first.to_uppercase(), rest);
-    for method_name in [format!("get{}", capitalized), format!("set{}", capitalized)] {
-        let method_key = LuaMemberKey::Name(method_name.clone().into());
-        for prefix_type in prefix_types {
-            let type_id = match prefix_type {
-                emmylua_code_analysis::LuaType::Ref(id)
-                | emmylua_code_analysis::LuaType::Def(id) => Some(id),
-                emmylua_code_analysis::LuaType::Generic(generic) => {
-                    Some(generic.get_base_type_id_ref())
-                }
-                _ => None,
-            };
-            let Some(type_id) = type_id else {
-                continue;
-            };
-            let Some(def) = model.type_def_of(type_id) else {
-                continue;
-            };
-            if !type_has_field_accessor(model, &def) {
-                continue;
+    for prefix_type in prefix_types {
+        let type_id = match prefix_type {
+            emmylua_code_analysis::LuaType::Ref(id) | emmylua_code_analysis::LuaType::Def(id) => {
+                Some(id)
             }
-            for info in model.member_infos_with_key_all(prefix_type, &method_key) {
+            emmylua_code_analysis::LuaType::Generic(generic) => {
+                Some(generic.get_base_type_id_ref())
+            }
+            _ => None,
+        };
+        let Some(type_id) = type_id else {
+            continue;
+        };
+        let Some(def) = model.type_def_of(type_id) else {
+            continue;
+        };
+        let Some(spec) = field_accessor_for(model, &def, field) else {
+            continue;
+        };
+        for method_name in spec.accessor_names(field) {
+            let method_key = LuaMemberKey::Name(method_name.into());
+            for info in model.member_infos_with_key_mode(
+                prefix_type,
+                &method_key,
+                MemberCollectMode::AllDefinitions,
+            ) {
                 if let Some(id) = info.id
                     && let Some(range) = id.member_key_range()
                     && let Some(file_id) = info.file_id
@@ -238,43 +243,199 @@ fn add_field_accessor_locations(
     }
 }
 
-fn type_has_field_accessor(
-    model: &SemanticModel<'_>,
-    def: &emmylua_code_analysis::TypeDef,
-) -> bool {
-    let Some(owner_syntax) = def.owner_syntax else {
-        return false;
-    };
-    let owner_range = owner_syntax.get_range();
-    let def_model = model.model_for(def.file_id);
-    let Some(chunk) = def_model.chunk() else {
-        return false;
-    };
-    chunk.descendants::<LuaComment>().any(|comment| {
-        comment
-            .syntax()
-            .text()
-            .to_string()
-            .contains("field_accessor")
-            && comment.get_owner().is_some_and(|owner| {
-                let owner_range_of_comment = owner.syntax().text_range();
-                owner_range_of_comment.contains_range(owner_range)
-                    || owner_range_of_comment.start() == owner_range.start()
-            })
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AccessorConvention {
+    #[default]
+    CamelCase,
+    PascalCase,
+    SnakeCase,
 }
 
-fn location_of(
-    db: &SemanticDatabase,
-    file_id: emmylua_code_analysis::FileId,
-    range: rowan::TextRange,
-) -> Option<Location> {
-    let document = db.document(file_id)?;
-    let uri = document.get_uri()?;
-    Some(Location {
-        uri,
-        range: document.to_lsp_range(range)?,
-    })
+impl AccessorConvention {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "PascalCase" => Self::PascalCase,
+            "snake_case" => Self::SnakeCase,
+            _ => Self::CamelCase,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FieldAccessorSpec {
+    convention: AccessorConvention,
+    getter: Option<String>,
+    setter: Option<String>,
+}
+
+impl FieldAccessorSpec {
+    /// Explicit getter/setter names take precedence over the naming convention.
+    fn accessor_names(&self, field: &str) -> Vec<String> {
+        vec![
+            self.getter
+                .clone()
+                .unwrap_or_else(|| accessor_name(self.convention, "get", field)),
+            self.setter
+                .clone()
+                .unwrap_or_else(|| accessor_name(self.convention, "set", field)),
+        ]
+    }
+}
+
+fn accessor_name(convention: AccessorConvention, prefix: &str, field: &str) -> String {
+    let base = field.trim_start_matches('_');
+    let pascal = to_pascal_word(base);
+    match convention {
+        AccessorConvention::CamelCase => format!("{prefix}{pascal}"),
+        AccessorConvention::PascalCase => {
+            let mut chars = prefix.chars();
+            let Some(first) = chars.next() else {
+                return pascal;
+            };
+            format!("{}{}{}", first.to_ascii_uppercase(), chars.as_str(), pascal)
+        }
+        AccessorConvention::SnakeCase => format!("{prefix}_{}", to_snake_word(base)),
+    }
+}
+
+fn to_pascal_word(value: &str) -> String {
+    let mut result = String::with_capacity(value.len());
+    for part in value.split(['_', '-', '.']) {
+        let mut chars = part.chars();
+        let Some(first) = chars.next() else {
+            continue;
+        };
+        result.push(first.to_ascii_uppercase());
+        result.push_str(chars.as_str());
+    }
+    result
+}
+
+fn to_snake_word(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut result = String::with_capacity(value.len());
+    let mut previous_was_separator = false;
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if matches!(ch, '_' | '-' | '.') {
+            if !result.is_empty() && !previous_was_separator {
+                result.push('_');
+                previous_was_separator = true;
+            }
+            continue;
+        }
+        if ch.is_uppercase() {
+            let previous = index.checked_sub(1).and_then(|prev| chars.get(prev));
+            let previous_is_lower_or_digit =
+                previous.is_some_and(|prev| prev.is_lowercase() || prev.is_ascii_digit());
+            let previous_is_upper = previous.is_some_and(|prev| prev.is_uppercase());
+            let next_is_lower = chars.get(index + 1).is_some_and(|next| next.is_lowercase());
+            if !result.is_empty()
+                && !result.ends_with('_')
+                && (previous_is_lower_or_digit || (previous_is_upper && next_is_lower))
+            {
+                result.push('_');
+            }
+        }
+        result.push(ch.to_ascii_lowercase());
+        previous_was_separator = false;
+    }
+    while result.ends_with('_') {
+        result.pop();
+    }
+    result
+}
+
+/// Finds the `---@[field_accessor(...)]` attribute that applies to `field`.
+///
+/// The attribute belongs to the `---@field` tag that follows it; an attribute
+/// placed before `---@class` applies to the first field as well. Only named
+/// fields (`---@field name type`, `---@field ["name"] type`) are supported.
+fn field_accessor_for(
+    model: &SemanticModel<'_>,
+    def: &emmylua_code_analysis::TypeDef,
+    field: &str,
+) -> Option<FieldAccessorSpec> {
+    let owner_syntax = def.owner_syntax?;
+    let owner_range = owner_syntax.get_range();
+    let owner_start = owner_range.start();
+    let def_model = model.model_for(def.file_id);
+    let chunk = def_model.chunk()?;
+    let mut fallback = None;
+    for comment in chunk.descendants::<LuaComment>() {
+        let Some(owner) = comment.get_owner() else {
+            continue;
+        };
+        let comment_owner_range = owner.syntax().text_range();
+        let exact_owner = comment_owner_range.start() == owner_start;
+        if !exact_owner && !comment_owner_range.contains_range(owner_range) {
+            continue;
+        }
+        let Some(spec) = field_accessor_in_comment(&comment, field) else {
+            continue;
+        };
+        if exact_owner {
+            return Some(spec);
+        }
+        fallback.get_or_insert(spec);
+    }
+    fallback
+}
+
+fn field_accessor_in_comment(comment: &LuaComment, field: &str) -> Option<FieldAccessorSpec> {
+    let mut pending: Option<FieldAccessorSpec> = None;
+    for tag in comment.get_doc_tags() {
+        match tag {
+            LuaDocTag::AttributeUse(attr_tag) => {
+                if let Some(spec) = attr_tag.get_attribute_uses().find_map(field_accessor_spec) {
+                    pending = Some(spec);
+                }
+            }
+            LuaDocTag::Field(field_tag) => {
+                let matches = match field_tag.get_field_key() {
+                    Some(LuaDocFieldKey::Name(name)) => name.get_name_text() == field,
+                    Some(LuaDocFieldKey::String(name)) => name.get_value() == field,
+                    // Index and type keys are not addressable by a named member.
+                    Some(LuaDocFieldKey::Integer(_) | LuaDocFieldKey::Type(_)) | None => {
+                        pending = None;
+                        continue;
+                    }
+                };
+                if matches {
+                    if pending.is_some() {
+                        return pending;
+                    }
+                } else {
+                    pending = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn field_accessor_spec(attribute: LuaDocAttributeUse) -> Option<FieldAccessorSpec> {
+    if attribute.get_type()?.get_name_text()? != "field_accessor" {
+        return None;
+    }
+    let args: Vec<_> = attribute
+        .get_arg_list()
+        .map(|list| list.get_args().collect())
+        .unwrap_or_default();
+    let mut spec = FieldAccessorSpec::default();
+    if let Some(convention) = args.first().and_then(string_literal_arg) {
+        spec.convention = AccessorConvention::from_name(&convention);
+    }
+    spec.getter = args.get(1).and_then(string_literal_arg);
+    spec.setter = args.get(2).and_then(string_literal_arg);
+    Some(spec)
+}
+
+fn string_literal_arg(arg: &LuaLiteralExpr) -> Option<String> {
+    let LuaLiteralToken::String(token) = arg.get_literal()? else {
+        return None;
+    };
+    Some(token.get_value().to_string())
 }
 
 /// Goto definition for doc description references (`:lua:obj:` / `{lua:obj}` / `--- @see`).
@@ -308,21 +469,12 @@ pub(super) fn goto_doc_definition(
         .unwrap_or_default();
 
     let (names, cursor_index) = if token.kind() == LuaTokenKind::TkDocSeeContent.into() {
-        let text = token.text().trim().to_string();
-        if text.is_empty() {
-            return None;
-        }
-        let names = text
-            .split('.')
-            .map(|part| part.to_string())
-            .collect::<Vec<_>>();
-        let cursor_index = names.len().saturating_sub(1);
-        (names, cursor_index)
+        see_path_names(token.text())?
     } else {
         let document = db.document(model.file_id())?;
         let workspace_id = db
             .workspace_id_of(model.file_id())
-            .unwrap_or(WorkspaceId::MAIN);
+            .unwrap_or(WorkspaceId::Main);
         let description = description?;
         let items = parse_desc(
             workspace_id,
@@ -353,138 +505,46 @@ pub(super) fn goto_doc_definition(
         (names, cursor_index)
     };
 
-    resolve_doc_path(model, db, &names, cursor_index, &scope_types)
+    let locations = resolve_doc_path_locations(model, db, &names, cursor_index, &scope_types)?;
+    Some(if locations.len() == 1 {
+        GotoDefinitionResponse::Scalar(locations.into_iter().next()?)
+    } else {
+        GotoDefinitionResponse::Array(locations)
+    })
 }
 
-fn resolve_doc_path(
-    model: &SemanticModel<'_>,
-    db: &SemanticDatabase,
-    names: &[String],
-    cursor_index: usize,
-    scope_types: &[emmylua_code_analysis::LuaType],
-) -> Option<GotoDefinitionResponse> {
-    let full_name = names.join(".");
-    if let Some(def) = model.resolve_type_def(&full_name) {
-        return Some(GotoDefinitionResponse::Scalar(location_of(
-            db,
-            def.file_id,
-            def.name_range,
-        )?));
-    }
+#[cfg(test)]
+mod tests {
+    use super::{AccessorConvention, accessor_name, to_pascal_word, to_snake_word};
 
-    if cursor_index > 0 {
-        let prefix = names[..cursor_index].join(".");
-        if let Some(def) = model.resolve_type_def(&prefix) {
-            let ty = model.type_def_ref(&def);
-            if let Some(response) =
-                member_definition_response(model, db, &[(&ty, &names[cursor_index])])
-            {
-                return Some(response);
-            }
-        }
-        if model.module_file_of(&prefix).is_some() {
-            let module_ty = model.require_module_type(&prefix);
-            let infos = model.member_infos_with_key_all(
-                &module_ty,
-                &LuaMemberKey::Name(names[cursor_index].clone().into()),
-            );
-            if let Some(response) = infos_to_locations(db, &infos) {
-                return Some(response);
-            }
+    #[test]
+    fn snake_case_handles_acronyms_and_repeated_separators() {
+        for (input, expected) in [
+            ("firstName", "first_name"),
+            ("URL", "url"),
+            ("ID", "id"),
+            ("foo__bar", "foo_bar"),
+            ("get_HTTP", "get_http"),
+            ("URLValue", "url_value"),
+        ] {
+            assert_eq!(to_snake_word(input), expected, "input: {input}");
         }
     }
 
-    let name = names.get(cursor_index)?;
-    if cursor_index == 0 {
-        if let Some(def) = model.resolve_type_def(name) {
-            return Some(GotoDefinitionResponse::Scalar(location_of(
-                db,
-                def.file_id,
-                def.name_range,
-            )?));
-        }
-        let pairs = scope_types
-            .iter()
-            .map(|ty| (ty, name.as_str()))
-            .collect::<Vec<_>>();
-        if let Some(response) = member_definition_response(model, db, &pairs) {
-            return Some(response);
-        }
-        // Bare names in doc references also often point to fields on the current file's types (`@class Z` + `c`).
-        if let Some(facts) = model.file_facts()
-            && let Some(response) = facts.type_defs.iter().find_map(|def| {
-                let ty = model.type_def_ref(def);
-                member_definition_response(model, db, &[(&ty, name.as_str())])
-            })
-        {
-            return Some(response);
-        }
+    #[test]
+    fn accessor_names_follow_the_configured_convention() {
+        assert_eq!(
+            accessor_name(AccessorConvention::CamelCase, "get", "_age"),
+            "getAge"
+        );
+        assert_eq!(
+            accessor_name(AccessorConvention::PascalCase, "get", "age"),
+            "GetAge"
+        );
+        assert_eq!(
+            accessor_name(AccessorConvention::SnakeCase, "set", "firstName"),
+            "set_first_name"
+        );
+        assert_eq!(to_pascal_word("first_name"), "FirstName");
     }
-    None
-}
-
-fn member_definition_response(
-    model: &SemanticModel<'_>,
-    db: &SemanticDatabase,
-    pairs: &[(&emmylua_code_analysis::LuaType, &str)],
-) -> Option<GotoDefinitionResponse> {
-    let mut infos = Vec::new();
-    for (ty, name) in pairs {
-        let key = LuaMemberKey::Name((*name).to_string().into());
-        for info in model.member_infos_with_key_all(ty, &key) {
-            if !infos.iter().any(|existing: &MemberInfo| {
-                existing.id == info.id && existing.file_id == info.file_id
-            }) {
-                infos.push(info);
-            }
-        }
-    }
-    infos_to_locations(db, &infos)
-}
-
-/// Usable types involved in the comment's owner (mirrors the scoped member source used by desc completion).
-fn comment_scope_types(
-    model: &SemanticModel<'_>,
-    comment: &LuaComment,
-) -> Vec<emmylua_code_analysis::LuaType> {
-    let Some(owner) = comment.get_owner() else {
-        return Vec::new();
-    };
-    let mut types = Vec::new();
-    for name in owner.syntax().descendants().filter_map(LuaNameExpr::cast) {
-        let ty = model
-            .resolve_name(name.get_position())
-            .and_then(|decl| model.type_of_decl(&decl))
-            .or_else(|| {
-                let ty = model.type_of_expr(name.get_syntax_id());
-                (!matches!(ty, emmylua_code_analysis::LuaType::Unknown)).then_some(ty)
-            });
-        if let Some(ty) = ty {
-            types.push(ty);
-        }
-        if let Some(name_text) = name.get_name_text()
-            && let Some(def) = model.resolve_type_def(&name_text)
-        {
-            types.push(model.type_def_ref(&def));
-        }
-    }
-    types
-}
-
-fn infos_to_locations(
-    db: &SemanticDatabase,
-    infos: &[MemberInfo],
-) -> Option<GotoDefinitionResponse> {
-    let mut locations = Vec::new();
-    for info in infos {
-        if let Some(id) = &info.id
-            && let Some(range) = id.member_key_range()
-            && let Some(file_id) = info.file_id
-            && let Some(location) = location_of(db, file_id, range)
-            && !locations.contains(&location)
-        {
-            locations.push(location);
-        }
-    }
-    (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations))
 }

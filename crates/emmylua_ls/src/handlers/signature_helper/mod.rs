@@ -65,8 +65,15 @@ pub fn signature_help(
             return None;
         }
     };
+    let mut node = token.parent()?;
+    // Just past a call's `)`, the cursor is in whatever contains the call.
+    if token.kind() == LuaTokenKind::TkRightParen.into()
+        && token.text_range().end() == position_offset
+        && node.kind() == LuaSyntaxKind::CallArgList.into()
+    {
+        node = node.parent()?.parent()?;
+    }
     if !param_context.is_retrigger {
-        let node = token.parent()?;
         match node.kind().into() {
             LuaSyntaxKind::CallArgList => {
                 let call_expr = LuaCallExpr::cast(node.parent()?)?;
@@ -76,17 +83,8 @@ pub fn signature_help(
             LuaSyntaxKind::TypeGeneric | LuaSyntaxKind::DocTypeList => None,
             _ => None,
         }
-    } else if matches!(
-        token.kind().into(),
-        LuaTokenKind::TkWhitespace | LuaTokenKind::TkEndOfLine
-    ) {
-        if token.parent()?.kind() == LuaSyntaxKind::CallArgList.into() {
-            param_context.active_signature_help
-        } else {
-            None
-        }
     } else {
-        let node = token.parent_ancestors().find(|node| {
+        let node = node.ancestors().find(|node| {
             matches!(
                 node.kind().into(),
                 LuaSyntaxKind::CallArgList

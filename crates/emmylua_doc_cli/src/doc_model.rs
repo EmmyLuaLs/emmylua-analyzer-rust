@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use emmylua_code_analysis::{
     Decl, DeclKind, EmmyLuaAnalysis, FileId, LuaAliasCallKind, LuaConditionalType, LuaFunctionType,
     LuaGenericType, LuaMappedType, LuaMemberKey, LuaObjectType, LuaTupleType, LuaType,
-    LuaTypeDeclId, Member, ModuleExport, RenderLevel, SemanticId, SemanticModel, Signature,
-    TypeDef, TypeDefKind, TypeVisibility, VariadicType,
+    LuaTypeDeclId, LuaTypeIdentifier, Member, ModuleExport, RenderLevel, SemanticId, SemanticModel,
+    Signature, TypeDef, TypeDefKind, TypeVisibility, VariadicType, WorkspaceId,
 };
 use emmylua_parser::{
-    LuaAstNode, LuaCommentOwner, LuaDocDescriptionOwner, LuaDocTagField, LuaDocTagParam,
-    LuaDocTagReturn, LuaExpr, LuaStat, LuaSyntaxId, LuaTableField, VisibilityKind,
+    LuaAstNode, LuaCommentOwner, LuaDocDescription, LuaDocDescriptionOwner, LuaDocTagField,
+    LuaDocTagParam, LuaDocTagReturn, LuaDocTagReturnOverload, LuaExpr, LuaStat, LuaSyntaxId,
+    LuaTableExpr, LuaTableField, VisibilityKind,
 };
 use rowan::TextRange;
 
@@ -48,15 +49,11 @@ pub enum DocTypeKey {
 impl DocTypeKey {
     pub fn from_lua_id(id: &LuaTypeDeclId) -> Self {
         match id.get_id() {
-            emmylua_code_analysis::LuaTypeIdentifier::Global(name) => {
-                DocTypeKey::Global(name.to_string())
+            LuaTypeIdentifier::Global(name) => DocTypeKey::Global(name.to_string()),
+            LuaTypeIdentifier::Internal(workspace, name) => {
+                DocTypeKey::Internal(workspace.unique_id(), name.to_string())
             }
-            emmylua_code_analysis::LuaTypeIdentifier::Internal(workspace, name) => {
-                DocTypeKey::Internal(workspace.id, name.to_string())
-            }
-            emmylua_code_analysis::LuaTypeIdentifier::File(file_id, name) => {
-                DocTypeKey::File(*file_id, name.to_string())
-            }
+            LuaTypeIdentifier::File(file_id, name) => DocTypeKey::File(*file_id, name.to_string()),
         }
     }
 
@@ -64,7 +61,7 @@ impl DocTypeKey {
         match self {
             DocTypeKey::Global(name) => LuaTypeDeclId::global(name),
             DocTypeKey::Internal(workspace, name) => {
-                LuaTypeDeclId::internal(emmylua_code_analysis::WorkspaceId { id: *workspace }, name)
+                LuaTypeDeclId::internal(WorkspaceId::from_unique_id(*workspace), name)
             }
             DocTypeKey::File(file_id, name) => LuaTypeDeclId::file(*file_id, name),
         }
@@ -132,6 +129,27 @@ pub struct DocSignature {
     pub params: Vec<DocSignatureParam>,
     /// Explicit `---@return` rows (never inferred returns).
     pub returns: Vec<DocSignatureReturn>,
+    /// Alternative correlated return tuples from `---@return_overload`.
+    pub return_overloads: Vec<Vec<DocSignatureReturn>>,
+}
+
+/// A parameter or return-value row for a function's detail table.
+#[derive(Debug, Clone)]
+pub struct DocDetailParam {
+    /// Parameter name, or the documented return name. Empty for unnamed
+    /// returns (including the single inferred return of a `DocFunction`).
+    pub name: String,
+    pub ty: Option<LuaType>,
+    pub description: Option<String>,
+}
+
+/// Parameter and return-value rows for a documented function.
+#[derive(Debug, Clone, Default)]
+pub struct DocFunctionDetails {
+    pub params: Vec<DocDetailParam>,
+    pub returns: Vec<DocDetailParam>,
+    /// Correlated alternative return tuples from `---@return_overload`.
+    pub return_overloads: Vec<Vec<DocDetailParam>>,
 }
 
 /// Directly renderable function view (prefers the type's own `DocFunction`, then fills in signature details).
@@ -139,6 +157,8 @@ pub struct DocSignature {
 pub struct DocFunctionInfo {
     pub params: Vec<DocFnParam>,
     pub returns: Vec<LuaType>,
+    /// Correlated alternative return tuples from `---@return_overload`.
+    pub return_overloads: Vec<Vec<DocSignatureReturn>>,
     pub overloads: Vec<LuaType>,
     pub generics: Vec<DocGeneric>,
     pub is_async: bool,
@@ -413,6 +433,12 @@ impl DocModel {
                             .cloned(),
                     );
                 }
+                if matches!(def.kind, TypeDefKind::Enum)
+                    && let Some(owner) = enum_table_member_owner(&model, def)
+                    && !member_owners.contains(&owner)
+                {
+                    member_owners.push(owner);
+                }
             }
             // Global runtime tables (`string.gsub`, `table.insert`, ...) are
             // owned by `SemanticId::Name`; expose them on the type page too.
@@ -671,7 +697,30 @@ impl DocModel {
         dedupe_members(members)
     }
 
+    /// Projects a documented signature into the shape used by
+    /// [`DocFunctionInfo`]: parameter names/types in declaration order and the
+    /// explicit return types. Descriptions are projected by
+    /// [`Self::function_details`].
+    fn signature_function_parts(signature: &DocSignature) -> (Vec<DocFnParam>, Vec<LuaType>) {
+        let params = signature
+            .params
+            .iter()
+            .map(|param| DocFnParam {
+                name: param.name.clone(),
+                ty: param.ty.clone(),
+            })
+            .collect();
+        let returns = signature.returns.iter().map(|ret| ret.ty.clone()).collect();
+        (params, returns)
+    }
+
     /// Function view: uses the type's own params/returns, and signature facts fill overload/async/method/nodiscard.
+    ///
+    /// A bare `LuaType::Function` (a function declared outside a table or
+    /// annotated only with `---@param` / `---@return`) carries no parameter
+    /// list, so its documented signature is used as a fallback via
+    /// [`Self::signature_function_parts`]. [`Self::function_details`] exposes
+    /// the same signature data together with descriptions.
     pub fn function_info(
         &self,
         ty: &LuaType,
@@ -698,16 +747,10 @@ impl DocModel {
                 func.is_colon_define(),
             ),
             LuaType::Function => {
-                return Some(DocFunctionInfo {
-                    params: Vec::new(),
-                    returns: Vec::new(),
-                    overloads: Vec::new(),
-                    generics: Vec::new(),
-                    is_async: false,
-                    is_method: false,
-                    is_nodiscard: false,
-                    nodiscard_message: None,
-                });
+                let (params, returns) = signature
+                    .map(Self::signature_function_parts)
+                    .unwrap_or_default();
+                (params, returns, Vec::new(), false, false)
             }
             _ => return None,
         };
@@ -715,6 +758,9 @@ impl DocModel {
         Some(DocFunctionInfo {
             params,
             returns,
+            return_overloads: signature
+                .map(|sig| sig.return_overloads.clone())
+                .unwrap_or_default(),
             overloads: signature
                 .map(|sig| sig.overloads.clone())
                 .unwrap_or_default(),
@@ -723,6 +769,99 @@ impl DocModel {
             is_method,
             is_nodiscard: signature.is_some_and(|sig| sig.nodiscard.is_some()),
             nodiscard_message: signature.and_then(|sig| sig.nodiscard.clone()),
+        })
+    }
+
+    /// Rows for the `Parameters` / `Returns` detail tables.
+    ///
+    /// Signature-backed functions use their explicit `---@param` /
+    /// `---@return` annotations, so documented types and descriptions stay
+    /// visible while inferred returns do not leak in. This is the same
+    /// signature projection as [`Self::function_info`], plus descriptions.
+    /// `DocFunction` members (for example
+    /// `---@field add fun(a: number): number`) fall back to the function type
+    /// itself; every return slot in a `Multi` pack becomes its own row, while a
+    /// single variadic return keeps its `...` marker.
+    ///
+    /// Returns `None` when no row carries a type or description, so empty
+    /// tables are never rendered.
+    pub fn function_details(
+        &self,
+        ty: &LuaType,
+        signature: Option<&DocSignature>,
+    ) -> Option<DocFunctionDetails> {
+        let (params, returns, return_overloads) = if let Some(signature) = signature {
+            (
+                signature
+                    .params
+                    .iter()
+                    .map(|param| DocDetailParam {
+                        name: param.name.clone(),
+                        ty: param.ty.clone(),
+                        description: param.description.clone(),
+                    })
+                    .collect::<Vec<_>>(),
+                signature
+                    .returns
+                    .iter()
+                    .map(|ret| DocDetailParam {
+                        name: ret.name.clone().unwrap_or_default(),
+                        ty: Some(ret.ty.clone()),
+                        description: ret.description.clone(),
+                    })
+                    .collect::<Vec<_>>(),
+                signature
+                    .return_overloads
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|ret| DocDetailParam {
+                                name: ret.name.clone().unwrap_or_default(),
+                                ty: Some(ret.ty.clone()),
+                                description: ret.description.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else if let LuaType::DocFunction(func) = ty {
+            (
+                func.get_params()
+                    .iter()
+                    .map(|(name, ty)| DocDetailParam {
+                        name: name.clone(),
+                        ty: ty.clone(),
+                        description: None,
+                    })
+                    .collect::<Vec<_>>(),
+                expand_returns(func.get_ret())
+                    .into_iter()
+                    .map(|ty| DocDetailParam {
+                        name: String::new(),
+                        ty: Some(ty),
+                        description: None,
+                    })
+                    .collect::<Vec<_>>(),
+                Vec::new(),
+            )
+        } else {
+            return None;
+        };
+
+        let has_details = params
+            .iter()
+            .any(|param| param.ty.is_some() || param.description.is_some())
+            || returns
+                .iter()
+                .any(|ret| ret.ty.is_some() || ret.description.is_some())
+            || return_overloads.iter().any(|row| {
+                row.iter()
+                    .any(|ret| ret.ty.is_some() || ret.description.is_some())
+            });
+        has_details.then_some(DocFunctionDetails {
+            params,
+            returns,
+            return_overloads,
         })
     }
 
@@ -770,6 +909,18 @@ fn type_visibility(visibility: TypeVisibility) -> Option<VisibilityKind> {
         TypeVisibility::Internal => VisibilityKind::Internal,
         TypeVisibility::Private => VisibilityKind::Private,
     })
+}
+
+/// Owner of the runtime table bound to an `---@enum`.
+///
+/// Enum values are table fields, so their members live on the table literal
+/// rather than on the `TypeDef`. The semantic model exposes the same identity
+/// for enum member constants.
+fn enum_table_member_owner(model: &SemanticModel<'_>, def: &TypeDef) -> Option<SemanticId> {
+    let tree = model.syntax_tree_of(def.file_id)?;
+    let owner = def.owner_syntax?.to_node_from_root(&tree.get_red_root())?;
+    let table = owner.children().find_map(LuaTableExpr::cast)?;
+    Some(SemanticId::member(def.file_id, table.get_range()))
 }
 
 fn make_loc(
@@ -1059,26 +1210,33 @@ fn member_description(model: &SemanticModel<'_>, member: &Member) -> Option<Stri
 
     // `---@field gen fun.Generator @The underlying generator function`
     if let Some(field_tag) = node.ancestors().find_map(LuaDocTagField::cast) {
-        return field_tag
-            .get_description()
-            .map(|desc| preprocess_description(&desc.get_description_text()))
-            .filter(|text| !text.is_empty());
+        return doc_description(field_tag.get_description());
+    }
+
+    // `{ ---Return a value. foo = function() end }`: a table field owns its
+    // own doc comment. When it has none we deliberately stop here: falling
+    // back to the enclosing statement would attribute the module/global
+    // description to an unrelated field.
+    if let Some(field) = node.ancestors().find_map(LuaTableField::cast) {
+        return field
+            .get_left_comment()
+            .and_then(|comment| doc_description(comment.get_description()));
     }
 
     for ancestor in node.ancestors().skip(1) {
-        // A table-field key/value does not own a doc comment of its own.
-        if LuaTableField::cast(ancestor.clone()).is_some() {
-            return None;
-        }
         if let Some(stat) = LuaStat::cast(ancestor) {
             let comment = stat.get_left_comment()?;
-            return comment
-                .get_description()
-                .map(|desc| preprocess_description(&desc.get_description_text()))
-                .filter(|text| !text.is_empty());
+            return doc_description(comment.get_description());
         }
     }
     None
+}
+
+/// Extracts and normalizes the prose of a doc-comment description.
+fn doc_description(description: Option<LuaDocDescription>) -> Option<String> {
+    description
+        .map(|desc| preprocess_description(&desc.get_description_text()))
+        .filter(|text| !text.is_empty())
 }
 
 fn value_owner_description(
@@ -1094,10 +1252,7 @@ fn value_owner_description(
         }
         if let Some(stat) = LuaStat::cast(ancestor) {
             let comment = stat.get_left_comment()?;
-            return comment
-                .get_description()
-                .map(|desc| preprocess_description(&desc.get_description_text()))
-                .filter(|text| !text.is_empty());
+            return doc_description(comment.get_description());
         }
     }
     None
@@ -1113,10 +1268,7 @@ fn doc_comment_description(
     let node = owner_syntax.to_node_from_root(&tree.get_red_root())?;
     let stat = LuaStat::cast(node)?;
     let comment = stat.get_left_comment()?;
-    comment
-        .get_description()
-        .map(|desc| preprocess_description(&desc.get_description_text()))
-        .filter(|text| !text.is_empty())
+    doc_description(comment.get_description())
 }
 
 /// Mirrors the old analyzer `preprocess_description`: drops a leading `#`/`@`
@@ -1153,6 +1305,7 @@ fn project_signature(model: &SemanticModel<'_>, signature: &Signature) -> DocSig
             nodiscard: None,
             params: Vec::new(),
             returns: Vec::new(),
+            return_overloads: Vec::new(),
         };
     };
 
@@ -1193,6 +1346,33 @@ fn project_signature(model: &SemanticModel<'_>, signature: &Signature) -> DocSig
             description: doc_tag_description(model, file_id, *syntax),
         })
         .collect();
+    let mut return_overloads = Vec::with_capacity(docs.return_overload_rows.len());
+    let mut overload_index = 0usize;
+    for &row_len in &docs.return_overload_rows {
+        let end = (overload_index + row_len).min(docs.return_overloads.len());
+        let slots = &docs.return_overloads[overload_index..end];
+        // A `@return_overload` line has one tag-level description covering the
+        // whole tuple. Renderers join slots with commas and render each slot's
+        // description, so keep the row description on the last slot.
+        let row_description = slots
+            .last()
+            .and_then(|(_, syntax)| doc_tag_description(model, file_id, *syntax));
+        let row = slots
+            .iter()
+            .enumerate()
+            .map(|(index, (name, syntax))| DocSignatureReturn {
+                name: name.as_ref().map(|name| name.to_string()),
+                ty: model.doc_type_lua_in(file_id, *syntax, &generics),
+                description: (index + 1 == slots.len())
+                    .then(|| row_description.clone())
+                    .flatten(),
+            })
+            .collect::<Vec<_>>();
+        if !row.is_empty() {
+            return_overloads.push(row);
+        }
+        overload_index = end;
+    }
 
     DocSignature {
         overloads: docs
@@ -1203,11 +1383,12 @@ fn project_signature(model: &SemanticModel<'_>, signature: &Signature) -> DocSig
         nodiscard: docs.nodiscard.as_ref().map(|msg| msg.to_string()),
         params,
         returns,
+        return_overloads,
     }
 }
 
 /// Reads the description attached to the doc tag that owns a `---@param` /
-/// `---@return` type node (`---@param a number @the value`).
+/// `---@return` / `---@return_overload` type node (`---@param a number @the value`).
 fn doc_tag_description(
     model: &SemanticModel<'_>,
     file_id: FileId,
@@ -1218,7 +1399,9 @@ fn doc_tag_description(
     let parent = node.parent()?;
     let description = if let Some(param) = LuaDocTagParam::cast(parent.clone()) {
         param.get_description()
-    } else if let Some(ret) = LuaDocTagReturn::cast(parent) {
+    } else if let Some(ret) = LuaDocTagReturn::cast(parent.clone()) {
+        ret.get_description()
+    } else if let Some(ret) = LuaDocTagReturnOverload::cast(parent) {
         ret.get_description()
     } else {
         None
@@ -1286,11 +1469,13 @@ fn dedupe_members(members: Vec<DocMember>) -> Vec<DocMember> {
     result
 }
 
-fn expand_returns(ret: &LuaType) -> Vec<LuaType> {
+pub(crate) fn expand_returns(ret: &LuaType) -> Vec<LuaType> {
     match ret {
         LuaType::Variadic(variadic) => match variadic.as_ref() {
             VariadicType::Multi(types) => types.clone(),
-            VariadicType::Base(base) | VariadicType::Repeat(base) => vec![base.clone()],
+            // A single variadic return is not a list of slots: keep the
+            // wrapper so callers render its `...` marker.
+            VariadicType::Base(_) | VariadicType::Repeat(_) => vec![ret.clone()],
         },
         _ => vec![ret.clone()],
     }

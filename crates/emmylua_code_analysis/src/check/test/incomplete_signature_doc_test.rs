@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::LuaType;
 
     use crate::{DiagnosticCode, VirtualWorkspace};
 
@@ -123,6 +124,34 @@ mod tests {
     }
 
     #[test]
+    fn test_named_return_overload_rows_count_all_slots() {
+        let mut ws = VirtualWorkspace::new();
+        ws.enable_full_diagnostic();
+
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::IncompleteSignatureDoc,
+            r#"
+            ---@return_overload file
+            ---@return_overload nil, string err, integer errcode
+            local function f()
+                return nil, "err", 1
+            end
+            "#
+        ));
+
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::IncompleteSignatureDoc,
+            r#"
+            ---@return_overload file
+            ---@return_overload nil, string err, integer errcode
+            local function f()
+                return nil, "err", 1, "extra"
+            end
+            "#
+        ));
+    }
+
+    #[test]
     fn test_variadic_return_overload_does_not_trigger_incomplete_signature_doc() {
         let mut ws = VirtualWorkspace::new();
         ws.enable_full_diagnostic();
@@ -209,7 +238,7 @@ mod tests {
                 .expect("param decl")
                 .id
                 .clone();
-            let ty = model.type_of_decl(&decl).unwrap_or(crate::LuaType::Unknown);
+            let ty = model.type_of_decl(&decl).unwrap_or(LuaType::Unknown);
             ws.humanize_type(ty)
         }
         let mut ws = VirtualWorkspace::new();
@@ -287,7 +316,7 @@ mod tests {
     /// a stray name.
     #[test]
     fn test_generic_factory_does_not_leak_its_generic() {
-        use crate::semantic_db::types::TypeCandidate;
+        use crate::semantic_db::types::TypeShell;
         const BOX: &str = r#"
             ---@class Box<T>
             ---@field v T
@@ -318,8 +347,8 @@ mod tests {
             let shell = model.analysis().decl_type(file_id, decl).expect("shell");
             assert!(
                 matches!(
-                    shell.candidates.as_slice(),
-                    [TypeCandidate::GenericInstance(instance)]
+                    &shell,
+                    TypeShell::GenericInstance(instance)
                         if instance.name == "Box"
                             && instance.args.len() == 1
                             && instance.args[0].is_unknown()
