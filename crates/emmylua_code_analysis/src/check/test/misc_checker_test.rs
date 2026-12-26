@@ -446,3 +446,21 @@ fn test_discard_returns_ok() {
         0
     );
 }
+
+/// Regression test for a stack overflow when a table is used as its own metatable.
+///
+/// Every check on the file must terminate; both the direct self-cycle and the
+/// mutual cycle previously recursed through `member_info` → `table_metatable_index_info`.
+#[test]
+fn test_metatable_cycles_do_not_overflow_during_check() {
+    for source in [
+        "local mt = {}\nreturn setmetatable(mt, mt)",
+        "local a = {}\nlocal b = {}\nsetmetatable(a, b)\nsetmetatable(b, a)\nreturn a",
+    ] {
+        let diagnostics = check_source(source);
+        assert!(
+            diagnostics.is_empty(),
+            "metatable cycle must not crash or produce diagnostics: {diagnostics:?}"
+        );
+    }
+}

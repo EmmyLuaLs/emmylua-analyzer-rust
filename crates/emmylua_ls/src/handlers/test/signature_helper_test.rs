@@ -3,7 +3,7 @@ mod tests {
     use crate::handlers::signature_helper::signature_help;
     use crate::handlers::test_lib::{ProviderVirtualWorkspace, VirtualSignatureHelp, check};
     use googletest::prelude::*;
-    use lsp_types::{Position, SignatureHelpContext, SignatureHelpTriggerKind};
+    use lsp_types::{Position, SignatureHelp, SignatureHelpContext, SignatureHelpTriggerKind};
 
     // M3 batch 3 retirement: overload matching / std pcall signature rendering depends on the old signature index and humanize; see migration notes §M3.
     #[gtest]
@@ -435,6 +435,37 @@ mod tests {
                 "accept()",
             ]
         );
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_cursor_after_closing_paren_is_outside_the_call() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let file = ws.def(
+            "---@param a integer\n---@param b integer\nlocal function foo(a, b) end\nfoo(1, 2)\nfoo(foo(1, 2), 3)\n",
+        );
+        let help_at = |line, character, active_signature_help: Option<SignatureHelp>| {
+            signature_help(
+                &ws.analysis,
+                file,
+                Position::new(line, character),
+                SignatureHelpContext {
+                    trigger_kind: SignatureHelpTriggerKind::CONTENT_CHANGE,
+                    trigger_character: None,
+                    is_retrigger: active_signature_help.is_some(),
+                    active_signature_help,
+                },
+            )
+        };
+        let inside = help_at(3, 7, None);
+        assert!(inside.is_some());
+        assert!(help_at(3, 9, None).is_none());
+        assert!(help_at(3, 9, inside).is_none());
+        // Just past the inner call, the outer call's first argument is active.
+        let active_parameter = help_at(4, 13, None)
+            .and_then(|help| help.signatures.into_iter().next())
+            .and_then(|signature| signature.active_parameter);
+        assert_eq!(active_parameter, Some(0));
         Ok(())
     }
 }

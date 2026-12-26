@@ -96,11 +96,12 @@ fn generate_simple_global(
             name,
             false,
         ));
-        let (params, returns) =
+        let (params, returns, return_overloads) =
             function_details_md(model, &global.ty, global.signature.as_ref(), Some(links))
                 .unwrap_or_default();
         doc.params = params;
         doc.returns = returns;
+        doc.return_overloads = return_overloads;
         doc.overloads = function_overloads_md(model, global.signature.as_ref(), name);
     } else if global.ty.is_const() {
         let typ_display = render_const_type(model, &global.ty);

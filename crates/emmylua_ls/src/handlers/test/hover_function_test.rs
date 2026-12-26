@@ -211,8 +211,8 @@ mod tests {
         let mut ws = ProviderVirtualWorkspace::new();
         check!(ws.check_hover(
             r#"
-                ---@return_overload true, integer success
-                ---@return_overload false, string failed
+                ---@return_overload true, integer ok success
+                ---@return_overload false, string err failed
                 local function parse()
                 end
 
