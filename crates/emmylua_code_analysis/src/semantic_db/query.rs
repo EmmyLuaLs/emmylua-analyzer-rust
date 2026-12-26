@@ -775,10 +775,12 @@ pub(crate) fn type_defs_in_scope(
     }
 }
 
-/// Look up a global type (`@class` etc.) by full name (cross-file, reuses the workspace type index).
+/// Resolve a type name as a global Lua value. Annotation lookup uses
+/// `resolve_type_def` and can still see type-only flag definitions.
 pub(crate) fn global_type_by_name(db: &SemanticDatabase, full_name: SmolStr) -> Option<SemanticId> {
     find_global_types(db, &full_name)
-        .first()
+        .iter()
+        .find(|def| !def.is_type_only_flags())
         .map(|def| def.id.clone())
 }
 
@@ -1981,7 +1983,10 @@ pub(crate) fn resolve_owner_ids(db: &SemanticDatabase, owner: &SemanticId) -> Ve
         SemanticId::Name(name) => {
             let name_str = SmolStr::new(name.as_str());
             // Named type + its runtime value (`---@class M` + `local M = {}`).
-            for def in type_defs_in_scope(db, TypeScope::Global, name_str.clone()).iter() {
+            for def in type_defs_in_scope(db, TypeScope::Global, name_str.clone())
+                .iter()
+                .filter(|def| !def.is_type_only_flags())
+            {
                 if let ExportKey::Type(scope, full_name) = def.export_key() {
                     push_unique_owner_id(&mut out, OwnerId::Type(scope, full_name));
                 }
@@ -3045,14 +3050,17 @@ pub(crate) fn module_export_type(
             // Merging the runtime variable name (`Bar`) would produce an
             // unrelated union member and make `require("mod")` appear as
             // `(Bar|{...})` instead of `Foo.Bar`.
-            let declared_type_name = facts
+            let declared = facts
                 .decl_by_id(decl)
                 .and_then(|decl| decl.owner_syntax)
                 .and_then(|owner| facts.type_def_by_owner_syntax(owner))
-                .filter(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum))
-                .map(|def| def.full_name.clone());
-            if let Some(type_name) = declared_type_name {
-                shell = TypeShell::Named(type_name.clone());
+                .filter(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum));
+            if let Some(def) = declared {
+                // The flag type names an integer mask. The module exports
+                // the table that holds the constants.
+                if !def.flags.enum_flags {
+                    shell = TypeShell::Named(def.full_name.clone());
+                }
             } else {
                 shell.merge(TypeShell::Named(name.clone()));
             }
@@ -3386,10 +3394,15 @@ fn expr_type_node(
             } else if op == Some(UnaryOperator::OpUnm) {
                 expr_type_arithmetic(db, facts, file, config, LuaExpr::UnaryExpr(unary))
             } else {
-                unary
+                let operand = unary
                     .get_expr()
                     .map(|expr| expr_type(db, facts, file, config, expr).first_result())
-                    .unwrap_or(TypeShell::None)
+                    .unwrap_or(TypeShell::None);
+                if op == Some(UnaryOperator::OpBNot) && is_flag_type(db, &operand) {
+                    TypeShell::Primitive(PrimitiveType::Integer)
+                } else {
+                    operand
+                }
             }
         }
         LuaExpr::ParenExpr(paren) => paren
@@ -3398,6 +3411,30 @@ fn expr_type_node(
             .unwrap_or(TypeShell::None),
         _ => TypeShell::None,
     }
+}
+
+/// Keep a flag parameter numeric when projecting a function's return type.
+fn is_flag_type(db: &SemanticDatabase, ty: &TypeShell) -> bool {
+    let TypeShell::Named(name) = ty else {
+        return false;
+    };
+    let mut name = name.clone();
+    let mut seen = HashSet::new();
+    while seen.insert(name.clone()) {
+        let definitions = find_global_types(db, &name);
+        let Some(def) = definitions.first() else {
+            break;
+        };
+        if def.flags.enum_flags {
+            return true;
+        }
+        let Some(alias) = def.alias_type else { break };
+        let TypeShell::Named(next) = lower_doc_type(db, def.file_id, alias, &[]) else {
+            break;
+        };
+        name = next;
+    }
+    false
 }
 
 /// Evaluate numeric categories and checked constants in one source-bounded walk.
@@ -3485,7 +3522,7 @@ fn expr_type_arithmetic(
                         candidate,
                         TypeShell::Primitive(PrimitiveType::Integer)
                             | TypeShell::Literal(LiteralShell::Integer(_))
-                    )
+                    ) || is_flag_type(db, candidate)
                 };
                 let mut shell = TypeShell::None;
                 if op == BinaryOperator::OpDiv {
@@ -3531,6 +3568,7 @@ fn expr_type_arithmetic(
                                 None => TypeShell::Primitive(PrimitiveType::Number),
                             }
                         }
+                        ty if is_flag_type(db, ty) => TypeShell::Primitive(PrimitiveType::Integer),
                         candidate => candidate.clone(),
                     };
                     result.merge(candidate);

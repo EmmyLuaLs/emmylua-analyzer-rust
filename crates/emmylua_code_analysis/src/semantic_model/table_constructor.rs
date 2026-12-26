@@ -185,7 +185,9 @@ pub(crate) fn normalize_key_type(key: LuaType) -> LuaType {
             LuaType::from_vec(union.iter().cloned().map(normalize_key_type).collect())
         }
         LuaType::DocStringConst(value) => LuaType::StringConst(value),
-        LuaType::DocIntegerConst(value) => LuaType::IntegerConst(value),
+        LuaType::DocIntegerConst(value) | LuaType::FlagConst(_, value) => {
+            LuaType::IntegerConst(value)
+        }
         LuaType::FloatConst(value) => {
             semantic_db::types::exact_integer(value).map_or(key, LuaType::IntegerConst)
         }

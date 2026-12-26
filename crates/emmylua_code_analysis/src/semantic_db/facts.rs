@@ -1886,6 +1886,8 @@ impl FactsBuilder {
         def.deprecated = deprecated;
         def.owner_syntax = owner_syntax;
         def.flags = type_def_flags(flag, self.is_meta);
+        // Only value enums are masks. An explicit (key) keeps its existing meaning.
+        def.flags.enum_flags &= def.kind == TypeDefKind::Enum && !def.flags.enum_key;
         self.current_class = Some(def.id.clone());
         self.type_defs.push(def);
     }
@@ -2230,7 +2232,8 @@ impl FactsBuilder {
         is_method: bool,
     ) {
         let use_index = self.collect_member_use(index_expr);
-        let member_use = &self.member_uses[use_index];
+        let member_use = &mut self.member_uses[use_index];
+        member_use.is_write = true;
         if member_use.key.is_none() {
             return;
         }
@@ -2320,6 +2323,7 @@ impl FactsBuilder {
         let use_index = self.member_uses.len();
         self.member_uses.push(MemberUse {
             syntax,
+            is_write: false,
             key,
             key_range: member_key_range(index),
             key_expr,
@@ -3034,6 +3038,7 @@ fn type_def_flags(flag: Option<LuaDocTypeFlag>, is_meta: bool) -> TypeDefFlags {
             "partial" => flags.partial = true,
             "constructor" => flags.constructor = true,
             "key" => flags.enum_key = true,
+            "flags" => flags.enum_flags = true,
             _ => {}
         }
     }

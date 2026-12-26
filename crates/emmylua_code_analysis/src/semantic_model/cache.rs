@@ -5,6 +5,7 @@
 
 use super::LazyCache;
 use super::SemanticModel;
+use super::flags::{FlagEnum, FlagWrites};
 use super::flow;
 use super::type_check;
 use hashbrown::{HashMap, HashSet};
@@ -333,6 +334,8 @@ pub(crate) struct SemanticLocalCache {
     pub(crate) alias_targets: HashMap<SemanticId, CacheEntry<Option<LuaType>>>,
     pub(crate) alias_heads: HashMap<(FileId, LuaType), CacheEntry<Option<LuaType>>>,
     pub(crate) type_defs: HashMap<LuaTypeDeclId, TypeDefCache>,
+    pub(super) flag_writes: HashMap<FileId, Rc<FlagWrites>>,
+    pub(crate) flag_enums: HashMap<SemanticId, Option<Rc<FlagEnum>>>,
 }
 
 impl SemanticLocalCache {

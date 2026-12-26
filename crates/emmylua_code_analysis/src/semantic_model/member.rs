@@ -147,7 +147,10 @@ fn find_type_def_member(
     name_bindings: Option<&HashMap<String, LuaType>>,
     visited: &mut Vec<SemanticId>,
 ) -> Option<MemberInfo> {
-    if visited.contains(&def.id) || visited.len() >= MAX_MEMBER_INHERITANCE_DEPTH {
+    if def.flags.enum_flags
+        || visited.contains(&def.id)
+        || visited.len() >= MAX_MEMBER_INHERITANCE_DEPTH
+    {
         return None;
     }
     visited.push(def.id.clone());
@@ -930,7 +933,10 @@ fn collect_type_def_members(
     filter: Option<&LuaMemberKey>,
     mode: MemberCollectMode,
 ) {
-    if visited.contains(&def.id) || visited.len() >= MAX_MEMBER_INHERITANCE_DEPTH {
+    if def.flags.enum_flags
+        || visited.contains(&def.id)
+        || visited.len() >= MAX_MEMBER_INHERITANCE_DEPTH
+    {
         return;
     }
     visited.push(def.id.clone());

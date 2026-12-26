@@ -152,7 +152,10 @@ impl<'db> SemanticModel<'db> {
                 .all(|decl| !self.semantic_id_version_visible(decl))
     }
 
-    fn versioned_signature_syntax(&self, id: &SemanticId) -> Option<(FileId, LuaSyntaxId)> {
+    pub(super) fn versioned_signature_syntax(
+        &self,
+        id: &SemanticId,
+    ) -> Option<(FileId, LuaSyntaxId)> {
         match id {
             SemanticId::Decl(key) => {
                 let facts = self.file_facts_of(key.file_id)?;
@@ -559,18 +562,28 @@ impl<'db> SemanticModel<'db> {
         }
         None
     }
-    /// Hover type for assignment target `x = value`: when the right-hand type is known and non-nil,
-    /// show the actual type after assignment (`x = create()` no longer shows the old `T?`).
-    pub(crate) fn assignment_target_value_type(&self, expr: &LuaExpr) -> Option<LuaType> {
-        let LuaExpr::NameExpr(_) = expr else {
-            return None;
-        };
+    pub(super) fn assignment_rhs(expr: &LuaExpr) -> Option<(LuaExpr, usize)> {
         let assign = expr.syntax().parent().and_then(LuaAssignStat::cast)?;
         let (vars, values) = assign.get_var_and_expr_list();
         let idx = vars
             .iter()
             .position(|var| var.to_expr().get_syntax_id() == expr.get_syntax_id())?;
-        let value = values.get(idx)?;
+        let value = values.get(idx).or_else(|| values.last())?;
+        Some((value.clone(), idx.saturating_sub(values.len() - 1)))
+    }
+
+    /// Hover type for assignment target `x = value`: when the right-hand type is known and non-nil,
+    /// show the actual type after assignment (`x = create()` no longer shows the old `T?`).
+    pub fn assignment_target_value_type(&self, expr: &LuaExpr) -> Option<LuaType> {
+        let (value, slot) = Self::assignment_rhs(expr)?;
+        if matches!(expr, LuaExpr::IndexExpr(_)) {
+            return self
+                .type_of_expr_at(value.get_syntax_id(), value.get_position())
+                .get_result_slot_type(slot);
+        }
+        if slot > 0 || !matches!(expr, LuaExpr::NameExpr(_)) {
+            return None;
+        }
         // Pure name references `x = y` keep declaration/literal display (hover still shows `integer` rather than widened `number`);
         // Assignments that clearly produce a new value (calls/constructors) use the RHS type (`x = create()` removes the old `T?`).
         if matches!(value, LuaExpr::NameExpr(_)) {

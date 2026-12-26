@@ -79,7 +79,15 @@ impl<'a> LuaLexer<'a> {
         self.lexer_config.support(symbol)
     }
 
-    fn name_to_kind(&self, name: &str) -> LuaTokenKind {
+    /// Whether the entire string can be used as a bare field name.
+    pub fn is_identifier(name: &str, config: LexerConfig) -> bool {
+        let mut chars = name.chars();
+        chars.next().is_some_and(is_name_start)
+            && chars.all(is_name_continue)
+            && Self::name_to_kind(name, config) == LuaTokenKind::TkName
+    }
+
+    fn name_to_kind(name: &str, config: LexerConfig) -> LuaTokenKind {
         match name {
             "and" => LuaTokenKind::TkAnd,
             "break" => LuaTokenKind::TkBreak,
@@ -91,7 +99,7 @@ impl<'a> LuaLexer<'a> {
             "for" => LuaTokenKind::TkFor,
             "function" => LuaTokenKind::TkFunction,
             "goto" => {
-                if self.support(LuaFeatures::Goto) {
+                if config.support(LuaFeatures::Goto) {
                     LuaTokenKind::TkGoto
                 } else {
                     LuaTokenKind::TkName
@@ -496,7 +504,7 @@ impl<'a> LuaLexer<'a> {
                 self.reader.bump();
                 self.reader.eat_while(is_name_continue);
                 let name = self.reader.current_text();
-                self.name_to_kind(name)
+                Self::name_to_kind(name, self.lexer_config)
             }
             _ => {
                 self.reader.bump();

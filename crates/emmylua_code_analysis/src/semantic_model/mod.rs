@@ -1,4 +1,5 @@
 pub(crate) mod cache;
+pub mod flags;
 pub mod flow;
 pub mod index_signature;
 pub mod infer;

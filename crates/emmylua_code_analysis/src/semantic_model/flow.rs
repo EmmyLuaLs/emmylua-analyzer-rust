@@ -53,7 +53,8 @@ use crate::semantic_model::infer::infer_call_with_bindings;
 use crate::semantic_model::infer::unify::substitute;
 use crate::semantic_model::infer::vm::{binary_type, unary_type, widen_const};
 use crate::signature::LuaSignatureId;
-use guards::{guarded_on_all_paths, literal_comparison, normalize_condition, unparenthesized};
+pub(super) use guards::unparenthesized;
+use guards::{guarded_on_all_paths, literal_comparison, normalize_condition};
 pub(super) use receiver::LocalTableFlow;
 use receiver::{member_type_after_receiver_assignment, receiver_assignment_keeps_value};
 
@@ -124,7 +125,15 @@ fn type_of_decl_read_at(
     // initialization sections from walking O(offset) CFG nodes for every read.
     if let Some(decl_start) = decl_owner_syntax_start(model, decl)
         && tree.latest_decl_assignment(decl, offset).is_none()
-        && !tree.has_flow_event_between(decl_start, offset, true)
+        && (!tree.has_flow_event_between(decl_start, offset, true)
+            || (tree.is_straight_line_prefix(offset)
+                && model.file_facts().is_some_and(|facts| {
+                    facts
+                        .decl_by_id(decl)
+                        .and_then(|info| info.owner_syntax)
+                        .and_then(|owner| facts.type_def_by_owner_syntax(owner))
+                        .is_some_and(|def| def.flags.enum_flags)
+                })))
     {
         #[cfg(test)]
         flow_metrics::record_fast_decl_hit();
@@ -874,6 +883,29 @@ pub(super) fn type_of_expr_at_node(
             if let Some(ty) = array::last_element_type(model, index_expr, offset) {
                 return Ok(apply_casts(ty));
             }
+            if let Some(field) = model.flag_field(index_expr, offset) {
+                let Some(write) = field.write else {
+                    return Ok(apply_casts(field.ty));
+                };
+                let value = if let Some(tree) = model.flow_tree()
+                    && tree.is_straight_line_prefix(offset)
+                    && let Some((_, start)) = tree.latest_member_assignment(&write, offset)
+                {
+                    trace_member(
+                        model,
+                        &field.member,
+                        Some(index_expr),
+                        &tree,
+                        skip_own_member_assign(&write, &tree, start, offset),
+                        &mut HashSet::new(),
+                        &mut PathState::default(),
+                    )?
+                    .unwrap_or_else(|| field.ty.clone())
+                } else {
+                    member_type_at(model, &field.member, offset, false, Some(index_expr))?
+                };
+                return Ok(apply_casts(assigned_flag_type(model, value, &field.ty)));
+            }
             if let Some(resolved) = model.resolve_member(index_expr)
                 && let Some(member_id) = resolved.member_id.clone().or_else(|| {
                     let prefix = index_expr.get_prefix_expr()?;
@@ -951,6 +983,16 @@ pub(super) fn type_of_expr_at_node(
                     && let LuaExpr::NameExpr(_) = &prefix
                 {
                     let prefix_ty = model.type_of_expr_at(prefix.get_syntax_id(), offset);
+                    if member_ty.as_integer_const().is_some() {
+                        let declared = match &prefix_ty {
+                            LuaType::TableConst(_) => model.member_type(&prefix_ty, &key),
+                            LuaType::Any | LuaType::Table | LuaType::Unknown => None,
+                            _ => model.declared_index_type(index_expr),
+                        };
+                        if let Some(ty) = declared {
+                            member_ty = assigned_flag_type(model, member_ty, &ty);
+                        }
+                    }
                     if matches!(
                         &prefix_ty,
                         LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)
@@ -1127,7 +1169,13 @@ pub(super) fn type_of_expr_at_node(
             {
                 return Ok(apply_casts(LuaType::Unknown));
             }
-            let result = binary_type(model, op_token.get_op(), &left_ty, &right_ty);
+            let result = binary_type(
+                model,
+                op_token.get_op(),
+                &left_ty,
+                &right_ty,
+                Some((left_expr.get_syntax_id(), right_expr.get_syntax_id())),
+            );
             apply_casts(result)
         }
         _ => apply_casts(model.type_of_expr_node(expr)),
@@ -1995,7 +2043,7 @@ fn path_write_affects(
 
 /// Expand initializer aliases without inferring types. Each captured member path
 /// must still identify the same object at this occurrence.
-fn stable_access_path(
+pub(super) fn stable_access_path(
     model: &SemanticModel,
     expr: &LuaExpr,
 ) -> Option<(SemanticId, Vec<LuaMemberKey>)> {
@@ -2246,6 +2294,25 @@ enum DeclTraceFrame {
     },
 }
 
+/// A write changes the value, but a valid integer still belongs to the declared
+/// flag enum. Leave invalid values intact so diagnostics can report their bits.
+fn assigned_flag_type(model: &SemanticModel, value: LuaType, declared: &LuaType) -> LuaType {
+    if value.as_integer_const().is_none() && !matches!(value, LuaType::Union(_)) {
+        return value;
+    }
+    let Some(flags) = model.display_flag_enum(declared) else {
+        return value;
+    };
+    let tag = |ty: LuaType| match ty.as_integer_const() {
+        Some(n) if flags.contains(n) => LuaType::FlagConst(flags.id.clone(), n),
+        _ => ty,
+    };
+    match value {
+        LuaType::Union(union) => LuaType::union(union.iter().cloned().map(tag)),
+        ty => tag(ty),
+    }
+}
+
 /// Evaluate one assignment after its predecessor type is known. Both linear
 /// frames and assignments at joins use the same coercion and reachability rules.
 fn apply_decl_assignment(
@@ -2278,6 +2345,7 @@ fn apply_decl_assignment(
         } else {
             value_ty
         };
+    let value_ty = assigned_flag_type(model, value_ty, &frame.base_before);
     let assign_result = finalize(model, value_ty, &frame.assign_path);
     // When branch-merge backtracking reaches an assignment node, the assignment may itself be in an unreachable branch
     // (e.g. `if always_false() then x = 1 end`). In that case the assignment does not participate in merging;
@@ -3129,8 +3197,10 @@ fn trace_member_uncached(
 /// Narrowing kinds.
 #[derive(Clone, Debug)]
 enum Narrowing {
-    /// Replacement: the value is exactly `ty` on this path (type guard / `== literal`).
+    /// A type guard supplies the replacement type directly.
     Replace(LuaType),
+    /// A literal equality must also be possible for the current flag mask.
+    EqualLiteral(LuaType),
     /// Removal: remove the specified component from the base type (false branch of `== literal`).
     Remove(LuaType),
     /// Truthy check: remove false and nil.
@@ -3185,6 +3255,22 @@ fn finalize(model: &SemanticModel, mut base: LuaType, path: &PathState) -> LuaTy
 /// Apply narrowing: replacement returns directly; removal removes components.
 fn apply_narrowing(model: &SemanticModel, mut ty: LuaType, narrowing: &Narrowing) -> LuaType {
     match narrowing {
+        Narrowing::EqualLiteral(literal) => {
+            let Some(flags) = model.display_flag_enum(&ty) else {
+                return literal.clone();
+            };
+            // Narrow only to a known valid value. Otherwise a bad comparison
+            // could add a non-flag literal to the type when branches rejoin.
+            if let Some(n) = literal.as_integer_const()
+                && flags.contains(n)
+            {
+                LuaType::FlagConst(flags.id.clone(), n)
+            } else if literal.is_nil() && model.type_check(literal, &ty) {
+                LuaType::Nil
+            } else {
+                ty
+            }
+        }
         Narrowing::Replace(replacement) => replacement.clone(),
         Narrowing::Remove(removed) => {
             let out = remove_type(ty.clone(), removed);
@@ -3465,6 +3551,7 @@ fn is_const_like(ty: &LuaType) -> bool {
         ty,
         LuaType::IntegerConst(_)
             | LuaType::DocIntegerConst(_)
+            | LuaType::FlagConst(..)
             | LuaType::FloatConst(_)
             | LuaType::StringConst(_)
             | LuaType::DocStringConst(_)
@@ -4244,6 +4331,7 @@ fn widen_consts_to_target(model: &SemanticModel, ty: LuaType, target: &LuaType) 
 /// After generic binding substitution, widen literal constants to their base type (`1` → `integer`).
 fn widen_const_type(ty: LuaType) -> LuaType {
     match ty {
+        LuaType::FlagConst(id, _) => LuaType::Ref(id),
         LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_) => LuaType::Integer,
         LuaType::FloatConst(_) => LuaType::Number,
         LuaType::StringConst(_) | LuaType::DocStringConst(_) => LuaType::String,
@@ -4554,7 +4642,7 @@ fn array_len_condition(
 }
 
 /// Get a local variable's initializer expression (one level only, does not follow alias chains).
-fn local_initializer_expr(
+pub(super) fn local_initializer_expr(
     model: &SemanticModel,
     name_expr: &emmylua_parser::LuaNameExpr,
 ) -> Option<(SemanticId, LuaExpr)> {
@@ -4921,7 +5009,7 @@ fn direct_narrow_member_condition(
         op != BinaryOperator::OpEq
     };
     Some(if keep_matching {
-        Narrowing::Replace(lit_ty)
+        Narrowing::EqualLiteral(lit_ty)
     } else {
         Narrowing::Remove(lit_ty)
     })
@@ -5439,7 +5527,7 @@ fn direct_narrow_condition(
                 && matches!(&right, LuaExpr::LiteralExpr(lit) if matches!(lit.get_literal(), Some(LuaLiteralToken::Nil(_))))
             {
                 return Some(if op == BinaryOperator::OpEq {
-                    Narrowing::Replace(LuaType::Nil)
+                    Narrowing::EqualLiteral(LuaType::Nil)
                 } else {
                     Narrowing::NotNil
                 });
@@ -5450,7 +5538,7 @@ fn direct_narrow_condition(
                 && matches!(&left, LuaExpr::LiteralExpr(lit) if matches!(lit.get_literal(), Some(LuaLiteralToken::Nil(_))))
             {
                 return Some(if op == BinaryOperator::OpEq {
-                    Narrowing::Replace(LuaType::Nil)
+                    Narrowing::EqualLiteral(LuaType::Nil)
                 } else {
                     Narrowing::NotNil
                 });
@@ -5462,7 +5550,7 @@ fn direct_narrow_condition(
                 && let Some(lit_ty) = literal_type(lit)
             {
                 return Some(if op == BinaryOperator::OpEq {
-                    Narrowing::Replace(lit_ty)
+                    Narrowing::EqualLiteral(lit_ty)
                 } else if op == BinaryOperator::OpNe {
                     Narrowing::Remove(lit_ty)
                 } else {
@@ -5476,7 +5564,7 @@ fn direct_narrow_condition(
                 && let Some(lit_ty) = literal_type(lit)
             {
                 return Some(if op == BinaryOperator::OpEq {
-                    Narrowing::Replace(lit_ty)
+                    Narrowing::EqualLiteral(lit_ty)
                 } else if op == BinaryOperator::OpNe {
                     Narrowing::Remove(lit_ty)
                 } else {
@@ -5517,6 +5605,9 @@ fn direct_narrow_condition(
                                     other_ty,
                                     &LuaType::Nil,
                                 )));
+                            }
+                            if other_ty.as_integer_const().is_some() {
+                                return Some(Narrowing::EqualLiteral(other_ty));
                             }
                             return Some(Narrowing::Replace(other_ty));
                         }
@@ -5680,7 +5771,7 @@ fn direct_narrow_condition_false(
                 {
                     return Some(match op {
                         BinaryOperator::OpEq => Narrowing::NotNil,
-                        BinaryOperator::OpNe => Narrowing::Replace(LuaType::Nil),
+                        BinaryOperator::OpNe => Narrowing::EqualLiteral(LuaType::Nil),
                         _ => return None,
                     });
                 }
@@ -5689,7 +5780,7 @@ fn direct_narrow_condition_false(
                 {
                     return Some(match op {
                         BinaryOperator::OpEq => Narrowing::Remove(lit_ty),
-                        BinaryOperator::OpNe => Narrowing::Replace(lit_ty),
+                        BinaryOperator::OpNe => Narrowing::EqualLiteral(lit_ty),
                         _ => return None,
                     });
                 }
@@ -5701,7 +5792,7 @@ fn direct_narrow_condition_false(
             {
                 return Some(match op {
                     BinaryOperator::OpEq => Narrowing::NotNil,
-                    BinaryOperator::OpNe => Narrowing::Replace(LuaType::Nil),
+                    BinaryOperator::OpNe => Narrowing::EqualLiteral(LuaType::Nil),
                     _ => return None,
                 });
             }
@@ -5713,7 +5804,7 @@ fn direct_narrow_condition_false(
             {
                 return Some(match op {
                     BinaryOperator::OpEq => Narrowing::Remove(lit_ty),
-                    BinaryOperator::OpNe => Narrowing::Replace(lit_ty),
+                    BinaryOperator::OpNe => Narrowing::EqualLiteral(lit_ty),
                     _ => return None,
                 });
             }
@@ -5743,6 +5834,9 @@ fn direct_narrow_condition_false(
                     };
                     if !matches!(other_ty, LuaType::Unknown) {
                         if op == BinaryOperator::OpNe {
+                            if other_ty.as_integer_const().is_some() {
+                                return Some(Narrowing::EqualLiteral(other_ty));
+                            }
                             return Some(Narrowing::Replace(other_ty));
                         }
                         // Similarly, `x == y` false cannot remove y's wide type entirely from x.
@@ -5883,7 +5977,7 @@ fn remove_truthy(ty: LuaType) -> LuaType {
 
 /// Whether `component` should be removed by `removed` (including `integer <: number`, literals <: base types).
 fn type_is_removed_by(component: &LuaType, removed: &LuaType) -> bool {
-    if component == removed {
+    if component == removed || component.same_integer_value(removed) {
         return true;
     }
     matches!(
@@ -5892,7 +5986,7 @@ fn type_is_removed_by(component: &LuaType, removed: &LuaType) -> bool {
             LuaType::Integer | LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_),
             LuaType::Number,
         ) | (
-            LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_),
+            LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_) | LuaType::FlagConst(..),
             LuaType::Integer
         ) | (
             LuaType::StringConst(_) | LuaType::DocStringConst(_),
@@ -5947,6 +6041,7 @@ fn is_singleton_value_type(ty: &LuaType) -> bool {
             | LuaType::DocStringConst(_)
             | LuaType::IntegerConst(_)
             | LuaType::DocIntegerConst(_)
+            | LuaType::FlagConst(..)
             | LuaType::BooleanConst(_)
             | LuaType::DocBooleanConst(_)
     )
@@ -6627,12 +6722,12 @@ fn narrow_intersect_types(left: LuaType, right: LuaType) -> LuaType {
             LuaType::Integer
         }
         (
-            LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_),
+            LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_) | LuaType::FlagConst(..),
             LuaType::Integer | LuaType::Number,
         )
         | (
             LuaType::Integer | LuaType::Number,
-            LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_),
+            LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_) | LuaType::FlagConst(..),
         ) => left,
         (LuaType::StringConst(_) | LuaType::DocStringConst(_), LuaType::String)
         | (LuaType::String, LuaType::StringConst(_) | LuaType::DocStringConst(_)) => left,
@@ -6659,7 +6754,11 @@ fn intersect_types(left: LuaType, right: LuaType) -> LuaType {
     };
     let common: Vec<LuaType> = left_components
         .into_iter()
-        .filter(|component| right_components.contains(component))
+        .filter(|component| {
+            right_components
+                .iter()
+                .any(|right| component == right || component.same_integer_value(right))
+        })
         .collect();
     merge_components(common)
 }

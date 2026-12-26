@@ -1,6 +1,6 @@
 //! Named type definitions (`---@class` / `@alias` / `@enum`).
 
-use emmylua_parser::LuaSyntaxId;
+use emmylua_parser::{LuaAstNode, LuaLocalStat, LuaSyntaxId};
 use rowan::TextRange;
 use smol_str::SmolStr;
 
@@ -41,6 +41,8 @@ pub struct TypeDefFlags {
     pub meta: bool,
     /// enum(key).
     pub enum_key: bool,
+    /// Integer enum whose members can be combined with bitwise operators.
+    pub enum_flags: bool,
 }
 
 /// Named type definition. Types **have scope**: identity = `(scope, full_name)`.
@@ -75,6 +77,16 @@ pub struct TypeDef {
 }
 
 impl TypeDef {
+    /// A local table inside an @meta file can define a mask without exposing
+    /// a corresponding table or members in the Lua runtime.
+    pub fn is_type_only_flags(&self) -> bool {
+        self.flags.enum_flags
+            && self.flags.meta
+            && self
+                .owner_syntax
+                .is_some_and(|owner| LuaLocalStat::can_cast(owner.get_kind()))
+    }
+
     pub fn new(
         file_id: FileId,
         workspace_id: WorkspaceId,

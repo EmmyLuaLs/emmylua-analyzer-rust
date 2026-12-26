@@ -169,7 +169,7 @@ impl<'a> TypeHumanizer<'a> {
                     }
                 }
             }
-            LuaType::Ref(id) => self.write_ref(id, w),
+            LuaType::Ref(id) | LuaType::FlagConst(id, _) => self.write_ref(id, w),
             LuaType::Def(id) => self.write_ref(id, w),
             LuaType::Array(array) => {
                 let saved = self.level;
@@ -727,7 +727,7 @@ impl<'a> TypeHumanizer<'a> {
 
 struct DepthGuardToken;
 
-fn write_escaped_string<W: Write>(s: &str, w: &mut W) -> fmt::Result {
+pub(super) fn write_escaped_string<W: Write>(s: &str, w: &mut W) -> fmt::Result {
     w.write_char('"')?;
     for ch in s.chars() {
         match ch {
@@ -736,7 +736,8 @@ fn write_escaped_string<W: Write>(s: &str, w: &mut W) -> fmt::Result {
             '\n' => w.write_str("\\n")?,
             '\r' => w.write_str("\\r")?,
             '\t' => w.write_str("\\t")?,
-            '\u{1b}' => w.write_str("\\27")?,
+            // A following digit must not extend this decimal escape.
+            '\u{1b}' => w.write_str("\\027")?,
             ch if ch.is_control() => {
                 let code = ch as u32;
                 if code <= 0xFF {
