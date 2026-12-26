@@ -2869,8 +2869,9 @@ pub(crate) fn signature_returns(
         }
     }
     // Reaching the end returns no values. Keep this row through forwarded
-    // calls; a single-value read then fills the missing result with nil.
-    if !facts.is_meta && closure_can_fall_through(db, file, &closure) {
+    // calls; a single-value read then fills the missing result with nil. Beside an unknown
+    // return it must not stand alone either: `if c then return p end` is no `()`.
+    if !has_unknown_row && !facts.is_meta && closure_can_fall_through(db, file, &closure) {
         rows.merge(TypeShell::Multi(Vec::new()));
     }
 
