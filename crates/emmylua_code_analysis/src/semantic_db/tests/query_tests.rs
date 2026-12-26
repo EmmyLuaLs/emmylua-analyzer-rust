@@ -2974,3 +2974,29 @@ local e, f = forward()
         "an unknown final return is not a missing (nil) slot"
     );
 }
+
+/// A return the shell cannot type makes the whole result unknown, also when the function may
+/// reach its end: the empty row of that path must not stand alone as `()`.
+#[test]
+fn test_unknown_return_beside_a_fall_through_is_unknown() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "fall_through.lua",
+        r#"
+local function falls(p, q)
+    if p then return "x" end
+    if q then return q end
+end
+local r = falls()
+"#,
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let r = decl_local(&facts, "r");
+    assert_eq!(
+        db.analysis().decl_type(fid, r).expect("r type"),
+        TypeShell::None
+    );
+}
