@@ -148,4 +148,23 @@ mod test {
             "#
         ));
     }
+
+    /// A literal returned beside an untyped value does not decide the condition alone, whether
+    /// or not the function may also reach its end.
+    #[test]
+    fn test_literal_return_beside_an_unknown_one_is_not_constant() {
+        let mut ws = VirtualWorkspace::new();
+        for source in [
+            "local function f(p, q) if p then return true end return q end if f() then print(1) end",
+            "local function f(p, q) if p then return false end return q end if f() then print(1) end",
+            "local function f(p, q) if p then return nil end return q end if f() then print(1) end",
+            "local function f(p, q) if p then return false end if q then return q end end if f() then print(1) end",
+            "local function f(q) if q then return q end end local function g(q) return f(q) end if g() then print(1) end",
+        ] {
+            assert!(
+                ws.has_no_diagnostic(DiagnosticCode::UnnecessaryIf, source),
+                "{source}"
+            );
+        }
+    }
 }

@@ -2189,9 +2189,19 @@ impl<'a> InferVm<'a> {
             } else {
                 LuaType::Variadic(Rc::new(VariadicType::Multi(slots)))
             };
-            if !matches!(ty, LuaType::Unknown | LuaType::Any) && !types.contains(&ty) {
-                types.push(ty);
+            if types.contains(&ty) {
+                continue;
             }
+            // A return of an unknown value is an alternative like any other: without it `return nil`
+            // beside `return p` would infer `nil`. Only a recursive call adds nothing.
+            if matches!(ty, LuaType::Unknown | LuaType::Any)
+                && exprs
+                    .iter()
+                    .any(|expr| self.calls_closure_in_progress(expr))
+            {
+                continue;
+            }
+            types.push(ty);
         }
         if self.model.file_facts().is_some_and(|facts| !facts.is_meta)
             && semantic_db::query::closure_can_fall_through(
@@ -2202,13 +2212,38 @@ impl<'a> InferVm<'a> {
         {
             types.push(LuaType::Variadic(Rc::new(VariadicType::Multi(Vec::new()))));
         }
-        if types.is_empty() {
+        if types
+            .iter()
+            .all(|ty| matches!(ty, LuaType::Unknown | LuaType::Any))
+        {
             LuaType::Unknown
         } else if types.len() == 1 {
             types.pop().expect("len checked")
         } else {
             LuaType::from_vec(types)
         }
+    }
+
+    /// Whether `expr` calls a function whose return is being inferred right now (`return n * fact(n - 1)`):
+    /// its unknown then only says "not computed yet", and the other returns decide.
+    fn calls_closure_in_progress(&self, expr: &LuaExpr) -> bool {
+        let Some(facts) = self.model.file_facts() else {
+            return false;
+        };
+        expr.descendants::<LuaCallExpr>().any(|call| {
+            let value = match call.get_prefix_expr() {
+                Some(LuaExpr::NameExpr(name)) => self
+                    .model
+                    .resolve_name(name.get_position())
+                    .and_then(|decl| facts.decl_by_id(&decl)?.value_expr_syntax),
+                Some(LuaExpr::IndexExpr(index)) => self
+                    .model
+                    .resolve_member(&index)
+                    .and_then(|member| facts.member_by_id(&member.member_id?)?.value_syntax),
+                _ => None,
+            };
+            value.is_some_and(|value| self.model.is_closure_return_in_progress(value))
+        })
     }
 
     /// `std.Unpack<T>`: expand T (table literal/array/tuple) into multiple returns.
