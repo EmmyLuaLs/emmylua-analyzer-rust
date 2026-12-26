@@ -3,7 +3,8 @@
 use super::prelude::*;
 use super::render::write_escaped_string;
 use emmylua_parser::{
-    BinaryOperator, LuaAst, LuaAstToken, LuaLexer, LuaTableExpr, LuaTokenKind, PathTrait,
+    BinaryOperator, LuaAst, LuaAstToken, LuaBinaryExpr, LuaLexer, LuaTableExpr, LuaTokenKind,
+    PathTrait,
 };
 
 mod expected;
@@ -12,6 +13,19 @@ mod value;
 
 pub(super) use runtime::FlagWrites;
 pub(super) use value::bitwise;
+
+/// Operators for which either operand can supply the flag type of the other.
+pub(crate) fn checked_operator(binary: &LuaBinaryExpr) -> Option<BinaryOperator> {
+    let op = binary.get_op_token()?.get_op();
+    match op {
+        BinaryOperator::OpBOr
+        | BinaryOperator::OpBAnd
+        | BinaryOperator::OpBXor
+        | BinaryOperator::OpEq
+        | BinaryOperator::OpNe => Some(op),
+        _ => None,
+    }
+}
 
 #[derive(Debug)]
 pub struct FlagMember {

@@ -5,6 +5,47 @@ mod test {
     use crate::{DiagnosticCode, VirtualWorkspace};
 
     #[test]
+    fn flag_values_do_not_own_the_runtime_table_fields() {
+        use crate::check::test::{check_source, count_by_code};
+        let diagnostics = check_source(
+            r#"
+            ---@enum (flags) Mode
+            local Bits = { Read = 1 }
+            ---@alias Also Mode
+            ---@param mask Mode
+            ---@param alias Also
+            local function f(mask, alias)
+                return mask.Read, alias.Read, Bits.Read
+            end
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::UndefinedField),
+            2
+        );
+    }
+
+    #[test]
+    fn flag_values_are_numeric_keys() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            r#"
+                ---@enum (flags) Mode
+                local Bits = { Read = 1, Write = 4 }
+                ---@param items string[]
+                ---@param names table<integer, string>
+                ---@param numbers table<number, string>
+                ---@param value Mode
+                local function lookup(items, names, numbers, value)
+                    local key = Bits.Read
+                    return items[Bits.Read], names[Bits.Read | Bits.Write], numbers[key], items[value]
+                end
+            "#,
+        ));
+    }
+
+    #[test]
     fn test_1() {
         let mut ws = VirtualWorkspace::new();
         assert!(ws.has_no_diagnostic(

@@ -273,6 +273,14 @@ Cannot use `...` outside a vararg function.:
   en: "Unknown doc tag: `%{name}`"
   # TODO: translate
 
+"Expected an integer mask for %{name}, got %{value}":
+  en: "Expected an integer mask for %{name}, got %{value}"
+  zh_CN: "应为 %{name} 的整数掩码，实际为 %{value}"
+  zh_HK: "應為 %{name} 的整數遮罩，實際為 %{value}"
+"Value sets bits %{bits} outside the %{name} mask %{mask}":
+  en: "Value sets bits %{bits} outside the %{name} mask %{mask}"
+  zh_CN: "值中包含超出 %{name} 掩码 %{mask} 的位 %{bits}"
+  zh_HK: "值中包含超出 %{name} 遮罩 %{mask} 的位元 %{bits}"
 "Value '%{value}' does not match any enum value. Expected one of: %{enum_values}":
   en: "Value '%{value}' does not match any enum value. Expected one of: %{enum_values}"
   zh_CN: "值 '%{value}' 与任何枚举值都不匹配。应为以下之一: %{enum_values}"

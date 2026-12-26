@@ -1,8 +1,9 @@
 //! Shared contextual types for literal diagnostics, editor hints and completions.
+use super::checked_operator;
 use crate::semantic_model::infer::overload::{CallArg, select_callable_all};
 use crate::semantic_model::prelude::*;
 use crate::semantic_model::table_constructor::{key_type, member_key, normalize_key_type};
-use emmylua_parser::{BinaryOperator, LuaAst, LuaTableExpr};
+use emmylua_parser::{LuaAst, LuaTableExpr};
 
 impl SemanticModel<'_> {
     /// Get the rich projection of a parameter type from the callee's `---@param` doc source.
@@ -140,17 +141,7 @@ impl SemanticModel<'_> {
                     .signature_by_closure(closure.get_syntax_id())?;
                 Some(self.doc_type_lua(*signature.docs.as_ref()?.returns.get(index)?))
             }
-            // The opposite operand can supply the expected flag type.
-            LuaAst::LuaBinaryExpr(binary)
-                if matches!(
-                    binary.get_op_token()?.get_op(),
-                    BinaryOperator::OpBAnd
-                        | BinaryOperator::OpBOr
-                        | BinaryOperator::OpBXor
-                        | BinaryOperator::OpEq
-                        | BinaryOperator::OpNe
-                ) =>
-            {
+            LuaAst::LuaBinaryExpr(binary) if checked_operator(&binary).is_some() => {
                 let (left, right) = binary.get_exprs()?;
                 let other = if left.get_syntax_id() == id {
                     right

@@ -17,8 +17,8 @@ use crate::DiagnosticCode;
 use crate::semantic_db::def::{
     Decl, DeclKind, ModuleExport, SemanticId, TypeDef, TypeDefKind, TypeVisibility,
 };
-use crate::semantic_model::SemanticModel;
 use crate::semantic_model::type_check::is_compatible;
+use crate::semantic_model::{SemanticModel, type_eval};
 use crate::{FileId, InFiled, LuaMemberKey, LuaType, LuaTypeDeclId};
 
 use super::{CheckContext, Checker};
@@ -149,6 +149,7 @@ fn is_invalid_prefix_type(ty: &LuaType) -> bool {
         | LuaType::Thread
         | LuaType::StringConst(_)
         | LuaType::IntegerConst(_)
+        | LuaType::FlagConst(..)
         | LuaType::FloatConst(_)
         | LuaType::BooleanConst(_)
         | LuaType::DocStringConst(_)
@@ -441,6 +442,7 @@ fn numeric_key(ty: &LuaType) -> bool {
         | LuaType::Integer
         | LuaType::IntegerConst(_)
         | LuaType::FloatConst(_)
+        | LuaType::FlagConst(..)
         | LuaType::DocIntegerConst(_) => true,
         LuaType::Union(union) => union.iter().any(numeric_key),
         LuaType::MultiLineUnion(union) => match union.to_union() {
@@ -484,7 +486,7 @@ fn numeric_key_expanded_inner(
             .base_types(&def.type_decl_id())
             .iter()
             .any(|ty| matches!(ty, LuaType::Integer | LuaType::Number)),
-        TypeDefKind::Enum => false,
+        TypeDefKind::Enum => semantic_model.flag_enum(ty).is_some(),
     }
 }
 
@@ -503,6 +505,7 @@ fn key_matches(semantic_model: &SemanticModel<'_>, key: &LuaType, table_key: &Lu
         LuaType::Integer
         | LuaType::Number
         | LuaType::IntegerConst(_)
+        | LuaType::FlagConst(..)
         | LuaType::DocIntegerConst(_) => numeric_key_expanded(semantic_model, key),
         LuaType::Union(union) => union
             .into_vec()
@@ -686,15 +689,9 @@ fn static_member_key(
             _ => None,
         },
         LuaIndexKey::Idx(idx) => Some(LuaMemberKey::Integer(*idx as i64)),
-        LuaIndexKey::Expr(expr) => match semantic_model.type_of_expr(expr.get_syntax_id()) {
-            LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
-                Some(LuaMemberKey::Name(s.as_ref().clone()))
-            }
-            LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
-                Some(LuaMemberKey::Integer(i))
-            }
-            _ => None,
-        },
+        LuaIndexKey::Expr(expr) => {
+            type_eval::member_key_from_literal(&semantic_model.type_of_expr(expr.get_syntax_id()))
+        }
     }
 }
 
