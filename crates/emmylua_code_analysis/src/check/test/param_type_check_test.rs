@@ -8,7 +8,7 @@ mod test {
     use lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString};
     use tokio_util::sync::CancellationToken;
 
-    use crate::check::test::{check_source, check_source_with_emmyrc};
+    use crate::check::test::{check_source, check_source_with_emmyrc, count_by_code};
     use crate::{DiagnosticCode, Emmyrc, LuaType, VirtualWorkspace};
 
     // 普通联合参数接受其中的具体类型, 保留返回信息并拒绝不属于联合的实参.
@@ -4733,6 +4733,30 @@ mod test {
         assert_eq!(
             &source[u32::from(range.start()) as usize..u32::from(range.end()) as usize],
             "delay"
+        );
+    }
+
+    /// A closure argument whose own parameter is typed by the callee's `T`: binding `T` to a
+    /// type that mentions `T` grew each function pair, so the solver's queue never ran dry.
+    #[test]
+    fn test_generic_bound_to_a_type_that_mentions_it_terminates() {
+        let diagnostics = check_source(
+            r#"
+            local _ = {}
+            ---@generic T : fun(...)
+            ---@param fn T
+            _.curry = function(fn)
+                return function(...) end
+            end
+            ---@generic T, V
+            ---@param fn fun(...): T
+            _.converge = _.curry(function(fn, fns, val) end)
+            "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::ParamTypeMismatch),
+            0,
+            "{diagnostics:?}"
         );
     }
 }
