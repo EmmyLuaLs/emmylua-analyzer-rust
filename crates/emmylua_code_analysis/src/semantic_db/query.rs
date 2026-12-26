@@ -3743,8 +3743,28 @@ fn member_closure_across_files(
 ) -> Option<(FileId, LuaSyntaxId)> {
     let closure_of = |file_id: FileId, member_id: &SemanticId| {
         let member_facts = db.file_facts_of(file_id)?;
-        let value_syntax = member_facts.member_by_id(member_id)?.value_syntax?;
+        let member = member_facts.member_by_id(member_id)?;
+        let value_syntax = member.value_syntax?;
         let signature = member_facts.signature_by_closure(value_syntax)?;
+        // The shell binds no call arguments, so it cannot choose between `---@overload`s.
+        let docs = signature.docs.as_ref();
+        if docs.is_some_and(|docs| !docs.overloads.is_empty()) {
+            return None;
+        }
+        // Under `---@field get fun(): string?` the body of `get` alone (`return "x"`) is too narrow.
+        if docs.is_none_or(|docs| docs.returns.is_empty() && docs.return_overload_rows.is_empty())
+            && let LuaMemberKey::Name(name) = &member.key
+            && resolve_owner_set(db, member.owner.clone())
+                .into_iter()
+                .flat_map(|owner| members_of_owner_named(db, owner, name.clone()).to_vec())
+                .any(|other| {
+                    db.file_facts_of(other.file_id)
+                        .and_then(|facts| facts.member_by_id(&other.id))
+                        .is_some_and(|other| matches!(other.source, MemberSource::DocField))
+                })
+        {
+            return None;
+        }
         // `---@version` hides the closure from other runtimes (`table.maxn` in 5.3), as
         // member selection does: its returns must not type the call either.
         let versions = signature.docs.as_ref().map(|docs| docs.versions.as_slice());

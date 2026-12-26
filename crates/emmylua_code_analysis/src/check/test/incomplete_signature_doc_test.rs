@@ -351,4 +351,42 @@ mod tests {
             assert_eq!(shell, TypeShell::None, "{call}");
         }
     }
+
+    /// A forward into another file does not type the call by the callee's main signature when it
+    /// has overloads, nor by its body when its class declares the field: it stays unknown.
+    #[test]
+    fn test_cross_file_forward_keeps_overloads_and_declared_fields() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "svc.lua",
+            r#"
+            ---@class Svc
+            ---@field get fun(k: string): string?
+            local Svc = {}
+            function Svc.get(k) return "x" end
+            ---@overload fun(a: string): string
+            ---@param a integer
+            ---@return integer
+            function Svc.id(a) return a end
+            function Svc.plain() return 1 end
+            return Svc
+            "#,
+        );
+        ws.def_file(
+            "fwd.lua",
+            r#"
+            local svc = require 'svc'
+            local F = {}
+            function F.get() return svc.get("k") end
+            function F.id() return svc.id("x") end
+            function F.plain() return svc.plain() end
+            return F
+            "#,
+        );
+        let got = ["get", "id", "plain"].map(|name| {
+            let ty = ws.expr_ty(&format!("require('fwd').{name}()"));
+            format!("{name}: {}", ws.humanize_type(ty))
+        });
+        assert_eq!(got, ["get: unknown", "id: unknown", "plain: integer"]);
+    }
 }
