@@ -103,7 +103,8 @@ pub enum LuaSyntaxKind {
     // doc Type
     TypeArray,          // baseType []
     TypeUnary,          // keyof type
-    TypeBinary,         // aType | bType, aType & bType, aType extends bType, aType in bType
+    TypeUnion,          // aType | bType | cType (flat, n-ary)
+    TypeBinary,         // aType & bType, aType extends bType, aType in bType
     TypeConditional,    // <conditionType> and <trueType> or <falseType>
     TypeFun,            // fun(<paramList>): returnType
     TypeGeneric,        // name<typeList>

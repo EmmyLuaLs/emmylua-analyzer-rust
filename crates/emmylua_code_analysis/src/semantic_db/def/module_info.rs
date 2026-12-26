@@ -34,6 +34,16 @@ pub struct ModuleInfo {
     pub export_type: Option<LuaType>,
 }
 
+/// Whether `---@version` conditions allow a declaration/module in `version_number`.
+///
+/// Multiple conditions are alternatives (`---@version 5.1, 5.2`).
+pub(crate) fn version_conds_match(
+    version_conds: &[LuaVersionCondition],
+    version_number: &LuaVersionNumber,
+) -> bool {
+    version_conds.is_empty() || version_conds.iter().any(|cond| cond.check(version_number))
+}
+
 impl ModuleInfo {
     pub fn is_visible(&self, version_number: &LuaVersionNumber) -> bool {
         !self.visible.is_hidden() && self.matches_version(version_number)
@@ -66,10 +76,6 @@ impl ModuleInfo {
     }
 
     fn matches_version(&self, version_number: &LuaVersionNumber) -> bool {
-        self.version_conds.is_empty()
-            || self
-                .version_conds
-                .iter()
-                .any(|cond| cond.check(version_number))
+        version_conds_match(&self.version_conds, version_number)
     }
 }

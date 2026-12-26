@@ -8,7 +8,7 @@ mod text;
 
 pub use kind::*;
 pub use lexer::{LexerConfig, LexerState, LuaLexer, LuaTokenData};
-pub use parser::{LuaParser, ParserConfig, SpecialFunction};
+pub use parser::{LuaParseEvent, LuaParser, ParserConfig, SpecialFunction};
 pub use parser_error::{LuaParseError, LuaParseErrorKind};
 pub use syntax::*;
 pub use text::LineIndex;

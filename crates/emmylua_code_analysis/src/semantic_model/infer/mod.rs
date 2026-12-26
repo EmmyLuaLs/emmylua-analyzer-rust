@@ -18,9 +18,14 @@
 
 pub(crate) mod callable;
 pub(crate) mod function_solver;
+pub(crate) mod guard;
 pub(crate) mod overload;
+pub(crate) mod result;
 pub(crate) mod unify;
 pub(crate) mod vm;
+
+pub use guard::{InferGuard, InferGuardKey};
+pub use result::{InferFailReason, InferResult};
 
 use std::rc::Rc;
 

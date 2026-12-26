@@ -1220,4 +1220,68 @@ mod test {
 
         assert_eq!(ws.expr_ty("narrowed"), ws.ty("boolean"));
     }
+
+    #[test]
+    fn test_return_overload_narrow_member_call() {
+        let mut ws = VirtualWorkspace::new();
+
+        ws.def(
+            r#"
+            local M = {}
+
+            ---@return_overload string
+            ---@return_overload nil, string
+            function M.read()
+                return nil, "err"
+            end
+
+            local value, err = M.read()
+            if not value then
+                a = err
+            end
+            "#,
+        );
+
+        assert_eq!(ws.expr_ty("a"), ws.ty("string"));
+    }
+
+    #[test]
+    fn test_return_overload_narrow_method_call() {
+        let mut ws = VirtualWorkspace::new();
+
+        ws.def(
+            r#"
+            local M = {}
+
+            ---@return_overload string
+            ---@return_overload nil, string
+            function M:read()
+                return nil, "err"
+            end
+
+            local value, err = M:read()
+            if not value then
+                a = err
+            end
+            "#,
+        );
+
+        assert_eq!(ws.expr_ty("a"), ws.ty("string"));
+    }
+
+    #[test]
+    fn test_return_overload_narrow_std_member_call() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+
+        ws.def(
+            r#"
+            local f, err = io.open("x")
+            if not f then
+                a = err
+            end
+            "#,
+        );
+
+        assert_eq!(ws.expr_ty("a"), ws.ty("string"));
+    }
 }
