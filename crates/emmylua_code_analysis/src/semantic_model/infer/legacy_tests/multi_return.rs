@@ -92,6 +92,25 @@ mod test {
     }
 
     #[test]
+    fn test_issue_1540_multi_return_initializer_slots() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+        local function impl()
+            return nil, "err"
+        end
+
+        first = impl()
+        first2, second2 = impl()
+        "#,
+        );
+
+        assert_eq!(ws.expr_ty("first"), ws.ty("nil"));
+        assert_eq!(ws.expr_ty("first2"), ws.ty("nil"));
+        assert_eq!(ws.expr_ty("second2"), ws.ty("string"));
+    }
+
+    #[test]
     fn test_issue_342() {
         let mut ws = VirtualWorkspace::new();
         ws.def(

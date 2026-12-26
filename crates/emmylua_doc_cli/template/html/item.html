@@ -24,6 +24,42 @@
 {% if doc.see %}<div class="see">See: {{ doc.see }}</div>{% endif %}
 {% if doc.other %}<div class="other">{{ doc.other }}</div>{% endif %}
 
+{% if doc.overloads %}
+<div class="member-detail">
+  <div class="detail-title">Overloads</div>
+  <div class="member-overloads">
+    {% for o in doc.overloads %}<div class="member-signature">{{ o | safe }}</div>{% endfor %}
+  </div>
+</div>
+{% endif %}
+{{ macros::return_variants(rows=doc.return_overloads) }}
+{% if doc.params %}
+<div class="member-detail">
+  <div class="detail-title">Parameters</div>
+  <dl class="param-list">
+    {% for p in doc.params %}
+    <div class="param-row">
+      <dt><code>{{ p.name }}</code>{% if p.type_html %}<span class="param-type">{{ p.type_html | safe }}</span>{% endif %}</dt>
+      <dd>{% if p.description %}{{ p.description }}{% endif %}</dd>
+    </div>
+    {% endfor %}
+  </dl>
+</div>
+{% endif %}
+{% if doc.returns %}
+<div class="member-detail">
+  <div class="detail-title">Returns</div>
+  <dl class="param-list">
+    {% for r in doc.returns %}
+    <div class="param-row">
+      <dt>{% if r.name %}<code>{{ r.name }}</code>{% endif %}{% if r.type_html %}<span class="param-type">{{ r.type_html | safe }}</span>{% endif %}</dt>
+      <dd>{% if r.description %}{{ r.description }}{% endif %}</dd>
+    </div>
+    {% endfor %}
+  </dl>
+</div>
+{% endif %}
+
 {% if doc.methods %}
 <section class="section" id="methods">
   <h2><a class="section-link" href="#methods">Methods</a><span class="section-count">{{ doc.methods | length }}</span>

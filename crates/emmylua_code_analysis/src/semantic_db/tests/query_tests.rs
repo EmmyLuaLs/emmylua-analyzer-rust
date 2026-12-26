@@ -14,7 +14,7 @@ use crate::def::{
 use crate::facts::FileFacts;
 use crate::flow::{FlowId, FlowNodeKind};
 use crate::semantic_db::tests::portable_test_root;
-use crate::types::{PrimitiveType, TypeCandidate, TypeShell};
+use crate::types::{LiteralShell, PrimitiveType, TypeShell};
 use crate::{
     DiagnosticCode, Emmyrc, EmmyrcWorkspaceModuleMap, FileId, LuaType, LuaTypeDeclId,
     SemanticModel, VirtualWorkspace, WorkspaceFolder, WorkspaceId, file_path_to_uri,
@@ -79,11 +79,11 @@ fn decl_local(facts: &FileFacts, name: &str) -> SemanticId {
 
 fn assert_primitive(shell: &TypeShell, p: PrimitiveType) {
     assert_eq!(
-        shell.candidates,
-        vec![TypeCandidate::Primitive(p)],
+        shell,
+        &TypeShell::Primitive(p),
         "expected {:?}, got {:?}",
         p,
-        shell.candidates
+        shell
     );
 }
 
@@ -425,11 +425,11 @@ fn test_decl_type_doc_annotation_union() {
     let a = decl_local(&facts, "a");
     let shell = db.analysis().decl_type(fid, a).expect("type");
     assert_eq!(
-        shell.candidates,
-        vec![
-            TypeCandidate::Primitive(PrimitiveType::Number),
-            TypeCandidate::Primitive(PrimitiveType::String)
-        ]
+        shell,
+        TypeShell::Union(vec![
+            TypeShell::Primitive(PrimitiveType::Number),
+            TypeShell::Primitive(PrimitiveType::String)
+        ])
     );
 }
 
@@ -447,7 +447,7 @@ fn test_decl_type_doc_annotation_named_type() {
     let facts = db.analysis().file_facts(fid).expect("facts");
     let a = decl_local(&facts, "a");
     let shell = db.analysis().decl_type(fid, a).expect("type");
-    assert_eq!(shell.candidates, vec![TypeCandidate::Named("Foo".into())]);
+    assert_eq!(shell, TypeShell::Named("Foo".into()));
 }
 
 #[test]
@@ -561,7 +561,7 @@ fn test_member_type_via_name_reference() {
 // 两种可选字段写法在直接查询声明类型时均应保留 nil, 包括未实例化的泛型.
 #[test]
 fn test_optional_field_member_type_includes_nil() {
-    let nil = TypeShell::from_primitive(PrimitiveType::Nil);
+    let nil = TypeShell::Primitive(PrimitiveType::Nil);
 
     // value? string → string | nil.
     let mut db = setup();
@@ -584,8 +584,8 @@ fn test_optional_field_member_type_includes_nil() {
         .analysis()
         .member_type(fid, member.id.clone())
         .expect("member type");
-    let mut expected = TypeShell::from_primitive(PrimitiveType::String);
-    expected.merge(&nil);
+    let mut expected = TypeShell::Primitive(PrimitiveType::String);
+    expected.merge(nil.clone());
     assert_eq!(actual, expected, "value? string");
 
     // value string? → string | nil.
@@ -609,8 +609,8 @@ fn test_optional_field_member_type_includes_nil() {
         .analysis()
         .member_type(fid, member.id.clone())
         .expect("member type");
-    let mut expected = TypeShell::from_primitive(PrimitiveType::String);
-    expected.merge(&nil);
+    let mut expected = TypeShell::Primitive(PrimitiveType::String);
+    expected.merge(nil.clone());
     assert_eq!(actual, expected, "value string?");
 
     // value? T → T | nil, 泛型未实例化时同样保留 nil.
@@ -634,8 +634,8 @@ fn test_optional_field_member_type_includes_nil() {
         .analysis()
         .member_type(fid, member.id.clone())
         .expect("member type");
-    let mut expected = TypeShell::from_generic("T");
-    expected.merge(&nil);
+    let mut expected = TypeShell::Generic("T".into());
+    expected.merge(nil.clone());
     assert_eq!(actual, expected, "value? T");
 
     // value T? → T | nil.
@@ -659,15 +659,15 @@ fn test_optional_field_member_type_includes_nil() {
         .analysis()
         .member_type(fid, member.id.clone())
         .expect("member type");
-    let mut expected = TypeShell::from_generic("T");
-    expected.merge(&nil);
+    let mut expected = TypeShell::Generic("T".into());
+    expected.merge(nil.clone());
     assert_eq!(actual, expected, "value T?");
 }
 
 // 从可选字段推导成员类型时应保留 nil, 包括泛型字段的实例化.
 #[test]
 fn test_optional_field_assignment_retains_nil_in_member_type() {
-    let nil = TypeShell::from_primitive(PrimitiveType::Nil);
+    let nil = TypeShell::Primitive(PrimitiveType::Nil);
 
     // 非泛型: 形参类型就是字段所属类型, 赋值后成员类型应为 string | nil.
     let mut db = setup();
@@ -698,8 +698,8 @@ end
         .analysis()
         .member_type(fid, member.id.clone())
         .expect("member type");
-    let mut expected = TypeShell::from_primitive(PrimitiveType::String);
-    expected.merge(&nil);
+    let mut expected = TypeShell::Primitive(PrimitiveType::String);
+    expected.merge(nil.clone());
     assert_eq!(actual, expected, "Optional");
 
     // 泛型实例化: T 绑定为 string, 成员类型仍应为 string | nil.
@@ -731,8 +731,8 @@ end
         .analysis()
         .member_type(fid, member.id.clone())
         .expect("member type");
-    let mut expected = TypeShell::from_primitive(PrimitiveType::String);
-    expected.merge(&nil);
+    let mut expected = TypeShell::Primitive(PrimitiveType::String);
+    expected.merge(nil.clone());
     assert_eq!(actual, expected, "Optional<string>");
 }
 
@@ -863,6 +863,42 @@ fn test_member_cycle_converges() {
     let _ = db.analysis().member_type(fid, b_local);
 }
 
+/// Lowering a union merges its members one by one, so a merge must not compare the members
+/// already there with each other again (N members were O(N³)).
+#[test]
+#[ntest::timeout(5000)]
+fn test_large_doc_union_lowers_fast() {
+    const MEMBERS: usize = 2000;
+    let members: Vec<String> = (0..MEMBERS).map(|i| format!("\"k{i}\"")).collect();
+    // The repeated first member is dropped.
+    let source = format!("---@type {}|\"k0\"\nlocal x", members.join("|"));
+    let mut db = setup();
+    let fid = set_test_file(&mut db, 1, "a.lua", &source);
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let x = decl_local(&facts, "x");
+    let TypeShell::Union(shells) = db.analysis().decl_type(fid, x).expect("x") else {
+        panic!("not a union");
+    };
+    assert_eq!(shells.len(), MEMBERS);
+}
+
+/// `x or y` turns the `boolean` of `x` into `true`, which may already be a member.
+#[test]
+fn test_or_keeps_union_members_distinct() {
+    let mut db = setup();
+    let source = "---@type boolean|true|string\nlocal x\nlocal y = x or 1";
+    let fid = set_test_file(&mut db, 1, "a.lua", source);
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let y = decl_local(&facts, "y");
+    let TypeShell::Union(shells) = db.analysis().decl_type(fid, y).expect("y") else {
+        panic!("not a union");
+    };
+    for (i, shell) in shells.iter().enumerate() {
+        assert!(!shells[..i].contains(shell), "repeated member: {shells:?}");
+    }
+    assert!(shells.contains(&TypeShell::Literal(LiteralShell::Boolean(true))));
+}
+
 #[test]
 fn test_expr_logic_and_comparison() {
     let mut db = setup();
@@ -880,16 +916,7 @@ fn test_expr_logic_and_comparison() {
     let c = decl_local(&facts, "c");
 
     let a_shell = db.analysis().decl_type(fid, a).expect("a");
-    assert!(
-        a_shell
-            .candidates
-            .contains(&TypeCandidate::Primitive(PrimitiveType::String))
-    );
-    assert!(
-        a_shell
-            .candidates
-            .contains(&TypeCandidate::Primitive(PrimitiveType::Boolean))
-    );
+    assert!(a_shell == TypeShell::Primitive(PrimitiveType::String));
     assert_primitive(
         &db.analysis().decl_type(fid, b).expect("b"),
         PrimitiveType::Boolean,
@@ -983,8 +1010,8 @@ fn test_doc_generic_param_binding() {
         .param_type(fid, sig.closure_syntax, 0)
         .expect("param type");
     assert_eq!(
-        shell.candidates,
-        vec![TypeCandidate::Generic(SmolStr::new("T"))],
+        shell,
+        TypeShell::Generic(SmolStr::new("T")),
         "T 应绑定为泛型参数"
     );
 }
@@ -1003,18 +1030,12 @@ fn test_doc_fun_type_structured() {
     let facts = db.analysis().file_facts(fid).expect("facts");
     let f = decl_local(&facts, "f");
     let shell = db.analysis().decl_type(fid, f).expect("f type");
-    let candidate = shell.candidates.first().expect("one candidate");
-    let TypeCandidate::Function(fun) = candidate else {
+    let candidate = shell.first_result();
+    let TypeShell::Function(fun) = candidate else {
         panic!("expected Function candidate, got {:?}", candidate);
     };
-    assert_eq!(
-        fun.params[0].candidates,
-        vec![TypeCandidate::Primitive(PrimitiveType::Number)]
-    );
-    assert_eq!(
-        fun.returns.candidates,
-        vec![TypeCandidate::Primitive(PrimitiveType::String)]
-    );
+    assert_eq!(fun.params[0], TypeShell::Primitive(PrimitiveType::Number));
+    assert_eq!(fun.returns, TypeShell::Primitive(PrimitiveType::String));
 }
 
 #[test]
@@ -1029,8 +1050,8 @@ fn test_doc_named_type_resolves_cross_file() {
     let a = decl_local(&facts, "a");
     let shell = db.analysis().decl_type(fid, a).expect("a type");
     assert_eq!(
-        shell.candidates,
-        vec![TypeCandidate::Named(SmolStr::new("Foo"))],
+        shell,
+        TypeShell::Named(SmolStr::new("Foo")),
         "Foo 解析到 TypeDef 全名"
     );
 }
@@ -1053,7 +1074,7 @@ fn test_cross_file_global_name_fallback() {
     let y = decl_local(&facts, "y");
     let y_shell = db.analysis().decl_type(fid, y).expect("y type");
     assert!(
-        matches!(y_shell.candidates.as_slice(), [TypeCandidate::Table(_)]),
+        matches!(y_shell, TypeShell::Table(_)),
         "M 的类型应为合成 Table: {:?}",
         y_shell
     );
@@ -1061,8 +1082,8 @@ fn test_cross_file_global_name_fallback() {
     let c = decl_local(&facts, "c");
     let shell = db.analysis().decl_type(fid, c).expect("c type");
     assert_eq!(
-        shell.candidates,
-        vec![TypeCandidate::Named(SmolStr::new("C"))],
+        shell,
+        TypeShell::Named(SmolStr::new("C")),
         "纯类型名回退到 Named"
     );
 }
@@ -1079,12 +1100,8 @@ fn test_require_module_resolution() {
     let m = decl_local(&facts, "m");
     let m_shell = db.analysis().decl_type(fid, m).expect("m type");
     assert!(
-        m_shell.candidates.iter().any(
-            |candidate| matches!(candidate, TypeCandidate::Table(table) if table.file_id == 2)
-        ) && m_shell
-            .candidates
-            .iter()
-            .any(|candidate| matches!(candidate, TypeCandidate::Named(name) if name == "M")),
+        m_shell.any(|candidate| matches!(candidate, TypeShell::Table(table) if table.file_id == 2))
+            && m_shell.any(|candidate| matches!(candidate, TypeShell::Named(name) if name == "M")),
         "require 返回模块导出的表 + 名字身份: {:?}",
         m_shell
     );
@@ -1342,7 +1359,7 @@ fn test_anonymous_table_module_member() {
     let m = decl_local(&facts, "m");
     let m_shell = db.analysis().decl_type(fid, m).expect("m type");
     assert!(
-        matches!(m_shell.candidates.as_slice(), [TypeCandidate::Table(_)]),
+        matches!(m_shell, TypeShell::Table(_)),
         "模块导出匿名表 → Table(合成): {:?}",
         m_shell
     );
@@ -1368,12 +1385,8 @@ fn test_anonymous_table_function_return_member() {
     let r = decl_local(&facts, "r");
     assert!(
         matches!(
-            db.analysis()
-                .decl_type(fid, r)
-                .expect("r type")
-                .candidates
-                .as_slice(),
-            [TypeCandidate::Table(_)]
+            db.analysis().decl_type(fid, r).expect("r type"),
+            TypeShell::Table(_)
         ),
         "函数返回匿名表 → Table(合成)"
     );
@@ -2141,6 +2154,32 @@ fn test_signature_doc_return_overload_unnamed() {
 }
 
 #[test]
+fn test_signature_doc_return_overload_named() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "a.lua",
+        "---@return_overload file\n---@return_overload nil, string err, integer errcode\nfunction open(path)\nend",
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let sig = facts.signatures.first().expect("signature");
+    let docs = sig.docs.as_ref().expect("doc");
+    assert_eq!(docs.return_overload_rows, vec![1, 3]);
+    assert_eq!(docs.return_overloads.len(), 4);
+    assert_eq!(docs.return_overloads[0].0, None);
+    assert_eq!(docs.return_overloads[1].0, None);
+    assert_eq!(
+        docs.return_overloads[2].0.as_deref(),
+        Some("err"),
+        "named overload return"
+    );
+    assert_eq!(docs.return_overloads[3].0.as_deref(), Some("errcode"));
+    assert!(docs.returns.is_empty());
+}
+
+#[test]
 fn test_class_field_inheritance() {
     let mut db = setup();
     let fid = set_test_file(
@@ -2192,12 +2231,8 @@ fn test_module_export_decl() {
     // Module export type = declaration identity table + name identity (both owner paths reachable).
     let shell = db.analysis().module_export_type(fid).expect("export type");
     assert!(
-        shell.candidates.iter().any(
-            |candidate| matches!(candidate, TypeCandidate::Table(table) if table.file_id == 1)
-        ) && shell
-            .candidates
-            .iter()
-            .any(|candidate| matches!(candidate, TypeCandidate::Named(name) if name == "M")),
+        shell.any(|candidate| matches!(candidate, TypeShell::Table(table) if table.file_id == 1))
+            && shell.any(|candidate| matches!(candidate, TypeShell::Named(name) if name == "M")),
         "expected exported table + name identity, got {:?}",
         shell
     );
@@ -2215,8 +2250,8 @@ fn test_module_export_nested_class_decl_uses_named_type() {
 
     let shell = db.analysis().module_export_type(fid).expect("export type");
     assert_eq!(
-        shell.candidates,
-        vec![TypeCandidate::Named("LinkedTableA.API".into())],
+        shell,
+        TypeShell::Named("LinkedTableA.API".into()),
         "nested class module exports should use the declared named type: {:?}",
         shell
     );
@@ -2232,7 +2267,7 @@ fn test_module_export_expr_and_none() {
     ));
     let shell = db.analysis().module_export_type(fid).expect("export type");
     assert!(
-        matches!(shell.candidates.as_slice(), [TypeCandidate::Table(_)]),
+        matches!(shell, TypeShell::Table(_)),
         "匿名表导出 → Table(合成 owner): {:?}",
         shell
     );
@@ -2839,4 +2874,103 @@ local result = M.value
     expected.push((file, usage.key_range));
     assert_eq!(expected.len(), 2);
     assert_eq!(ws.analysis.db.member_reference_ranges(&member), expected);
+}
+
+/// `resolve_member_id` reads the by-name bucket for a name key on the claim that it is the full
+/// member list filtered by that name, in the same order. Pinned here for a module owner (whose
+/// canonical bucket `merge_canonical_members` merges in), with repeated names, an `@field`
+/// beside a runtime member of one name, and a member another file adds through `require`.
+#[test]
+fn test_named_members_are_the_full_list_filtered_by_name() {
+    use crate::semantic_db::query;
+
+    let mut db = setup();
+    db.add_main_workspace(portable_test_root());
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "m.lua",
+        "---@class C\n---@field x integer\nlocal C = {}\nfunction C:f() end\nfunction C:f(a) end\nC.x = 1\nC[1] = true\nreturn C\n",
+    );
+    set_test_file(
+        &mut db,
+        2,
+        "n.lua",
+        "local C = require('m')\nfunction C:g() end\nfunction C:f(b) end\n",
+    );
+    let owner = db
+        .file_facts_of(fid)
+        .and_then(|facts| facts.decl_named("C"))
+        .map(|decl| decl.id.clone())
+        .expect("local C");
+    let all = query::members_of_owner(&db, owner.clone());
+    assert!(
+        all.iter().any(|member| member.file_id == FileId::new(2)),
+        "n.lua's members reach the owner through the canonical module bucket: {all:?}"
+    );
+    for name in ["f", "g", "x"] {
+        let filtered: Vec<_> = all
+            .iter()
+            .filter(|member| member.name == name)
+            .map(|member| (member.file_id, member.id.clone()))
+            .collect();
+        let named: Vec<_> = query::members_of_owner_named(&db, owner.clone(), SmolStr::new(name))
+            .iter()
+            .map(|member| (member.file_id, member.id.clone()))
+            .collect();
+        assert_eq!(named, filtered, "members named {name}");
+    }
+    let f = query::members_of_owner_named(&db, owner.clone(), SmolStr::new("f"));
+    assert!(
+        f.len() >= 2,
+        "repeated `f` declarations are all listed: {f:?}"
+    );
+}
+
+#[test]
+fn test_decl_type_missing_and_unknown_multi_return_slots() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "multi_return_slots.lua",
+        r#"
+local a, b = 1
+
+---@return string
+local function single()
+    return "ok"
+end
+local c, d = single()
+
+local function forward(x)
+    return 1, x
+end
+local e, f = forward()
+"#,
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let b = decl_local(&facts, "b");
+    let d = decl_local(&facts, "d");
+    let e = decl_local(&facts, "e");
+    let f = decl_local(&facts, "f");
+
+    assert_primitive(
+        &db.analysis().decl_type(fid, b).expect("b type"),
+        PrimitiveType::Nil,
+    );
+    assert_primitive(
+        &db.analysis().decl_type(fid, d).expect("d type"),
+        PrimitiveType::Nil,
+    );
+    assert_primitive(
+        &db.analysis().decl_type(fid, e).expect("e type"),
+        PrimitiveType::Integer,
+    );
+    assert_eq!(
+        db.analysis().decl_type(fid, f).expect("f type"),
+        TypeShell::None,
+        "an unknown final return is not a missing (nil) slot"
+    );
 }

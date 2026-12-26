@@ -19,9 +19,12 @@ use crate::{
     Emmyrc, FileId, GenericTpl, GenericTplId, InFiled, LuaInstanceType, LuaType, LuaTypeDeclId,
 };
 
+use super::InferFailReason;
+use super::InferGuard;
 use super::unify::{TplBindings, substitute, unify_bindings};
 use super::vm::{closure_param_vm, infer_expr_vm};
 use crate::semantic_model::infer::infer_expr;
+use crate::semantic_model::member::member_info_impl;
 
 struct TestModel {
     db: SemanticDatabase,
@@ -1387,6 +1390,52 @@ fn test_setmetatable_passthrough() {
     );
     let v = decl_of(&model, "v");
     assert_eq!(model.type_of_decl(&v), Some(LuaType::IntegerConst(1)));
+}
+
+/// A table used as its own metatable must not recurse forever during member lookup.
+#[test]
+fn test_self_referential_metatable_member_lookup_terminates() {
+    let env = model_of("local mt = {}\nsetmetatable(mt, mt)\nlocal v = mt.missing");
+    let model = env.model();
+    let mt = decl_of(&model, "mt");
+    let ty = model.type_of_decl(&mt).expect("mt type");
+    let key = LuaMemberKey::Name("missing".into());
+    assert!(
+        model.member_info(&ty, &key).is_none(),
+        "self-referential metatable must not supply members"
+    );
+}
+
+/// A mutual metatable cycle must also terminate during member lookup.
+#[test]
+fn test_mutual_metatable_cycle_member_lookup_terminates() {
+    let env = model_of(
+        "local a = {}\nlocal b = {}\nsetmetatable(a, b)\nsetmetatable(b, a)\nlocal v = a.missing",
+    );
+    let model = env.model();
+    let a = decl_of(&model, "a");
+    let ty = model.type_of_decl(&a).expect("a type");
+    let key = LuaMemberKey::Name("missing".into());
+    assert!(
+        model.member_info(&ty, &key).is_none(),
+        "cyclic metatables must not supply members"
+    );
+}
+
+/// The metatable cycle is reported as `InferFailReason::Recursive`, and the guard
+/// is unwound before the error escapes.
+#[test]
+fn test_metatable_cycle_reports_recursive_inference() {
+    let env = model_of("local mt = {}\nsetmetatable(mt, mt)");
+    let model = env.model();
+    let mt = decl_of(&model, "mt");
+    let ty = model.type_of_decl(&mt).expect("mt type");
+    let key = LuaMemberKey::Name("missing".into());
+    let mut guard = InferGuard::new();
+    let err = member_info_impl(&model, &ty, &key, &mut guard)
+        .expect_err("self-referential metatable must report recursion");
+    assert_eq!(err, InferFailReason::Recursive);
+    assert_eq!(guard.depth(), 0);
 }
 
 /// require variable passing: the variable is a string constant -> module name resolution.

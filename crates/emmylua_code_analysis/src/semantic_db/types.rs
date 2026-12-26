@@ -104,7 +104,8 @@ pub struct GenericInstanceRef {
 
 /// Type candidates. Bounded: primitives / name strings / generic names / synthetic table ids / generic instances (sets appearing in the program).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum TypeCandidate {
+pub enum TypeShell {
+    None,
     Primitive(PrimitiveType),
     Named(SmolStr),
     /// Generic parameter reference (`T` bound to GenericParam; represented by name before instantiation).
@@ -125,6 +126,7 @@ pub enum TypeCandidate {
     Repeat(Arc<TypeShell>),
     /// Tuple: `[number, string]` → per-slot types.
     Tuple(Vec<TypeShell>),
+    Union(Vec<TypeShell>),
     Function(Arc<FunctionShell>),
     /// String template type (`` `T` `` / `` `prefix.T` ``): string arguments replace placeholder names.
     StrTpl(Arc<StrTplRef>),
@@ -132,51 +134,33 @@ pub enum TypeCandidate {
     Literal(LiteralShell),
     /// `---@module "name"` annotation: module reference (points directly to the target file).
     ModuleRef(FileId),
-    #[allow(unused)]
-    Recursive,
-}
-
-/// Sorted, deduplicated candidate set — the carrier for fixed-point convergence.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TypeShell {
-    pub candidates: Vec<TypeCandidate>,
 }
 
 impl TypeShell {
-    /// Unknown = empty set (union identity element; never pollutes results).
-    pub fn unknown() -> Self {
-        Self {
-            candidates: Vec::new(),
-        }
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, TypeShell::None)
     }
 
-    #[allow(unused)]
-    pub fn recursive() -> Self {
-        Self {
-            candidates: vec![TypeCandidate::Recursive],
+    /// Union merge: flatten nested unions, remove `None`, deduplicate, and
+    /// collapse one/zero-member unions. This is the canonicalizing constructor
+    /// for `TypeShell::Union`.
+    pub fn merge(&mut self, shell: TypeShell) {
+        if shell.is_unknown() {
+            return;
+        } else if self.is_unknown() {
+            *self = shell;
+            return;
         }
+
+        // A union's members are already flat and distinct: only the new ones need checking.
+        let mut members = match std::mem::replace(self, TypeShell::None) {
+            TypeShell::Union(members) => members,
+            other => vec![other],
+        };
+        collect_union_members(shell, &mut members);
+        *self = type_shell_from_union_members(members);
     }
 
-    pub fn from_primitive(p: PrimitiveType) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::Primitive(p)],
-        }
-    }
-
-    pub fn from_name(name: &str) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::Named(SmolStr::new(name))],
-        }
-    }
-
-    /// Generic parameter reference candidate.
-    pub fn from_generic(name: &str) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::Generic(SmolStr::new(name))],
-        }
-    }
-
-    /// Structured function type candidate.
     pub fn from_function(
         params: Vec<TypeShell>,
         param_names: Vec<SmolStr>,
@@ -187,138 +171,234 @@ impl TypeShell {
         is_colon_define: bool,
         is_variadic: bool,
     ) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::Function(Arc::new(FunctionShell {
-                params,
-                param_names,
-                returns,
-                returns_multi,
-                generic_params,
-                async_state,
-                is_colon_define,
-                is_variadic,
-            }))],
+        Self::Function(Arc::new(FunctionShell {
+            params,
+            param_names,
+            returns,
+            returns_multi,
+            generic_params,
+            async_state,
+            is_colon_define,
+            is_variadic,
+        }))
+    }
+
+    /// First value produced by this shell in a single-value context.
+    ///
+    /// `Multi` rows contribute their first slot; a union of rows contributes the
+    /// union of each row's first slot. `Repeat` values and non-row shells are
+    /// returned unchanged (matching the pre-tree candidate-set behavior). A
+    /// finite row with no slots yields `nil`.
+    pub fn first_result(self) -> TypeShell {
+        match self {
+            TypeShell::None => TypeShell::None,
+            TypeShell::Multi(slots) => slots
+                .into_iter()
+                .next()
+                .map(TypeShell::first_result)
+                .unwrap_or(TypeShell::Primitive(PrimitiveType::Nil)),
+            TypeShell::Union(members) => {
+                let mut result = TypeShell::None;
+                for member in members {
+                    result.merge(member.first_result());
+                }
+                result
+            }
+            TypeShell::Variadic(base) => match unwrap_shell_arc(base) {
+                TypeShell::Tuple(types) => types.into_iter().next().unwrap_or(TypeShell::None),
+                other => other,
+            },
+            TypeShell::Repeat(base) => unwrap_shell_arc(base),
+            other => other,
         }
     }
 
-    /// Anonymous table literal candidate (synthetic owner).
-    pub fn from_table(table_id: TableId) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::Table(table_id)],
+    /// Value produced by this shell at result slot `index` in a multi-assignment
+    /// context. Missing slots in a finite result row are `nil`; unions keep each
+    /// alternative's slot. `TypeShell::None` stays unknown at slot 0 instead of
+    /// being reported as a missing (`nil`) value.
+    pub fn result_slot(self, index: usize) -> Option<TypeShell> {
+        match self {
+            TypeShell::None => (index == 0).then_some(TypeShell::None),
+            TypeShell::Multi(slots) => {
+                let last_idx = slots.len().checked_sub(1)?;
+                if index < last_idx {
+                    return slots.into_iter().nth(index).map(TypeShell::first_result);
+                }
+                let last = slots.into_iter().nth(last_idx)?;
+                let offset = index - last_idx;
+                let expands = matches!(last, TypeShell::Variadic(_) | TypeShell::Repeat(_));
+                match last.result_slot(offset) {
+                    Some(slot) => Some(slot),
+                    None if !expands => Some(TypeShell::Primitive(PrimitiveType::Nil)),
+                    None => None,
+                }
+            }
+            TypeShell::Union(members) => {
+                let slots: Vec<_> = members
+                    .into_iter()
+                    .map(|member| member.result_slot(index))
+                    .collect();
+                if !slots.iter().any(Option::is_some) {
+                    return None;
+                }
+                let mut result = TypeShell::None;
+                for slot in slots {
+                    result.merge(slot.unwrap_or(TypeShell::Primitive(PrimitiveType::Nil)));
+                }
+                Some(result)
+            }
+            TypeShell::Variadic(base) => match unwrap_shell_arc(base) {
+                TypeShell::Tuple(types) => types
+                    .into_iter()
+                    .nth(index)
+                    .map(TypeShell::first_result)
+                    .or(Some(TypeShell::Primitive(PrimitiveType::Nil))),
+                other => Some(other.first_result()),
+            },
+            TypeShell::Repeat(base) => Some(unwrap_shell_arc(base).first_result()),
+            other if index == 0 => Some(other),
+            _ => Some(TypeShell::Primitive(PrimitiveType::Nil)),
         }
     }
 
-    /// Generic instantiation candidate: `Box<number>`.
-    pub fn from_generic_instance(name: &str, args: Vec<TypeShell>) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::GenericInstance(Arc::new(
-                GenericInstanceRef {
-                    name: SmolStr::new(name),
-                    args,
-                },
-            ))],
-        }
-    }
-
-    /// Array candidate: `T[]`.
-    pub fn from_array(base: TypeShell) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::Array(Arc::new(base))],
-        }
-    }
-
-    /// Variadic candidate: `T...`.
-    pub fn from_variadic(base: TypeShell) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::Variadic(Arc::new(base))],
-        }
-    }
-
-    pub fn from_repeat(base: TypeShell) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::Repeat(Arc::new(base))],
-        }
-    }
-
-    /// Reduce repeated result types to one value; ordinary value types stay unchanged.
-    pub(crate) fn first_result(&self) -> Self {
-        let mut out = Self::unknown();
-        for candidate in &self.candidates {
-            match candidate {
-                TypeCandidate::Variadic(base) => {
-                    for candidate in &base.candidates {
-                        if let TypeCandidate::Tuple(types) = candidate {
-                            if let Some(first) = types.first() {
-                                out.merge(first);
-                            }
-                        } else {
-                            out.merge(&Self {
-                                candidates: vec![candidate.clone()],
-                            });
-                        }
+    pub fn union_retain_mut<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&mut TypeShell) -> bool,
+    {
+        let current = std::mem::replace(self, TypeShell::None);
+        *self = match current {
+            TypeShell::Union(members) => {
+                // `f` can turn a member into one that is already there.
+                let mut kept = Vec::with_capacity(members.len());
+                for mut member in members {
+                    if f(&mut member) {
+                        collect_union_members(member, &mut kept);
                     }
                 }
-                TypeCandidate::Repeat(base) => out.merge(base),
-                TypeCandidate::Multi(slots) => {
-                    if let Some(first) = slots.first() {
-                        out.merge(&first.first_result());
-                    } else {
-                        out.merge(&Self::from_primitive(PrimitiveType::Nil));
-                    }
-                }
-                _ => out.merge(&Self {
-                    candidates: vec![candidate.clone()],
-                }),
+                type_shell_from_union_members(kept)
+            }
+            other => other,
+        };
+    }
+
+    pub fn any<F>(&self, mut f: F) -> bool
+    where
+        F: FnMut(&TypeShell) -> bool,
+    {
+        if let TypeShell::Union(u) = self {
+            u.iter().any(&mut f)
+        } else {
+            f(self)
+        }
+    }
+}
+
+fn unwrap_shell_arc(shell: Arc<TypeShell>) -> TypeShell {
+    Arc::try_unwrap(shell).unwrap_or_else(|arc| (*arc).clone())
+}
+
+fn collect_union_members(shell: TypeShell, members: &mut Vec<TypeShell>) {
+    match shell {
+        TypeShell::None => {}
+        TypeShell::Union(nested) => {
+            for member in nested {
+                collect_union_members(member, members);
             }
         }
-        out
-    }
-
-    /// Tuple candidate: `[number, string]`.
-    pub fn from_tuple(types: Vec<TypeShell>) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::Tuple(types)],
-        }
-    }
-
-    /// Literal constant candidate.
-    pub fn from_literal(literal: LiteralShell) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::Literal(literal)],
-        }
-    }
-
-    /// Module reference candidate (`---@module "name"`).
-    pub fn from_module_ref(file_id: FileId) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::ModuleRef(file_id)],
-        }
-    }
-
-    /// String template candidate: `` `T` `` (string arguments replace placeholder names).
-    pub fn from_str_tpl(prefix: &str, name: &str, tpl_index: Option<u32>, suffix: &str) -> Self {
-        Self {
-            candidates: vec![TypeCandidate::StrTpl(Arc::new(StrTplRef {
-                prefix: SmolStr::new(prefix),
-                name: SmolStr::new(name),
-                tpl_index,
-                suffix: SmolStr::new(suffix),
-            }))],
-        }
-    }
-
-    pub fn is_unknown(&self) -> bool {
-        self.candidates.is_empty()
-    }
-
-    /// Union (sorted and deduplicated; monotone, so convergence is guaranteed).
-    pub fn merge(&mut self, other: &TypeShell) {
-        for candidate in &other.candidates {
-            if !self.candidates.contains(candidate) {
-                self.candidates.push(candidate.clone());
+        other => {
+            if !members.contains(&other) {
+                members.push(other);
             }
         }
-        self.candidates.sort();
-        self.candidates.dedup();
+    }
+}
+
+fn type_shell_from_union_members(mut members: Vec<TypeShell>) -> TypeShell {
+    match members.len() {
+        0 => TypeShell::None,
+        1 => members.pop().expect("len checked"),
+        _ => TypeShell::Union(members),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn nil() -> TypeShell {
+        TypeShell::Primitive(PrimitiveType::Nil)
+    }
+
+    fn int() -> TypeShell {
+        TypeShell::Primitive(PrimitiveType::Integer)
+    }
+
+    fn string() -> TypeShell {
+        TypeShell::Primitive(PrimitiveType::String)
+    }
+
+    #[test]
+    fn result_slot_scalar_missing_slot_is_nil() {
+        assert_eq!(int().result_slot(0), Some(int()));
+        assert_eq!(int().result_slot(1), Some(nil()));
+        assert_eq!(int().result_slot(5), Some(nil()));
+    }
+
+    #[test]
+    fn result_slot_unknown_shell_keeps_unknown_at_first_slot() {
+        assert_eq!(TypeShell::None.result_slot(0), Some(TypeShell::None));
+        assert_eq!(TypeShell::None.result_slot(1), None);
+    }
+
+    #[test]
+    fn result_slot_finite_multi_pads_missing_slots_with_nil() {
+        let row = TypeShell::Multi(vec![int(), string()]);
+        assert_eq!(row.clone().result_slot(0), Some(int()));
+        assert_eq!(row.clone().result_slot(1), Some(string()));
+        assert_eq!(row.result_slot(2), Some(nil()));
+    }
+
+    #[test]
+    fn result_slot_multi_with_unknown_last_slot_keeps_it_unknown() {
+        let row = TypeShell::Multi(vec![int(), TypeShell::None]);
+        assert_eq!(row.clone().result_slot(0), Some(int()));
+        assert_eq!(row.clone().result_slot(1), Some(TypeShell::None));
+        assert_eq!(row.result_slot(2), Some(nil()));
+    }
+
+    #[test]
+    fn result_slot_union_keeps_alternatives_and_missing_slots() {
+        let row = TypeShell::Union(vec![int(), TypeShell::Multi(vec![int(), string()])]);
+        assert_eq!(row.clone().result_slot(0), Some(int()));
+        let mut expected_second = TypeShell::None;
+        expected_second.merge(nil());
+        expected_second.merge(string());
+        assert_eq!(row.clone().result_slot(1), Some(expected_second));
+        assert_eq!(row.result_slot(2), Some(nil()));
+
+        let scalar_union = TypeShell::Union(vec![int(), string()]);
+        assert_eq!(scalar_union.result_slot(1), Some(nil()));
+    }
+
+    #[test]
+    fn result_slot_variadic_and_repeat_tails() {
+        let repeated_row = TypeShell::Multi(vec![
+            TypeShell::Primitive(PrimitiveType::Boolean),
+            TypeShell::Repeat(Arc::new(int())),
+        ]);
+        assert_eq!(repeated_row.clone().result_slot(1), Some(int()));
+        assert_eq!(repeated_row.result_slot(5), Some(int()));
+
+        let variadic = TypeShell::Variadic(Arc::new(int()));
+        assert_eq!(variadic.clone().result_slot(0), Some(int()));
+        assert_eq!(variadic.result_slot(4), Some(int()));
+
+        let tuple_variadic = TypeShell::Variadic(Arc::new(TypeShell::Tuple(vec![int(), string()])));
+        assert_eq!(tuple_variadic.clone().result_slot(0), Some(int()));
+        assert_eq!(tuple_variadic.clone().result_slot(1), Some(string()));
+        assert_eq!(tuple_variadic.result_slot(2), Some(nil()));
     }
 }

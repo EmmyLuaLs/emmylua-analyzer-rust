@@ -178,4 +178,48 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[gtest]
+    fn test_field_signature_in_completion_documentation() -> Result<()> {
+        use crate::context::ClientId;
+        use crate::handlers::completion::{completion, completion_resolve};
+        use lsp_types::{CompletionResponse, CompletionTriggerKind, Documentation, Position};
+        use tokio_util::sync::CancellationToken;
+
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def("---@class Foo\n---对象说明。\n---@field ready fun(self: Foo): boolean");
+        let file = ws.def("---@type Foo\nlocal o = {}\no.");
+        let response = completion(
+            &ws.analysis,
+            file,
+            Position::new(2, 2),
+            CompletionTriggerKind::INVOKED,
+            CancellationToken::new(),
+        )
+        .or_fail()?;
+        let items = match response {
+            CompletionResponse::Array(items) => items,
+            CompletionResponse::List(list) => list.items,
+        };
+        let item = items
+            .into_iter()
+            .find(|item| item.label == "ready")
+            .or_fail()?;
+        let signature = "(method) Foo:ready() -> boolean";
+        for (client, expected) in [
+            (ClientId::VSCode, "\n对象说明。"),
+            (
+                ClientId::Other,
+                "\n```lua\n(method) Foo:ready() -> boolean\n```\n\n对象说明。",
+            ),
+        ] {
+            let resolved = completion_resolve(&ws.analysis, item.clone(), client);
+            verify_eq!(resolved.detail.as_deref(), Some(signature))?;
+            let Some(Documentation::MarkupContent(doc)) = resolved.documentation else {
+                return fail!("missing completion documentation");
+            };
+            verify_eq!(doc.value, expected)?;
+        }
+        Ok(())
+    }
 }
