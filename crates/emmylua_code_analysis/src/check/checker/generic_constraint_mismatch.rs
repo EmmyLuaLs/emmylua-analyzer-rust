@@ -578,8 +578,7 @@ fn nil_binding_from_missing_member(
         let Some(param_ty) = param_ty else {
             continue;
         };
-        if param_ty
-            .any_type(|ty| matches!(ty, LuaType::TplRef(tpl) if tpl.get_tpl_id() == *tpl_id))
+        if param_ty.any_type(|ty| matches!(ty, LuaType::TplRef(tpl) if tpl.get_tpl_id() == *tpl_id))
         {
             matched = true;
             if !is_missing_member_nil_arg(semantic_model, arg) {
@@ -663,9 +662,9 @@ fn is_missing_member_nil_arg(semantic_model: &SemanticModel<'_>, expr: &LuaExpr)
                         return false;
                     };
                     let (vars, _) = assign.get_var_and_expr_list();
-                    vars.iter().any(|var| {
-                        matches!(var, LuaVarExpr::NameExpr(name) if name.syntax() == &node)
-                    })
+                    vars.iter().any(
+                        |var| matches!(var, LuaVarExpr::NameExpr(name) if name.syntax() == &node),
+                    )
                 });
                 if has_direct_writes {
                     return false;
