@@ -110,6 +110,8 @@ pub struct SignatureDoc {
     pub generic_params: Vec<DocGenericParam>,
     /// `---@deprecated`.
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]`.
+    pub deprecated_message: Option<SmolStr>,
     /// `---@async`.
     pub is_async: bool,
     /// `---@nodiscard [message]` (return value must not be discarded).
@@ -132,6 +134,7 @@ impl SignatureDoc {
             && self.overloads.is_empty()
             && self.generic_params.is_empty()
             && !self.deprecated
+            && self.deprecated_message.is_none()
             && !self.is_async
             && self.nodiscard.is_none()
             && self.versions.is_empty()
