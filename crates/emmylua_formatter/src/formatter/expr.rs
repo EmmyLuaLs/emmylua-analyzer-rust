@@ -2397,49 +2397,15 @@ fn format_short_function_expr(
 
     if has_do_block {
         docs.push(ir::syntax_token(LuaTokenKind::TkDo));
-        let mut has_body_content = false;
-        if let Some(ref block) = block {
-            let mut body: Vec<DocIR> = Vec::new();
-            let mut has_content = false;
-            for element in block.syntax().children_with_tokens() {
-                match element {
-                    rowan::NodeOrToken::Token(token) => {
-                        let kind = token.kind().to_token();
-                        if kind == LuaTokenKind::TkEndOfLine || kind == LuaTokenKind::TkWhitespace {
-                            continue;
-                        }
-                        if has_content {
-                            body.push(ir::hard_line());
-                        }
-                        body.push(ir::source_token(token));
-                        has_content = true;
-                    }
-                    rowan::NodeOrToken::Node(node) => {
-                        if let Some(stat) = LuaStat::cast(node.clone()) {
-                            if has_content {
-                                body.push(ir::hard_line());
-                            }
-                            format_statement_tokens(ctx, plan, &stat, &mut body);
-                            has_content = true;
-                        } else if let Some(comment) = LuaComment::cast(node.clone()) {
-                            if has_content {
-                                body.push(ir::hard_line());
-                            }
-                            body.push(ir::source_node_trimmed(comment.syntax().clone()));
-                            has_content = true;
-                        }
-                    }
-                }
-            }
-            if has_content {
-                body.insert(0, ir::hard_line());
-                docs.push(ir::indent(body));
-                docs.push(ir::hard_line());
-                has_body_content = true;
-            }
-        }
-        if !has_body_content {
+        let body =
+            block_docs_from_rendered_body(render::render_closure_block_body(ctx, expr, plan));
+        if body.is_empty() {
             docs.push(ir::space());
+        } else {
+            let mut block_docs = vec![ir::hard_line()];
+            block_docs.extend(body);
+            docs.push(ir::indent(block_docs));
+            docs.push(ir::hard_line());
         }
         docs.push(ir::syntax_token(LuaTokenKind::TkEnd));
         return docs;
@@ -3823,47 +3789,4 @@ fn has_inline_non_trivia_after(node: &LuaSyntaxNode) -> bool {
         }
     }
     false
-}
-
-fn format_statement_tokens(
-    ctx: &FormatContext,
-    plan: &FormatPlan,
-    stat: &LuaStat,
-    body: &mut Vec<DocIR>,
-) {
-    format_node_tokens(ctx, plan, stat.syntax(), body);
-}
-
-fn format_node_tokens(
-    ctx: &FormatContext,
-    plan: &FormatPlan,
-    node: &LuaSyntaxNode,
-    body: &mut Vec<DocIR>,
-) {
-    for element in node.children_with_tokens() {
-        match element {
-            rowan::NodeOrToken::Token(token) => {
-                let kind = token.kind().to_token();
-                if kind == LuaTokenKind::TkEndOfLine {
-                    continue;
-                }
-                if kind == LuaTokenKind::TkWhitespace {
-                    if !body.is_empty()
-                        && !matches!(body.last(), Some(DocIR::HardLine | DocIR::Space))
-                    {
-                        body.push(ir::space());
-                    }
-                    continue;
-                }
-                body.push(ir::source_token(token));
-            }
-            rowan::NodeOrToken::Node(node) => {
-                if let Some(expr) = LuaExpr::cast(node.clone()) {
-                    body.extend(format_expr(ctx, plan, &expr));
-                } else {
-                    format_node_tokens(ctx, plan, &node, body);
-                }
-            }
-        }
-    }
 }
