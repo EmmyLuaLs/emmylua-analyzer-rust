@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **emmylua_doc_cli**: Render Markdown tables in HTML documentation descriptions.
 - **emmylua_doc_cli**: Sort HTML member lists and type index groups alphabetically.
 - **emmylua_doc_cli**: Render all return values of function-typed fields.
+- **luafmt**: Format statements inside LuaJIT `|| -> do ... end` lambdas like any other block, instead of joining nested blocks onto one line.
 
 ### Removed
 
