@@ -2581,20 +2581,36 @@ impl<'a> InferVm<'a> {
         self.model.constructor_attribute_of_type(&def.id)
     }
 
-    /// Single-identity candidate projection (no cross-file global expansion).
+    /// Single-identity candidate projection.
+    ///
+    /// Alias expressions are followed to the target identity; if the target is a global
+    /// declaration, that may still expand same-name global overloads across files.
     pub(crate) fn callable_candidates_for_owner_single(
         &self,
         owner: &SemanticId,
     ) -> Option<Vec<LuaFunctionType>> {
-        self.signature_candidates_single(owner)
+        let mut visited = Vec::new();
+        self.signature_candidates_single(owner, &mut visited)
     }
 
     /// Cross-file overload wrapper.
     ///
     /// A global declaration is overloadable across files: collect every same-name
     /// global declaration and concatenate their single-signature candidates.
-    /// The expansion uses [`Self::signature_candidates_single`] to avoid recursion.
+    /// Recursion is bounded by `visited`, which also covers alias chains.
     fn signature_candidates(&self, owner: &SemanticId) -> Option<Vec<LuaFunctionType>> {
+        let mut visited = Vec::new();
+        self.signature_candidates_with_visited(owner, &mut visited)
+    }
+
+    fn signature_candidates_with_visited(
+        &self,
+        owner: &SemanticId,
+        visited: &mut Vec<SemanticId>,
+    ) -> Option<Vec<LuaFunctionType>> {
+        if visited.contains(owner) {
+            return None;
+        }
         if let SemanticId::Decl(key) = owner {
             let facts = self.model.file_facts_of(key.file_id)?;
             let decl = facts.decl_by_id(owner)?;
@@ -2605,7 +2621,9 @@ impl<'a> InferVm<'a> {
                 if decls.len() > 1 {
                     let mut out = Vec::new();
                     for decl in decls {
-                        if let Some(mut candidates) = self.signature_candidates_single(&decl) {
+                        if let Some(mut candidates) =
+                            self.signature_candidates_single(&decl, visited)
+                        {
                             out.append(&mut candidates);
                         }
                     }
@@ -2613,21 +2631,48 @@ impl<'a> InferVm<'a> {
                 }
             }
         }
-        self.signature_candidates_single(owner)
+        self.signature_candidates_single(owner, visited)
     }
 
     /// Single-identity signature projection: main signature + `---@overload`.
-    fn signature_candidates_single(&self, owner: &SemanticId) -> Option<Vec<LuaFunctionType>> {
-        let (file_id, value_syntax) = match owner {
+    /// Follows alias expressions to the target identity, guarding against cycles.
+    fn signature_candidates_single(
+        &self,
+        owner: &SemanticId,
+        visited: &mut Vec<SemanticId>,
+    ) -> Option<Vec<LuaFunctionType>> {
+        if visited.contains(owner) {
+            return None;
+        }
+        visited.push(owner.clone());
+        let result = self.signature_candidates_single_body(owner, visited);
+        visited.pop();
+        result
+    }
+
+    fn signature_candidates_single_body(
+        &self,
+        owner: &SemanticId,
+        visited: &mut Vec<SemanticId>,
+    ) -> Option<Vec<LuaFunctionType>> {
+        let (file_id, value_syntax, has_declared_type) = match owner {
             SemanticId::Decl(key) => {
                 let facts = self.model.file_facts_of(key.file_id)?;
                 let decl = facts.decl_by_id(owner)?;
-                (key.file_id, decl.value_expr_syntax?)
+                (
+                    key.file_id,
+                    decl.value_expr_syntax?,
+                    decl.doc_type_syntax.is_some(),
+                )
             }
             SemanticId::Member(key) => {
                 let facts = self.model.file_facts_of(key.file_id)?;
                 let member = facts.member_by_id(owner)?;
-                (key.file_id, member.value_syntax?)
+                (
+                    key.file_id,
+                    member.value_syntax?,
+                    member.doc_type_syntax.is_some(),
+                )
             }
             SemanticId::Name(name) => {
                 // Cross-file global overloads: a global call owns `Name("f")`, but
@@ -2639,7 +2684,9 @@ impl<'a> InferVm<'a> {
                 }
                 let mut out = Vec::new();
                 for decl in decls {
-                    if let Some(mut candidates) = self.signature_candidates(&decl) {
+                    if let Some(mut candidates) =
+                        self.signature_candidates_with_visited(&decl, visited)
+                    {
                         out.append(&mut candidates);
                     }
                 }
@@ -2647,8 +2694,23 @@ impl<'a> InferVm<'a> {
             }
             _ => return None,
         };
+        // Parentheses change the value expression syntax (`M.f = (function() end)`
+        // stores the `ParenExpr`, while the signature is keyed by the inner closure).
+        let value_syntax = self
+            .unwrap_paren_syntax(file_id, value_syntax)
+            .unwrap_or(value_syntax);
         let facts = self.model.file_facts_of(file_id)?;
-        let signature = facts.signature_by_closure(value_syntax)?;
+        let Some(signature) = facts.signature_by_closure(value_syntax) else {
+            // A table field / runtime member can alias a function declaration
+            // (`M.f = f`, `{ call = call }`, `M.f = other.f`). Follow the alias
+            // so the target's main + `---@overload` projection is preserved.
+            if !has_declared_type
+                && let Some(target) = self.alias_target_owner(file_id, value_syntax)
+            {
+                return self.signature_candidates_with_visited(&target, visited);
+            }
+            return None;
+        };
         // `---@version`-hidden declarations must not contribute call candidates.
         if signature
             .docs
@@ -2674,6 +2736,61 @@ impl<'a> InferVm<'a> {
         let mut out = projection.overloads;
         out.extend(projection.main);
         Some(out)
+    }
+
+    /// Strip redundant parentheses around an expression, returning the inner syntax id.
+    /// Returns `None` when the syntax is not an expression or cannot be resolved.
+    fn unwrap_paren_syntax(
+        &self,
+        file_id: FileId,
+        value_syntax: LuaSyntaxId,
+    ) -> Option<LuaSyntaxId> {
+        let tree = self.model.syntax_tree_of(file_id)?;
+        let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+        let mut expr = LuaExpr::cast(node)?;
+        while let LuaExpr::ParenExpr(paren) = expr {
+            expr = paren.get_expr()?;
+        }
+        Some(expr.get_syntax_id())
+    }
+
+    /// Resolve an alias expression in its declaring file to the target
+    /// declaration/member identity.
+    ///
+    /// Supported forms: `f`, `(f)`, `other.f`, `other["f"]`, `(other).f`, and
+    /// call-prefixed module indexes such as `require("m").f` when member resolution
+    /// resolves them. Aliases whose value is a call result (`wrap(f)`, `obj:get()`)
+    /// are intentionally not followed and keep the inferred-type fallback.
+    fn alias_target_owner(&self, file_id: FileId, value_syntax: LuaSyntaxId) -> Option<SemanticId> {
+        let tree = self.model.syntax_tree_of(file_id)?;
+        let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+        let mut expr = LuaExpr::cast(node)?;
+        let file_model = self.model.model_for(file_id);
+        loop {
+            match expr {
+                LuaExpr::ParenExpr(paren) => expr = paren.get_expr()?,
+                LuaExpr::NameExpr(name_expr) => {
+                    return file_model.resolve_name(name_expr.get_position());
+                }
+                LuaExpr::IndexExpr(index_expr) => {
+                    if let Some(target) = file_model
+                        .resolve_member(&index_expr)
+                        .and_then(|resolved| resolved.member_id)
+                    {
+                        return Some(target);
+                    }
+                    // `require("m").f` has no lexical member-use owner; resolve the
+                    // member through the required module's export owner instead.
+                    let owner = file_model.require_module_owner(&index_expr)?;
+                    let name = index_expr.get_index_key()?.get_path_part();
+                    return file_model
+                        .members_of_owner_named(&owner, name.as_str())
+                        .first()
+                        .map(|member| member.id.clone());
+                }
+                _ => return None,
+            }
+        }
     }
 
     /// Project one definition, keeping its main signature separate from overloads.

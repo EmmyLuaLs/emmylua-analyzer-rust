@@ -1103,4 +1103,60 @@ mod tests {
         ));
         Ok(())
     }
+    #[gtest]
+    fn test_hover_module_table_field_overload_result() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "m.lua",
+            r#"
+                ---@class future
+                ---@field result fun(self: future): any
+
+                ---@class async_opts
+                ---@field is_async true
+
+                ---@class call_opts
+                ---@field timeout? number
+
+                ---@overload fun(f: string, args: any[]|nil, opts: async_opts): future
+                ---@overload fun(f: string, args: any[]|nil, opts: call_opts): integer
+                ---@param f string
+                ---@param args? any[]
+                ---@param opts? call_opts
+                ---@return any...
+                local function call(f, args, opts) end
+
+                return { call = call }
+            "#,
+        );
+        for (arg, expected, unexpected) in [
+            ("{is_async = true}", "future", "integer"),
+            ("{timeout = 1}", "integer", "future"),
+        ] {
+            let source = format!("local m = require('m')\nlocal <??>f = m.call('x', nil, {arg})");
+            let (content, position) =
+                ProviderVirtualWorkspace::handle_file_content(&source).expect("hover marker");
+            let file = ws.def(&content);
+            let result = hover(&ws.analysis, file, position).expect("hover result");
+            let HoverContents::Markup(content) = result.contents else {
+                panic!("expected markup hover");
+            };
+            assert!(
+                content.value.contains(&format!("local f: {expected}")),
+                "hover lost the selected overload result ({arg}):\n{}",
+                content.value
+            );
+            assert!(
+                !content.value.contains(&format!("local f: {unexpected}")),
+                "hover selected the wrong overload ({arg}):\n{}",
+                content.value
+            );
+            assert!(
+                !content.value.contains("f: any") && !content.value.contains("f: unknown"),
+                "hover fell back to the base signature ({arg}):\n{}",
+                content.value
+            );
+        }
+        Ok(())
+    }
 }

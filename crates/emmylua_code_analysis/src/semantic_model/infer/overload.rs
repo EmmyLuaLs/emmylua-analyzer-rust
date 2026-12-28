@@ -21,6 +21,8 @@ use super::vm::{
     bind_signature_generics, score_param_match, shallow_closure_signature, unify_call_bindings,
     variadic_base_type, widen_const, widen_variadic_const,
 };
+use crate::semantic_model::member;
+use crate::semantic_model::type_check;
 use crate::semantic_model::type_eval;
 
 /// Minimal representation of a call argument (type + whether it is a closure literal).
@@ -264,11 +266,18 @@ pub fn select_callable(
     colon_call: bool,
     receiver: Option<&LuaType>,
 ) -> Option<(LuaFunctionType, TplBindings)> {
+    let score_table_specificity = candidates.len() > 1;
     let mut best: Option<(LuaFunctionType, TplBindings, i32)> = None;
     for candidate in candidates {
-        if let Some((bindings, score)) =
-            match_call_candidate(model, candidate, args, colon_call, receiver)
-        {
+        if let Some((bindings, score)) = match_call_candidate_impl(
+            model,
+            candidate,
+            args,
+            colon_call,
+            false,
+            receiver,
+            score_table_specificity,
+        ) {
             let replace = match &best {
                 Some((_, _, best_score)) => score > *best_score,
                 None => true,
@@ -290,11 +299,18 @@ pub fn select_callable_all(
     colon_call: bool,
     receiver: Option<&LuaType>,
 ) -> Vec<(LuaFunctionType, TplBindings)> {
+    let score_table_specificity = candidates.len() > 1;
     let mut best: Vec<(LuaFunctionType, TplBindings, i32)> = Vec::new();
     for candidate in candidates {
-        if let Some((bindings, score)) =
-            match_call_candidate(model, candidate, args, colon_call, receiver)
-        {
+        if let Some((bindings, score)) = match_call_candidate_impl(
+            model,
+            candidate,
+            args,
+            colon_call,
+            false,
+            receiver,
+            score_table_specificity,
+        ) {
             if let Some((_, _, best_score)) = best.first() {
                 if score < *best_score {
                     continue;
@@ -320,7 +336,7 @@ pub fn match_call_candidate(
     colon_call: bool,
     receiver: Option<&LuaType>,
 ) -> Option<(TplBindings, i32)> {
-    match_call_candidate_impl(model, fun, args, colon_call, false, receiver)
+    match_call_candidate_impl(model, fun, args, colon_call, false, receiver, true)
 }
 
 /// Fallback candidate selection: allow a plain `... T` to keep bindings inferred from
@@ -332,11 +348,18 @@ pub fn select_callable_partial(
     colon_call: bool,
     receiver: Option<&LuaType>,
 ) -> Option<(LuaFunctionType, TplBindings)> {
+    let score_table_specificity = candidates.len() > 1;
     let mut best: Option<(LuaFunctionType, TplBindings, i32)> = None;
     for candidate in candidates {
-        if let Some((bindings, score)) =
-            match_call_candidate_impl(model, candidate, args, colon_call, true, receiver)
-        {
+        if let Some((bindings, score)) = match_call_candidate_impl(
+            model,
+            candidate,
+            args,
+            colon_call,
+            true,
+            receiver,
+            score_table_specificity,
+        ) {
             let replace = match &best {
                 Some((_, _, best_score)) => score > *best_score,
                 None => true,
@@ -439,6 +462,7 @@ fn match_call_candidate_impl(
     colon_call: bool,
     allow_partial_variadic: bool,
     receiver: Option<&LuaType>,
+    score_table_specificity: bool,
 ) -> Option<(TplBindings, i32)> {
     let mut bindings = TplBindings::new();
     let mut score = 0i32;
@@ -641,14 +665,162 @@ fn match_call_candidate_impl(
         if !call_bind_ok {
             return None;
         }
-        score += if arg.is_some() {
+        let mut param_score = if arg.is_some() {
             score_param_match(&param_ty, &arg_ty)
         } else {
             -50
         };
+        if score_table_specificity
+            && arg.is_some()
+            && matches!(arg.map(|arg| &arg.ty), Some(LuaType::TableConst(_)))
+            && matches!(arg_ty, LuaType::Object(_))
+        {
+            param_score += named_table_param_score(model, &param_ty, &arg_ty);
+        }
+        score += param_score;
     }
 
     Some((bindings, score))
+}
+
+/// Prefer overloads whose named class declares the fields supplied by a table literal.
+/// The generic Object-vs-named match accepts every named param to keep structural
+/// inference permissive; this score breaks ties by the actual field overlap.
+fn named_table_param_score(model: &SemanticModel, param_ty: &LuaType, arg_ty: &LuaType) -> i32 {
+    let LuaType::Object(object) = arg_ty else {
+        return 0;
+    };
+    let fields = object.get_fields();
+    if fields.is_empty() {
+        return 0;
+    }
+    score_named_table_param_fields(model, param_ty, fields)
+}
+
+// Field-overlap weights. Exact literal matches beat compatible field types, which in
+// turn beat fields the class declares as `any`/`unknown` or whose type is only known
+// to unify structurally. Incompatible declared fields contribute nothing, and a class
+// with required fields missing from the literal is penalized so declaration order does
+// not decide between an exact and a structurally incomplete overload.
+const NAMED_TABLE_FIELD_EXACT: i32 = 40;
+const NAMED_TABLE_FIELD_COMPATIBLE: i32 = 30;
+const NAMED_TABLE_FIELD_PRESENT: i32 = 10;
+const NAMED_TABLE_MISSING_REQUIRED_FIELD: i32 = -20;
+
+fn score_named_table_param_fields(
+    model: &SemanticModel,
+    param_ty: &LuaType,
+    actual_fields: &hashbrown::HashMap<LuaMemberKey, LuaType>,
+) -> i32 {
+    match param_ty {
+        LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_) => {
+            let class_fields = member::class_fields(model, param_ty);
+            score_named_class_fields(model, &class_fields, actual_fields)
+        }
+        LuaType::Union(union) => union
+            .iter()
+            .map(|component| score_named_table_param_fields(model, component, actual_fields))
+            .max()
+            .unwrap_or(0),
+        LuaType::Intersection(intersection) => {
+            // Merge expected fields across components and de-duplicate by key: a field
+            // declared by more than one component must only be scored once.
+            let mut merged: hashbrown::HashMap<LuaMemberKey, Vec<LuaType>> =
+                hashbrown::HashMap::new();
+            collect_intersection_class_fields(model, intersection.get_types(), &mut merged);
+            score_merged_class_fields(model, &merged, actual_fields)
+        }
+        _ => 0,
+    }
+}
+
+fn collect_intersection_class_fields(
+    model: &SemanticModel,
+    components: &[LuaType],
+    out: &mut hashbrown::HashMap<LuaMemberKey, Vec<LuaType>>,
+) {
+    for component in components {
+        match component {
+            LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_) => {
+                let class_fields = member::class_fields(model, component);
+                for (key, expected) in class_fields.get_fields() {
+                    out.entry(key.clone()).or_default().push(expected.clone());
+                }
+            }
+            LuaType::Intersection(nested) => {
+                collect_intersection_class_fields(model, nested.get_types(), out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn score_named_class_fields(
+    model: &SemanticModel,
+    class_fields: &LuaObjectType,
+    actual_fields: &hashbrown::HashMap<LuaMemberKey, LuaType>,
+) -> i32 {
+    let mut score = 0;
+    for (key, actual) in actual_fields {
+        let Some(expected) = class_fields.get_field(key) else {
+            continue;
+        };
+        score += named_table_field_match_score(model, expected, actual);
+    }
+    for (key, expected) in class_fields.get_fields() {
+        if !actual_fields.contains_key(key) && !expected.is_nullable() {
+            score += NAMED_TABLE_MISSING_REQUIRED_FIELD;
+        }
+    }
+    score
+}
+
+fn score_merged_class_fields(
+    model: &SemanticModel,
+    expected_fields: &hashbrown::HashMap<LuaMemberKey, Vec<LuaType>>,
+    actual_fields: &hashbrown::HashMap<LuaMemberKey, LuaType>,
+) -> i32 {
+    let mut score = 0;
+    for (key, actual) in actual_fields {
+        let Some(expected_types) = expected_fields.get(key) else {
+            continue;
+        };
+        score += expected_types
+            .iter()
+            .map(|expected| named_table_field_match_score(model, expected, actual))
+            .max()
+            .unwrap_or(0);
+    }
+    for (key, expected_types) in expected_fields {
+        if !actual_fields.contains_key(key)
+            && expected_types
+                .iter()
+                .any(|expected| !expected.is_nullable())
+        {
+            score += NAMED_TABLE_MISSING_REQUIRED_FIELD;
+        }
+    }
+    score
+}
+
+fn named_table_field_match_score(
+    model: &SemanticModel,
+    expected: &LuaType,
+    actual: &LuaType,
+) -> i32 {
+    match score_param_match(expected, actual) {
+        // Exact literal/const match.
+        200 => NAMED_TABLE_FIELD_EXACT,
+        // Same or structurally compatible type (function, template, exact type).
+        50 | 80 | 100 => NAMED_TABLE_FIELD_COMPATIBLE,
+        // `any` / `unknown` / variadic: the field is present, its type is not specific.
+        0 | 2 => NAMED_TABLE_FIELD_PRESENT,
+        // `score_param_match` is intentionally shallow; ask the compatibility checker
+        // before treating a differently-spelled but compatible type (e.g. an integer
+        // literal against `number?`) as a mismatch.
+        20 if type_check::is_compatible(model, actual, expected) => NAMED_TABLE_FIELD_PRESENT,
+        _ => 0,
+    }
 }
 
 /// Prebind T from call-site variadic generic params (`... T...`).

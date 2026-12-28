@@ -468,4 +468,65 @@ mod tests {
         assert_eq!(active_parameter, Some(0));
         Ok(())
     }
+    #[gtest]
+    fn test_signature_help_includes_overloads_of_module_table_field_alias() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "m.lua",
+            r#"
+                ---@class future
+
+                ---@class async_opts
+                ---@field is_async true
+
+                ---@class call_opts
+                ---@field timeout? number
+
+                ---@overload fun(f: string, args: any[]|nil, opts: async_opts): future
+                ---@overload fun(f: string, args: any[]|nil, opts: call_opts): integer
+                ---@param f string
+                ---@param args? any[]
+                ---@param opts? call_opts
+                ---@return any...
+                local function call(f, args, opts) end
+
+                return { call = call }
+            "#,
+        );
+        let (content, position) = ProviderVirtualWorkspace::handle_file_content(
+            r#"
+                local m = require('m')
+                m.call('x', nil, {is_async = true} <??>)
+            "#,
+        )
+        .expect("signature-help marker");
+        let file = ws.def(&content);
+        let help = signature_help(
+            &ws.analysis,
+            file,
+            position,
+            SignatureHelpContext {
+                trigger_kind: SignatureHelpTriggerKind::INVOKED,
+                trigger_character: None,
+                is_retrigger: false,
+                active_signature_help: None,
+            },
+        )
+        .expect("signature help");
+        let labels: Vec<_> = help.signatures.iter().map(|s| s.label.clone()).collect();
+        assert_eq!(labels.len(), 3, "overloads missing: {labels:?}");
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("async_opts") && label.contains("future"))
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("call_opts") && label.contains("integer"))
+        );
+        assert!(labels.iter().any(|label| label.contains("any...")));
+        assert_eq!(help.active_parameter, Some(2));
+        Ok(())
+    }
 }
