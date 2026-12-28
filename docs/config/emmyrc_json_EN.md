@@ -333,6 +333,7 @@ All remaining built-in rules default to `warning`:
 - `unresolved-require`
 - `require-module-not-visible`
 - `enum-value-mismatch`
+- `invalid-format-string`
 - `read-only`
 - `global-in-non-module`
 - `attribute-param-type-mismatch`

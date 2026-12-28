@@ -21,6 +21,7 @@ mod duplicate_require_test;
 mod duplicate_type_test;
 mod enum_flags_test;
 mod enum_value_mismatch_test;
+mod format_string_test;
 mod generic_constraint_mismatch_test;
 mod global_in_non_module_test;
 mod incomplete_signature_doc_test;

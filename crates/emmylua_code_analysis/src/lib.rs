@@ -10,6 +10,7 @@
 
 mod check;
 mod config;
+pub mod format_string;
 mod locale;
 mod resources;
 mod semantic_db;

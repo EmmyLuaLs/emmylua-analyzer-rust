@@ -105,6 +105,8 @@ pub enum DiagnosticCode {
     RequireModuleNotVisible,
     /// enum-value-mismatch
     EnumValueMismatch,
+    /// Invalid format specifier, missing argument, or incompatible argument type
+    InvalidFormatString,
     /// preferred-local-alias
     PreferredLocalAlias,
     /// readonly

@@ -221,7 +221,7 @@ function buf:put(data, ...) end
 --- Appends the formatted arguments to the buffer. The format string supports
 --- the same options as string.format().
 ---
---- @param format string
+--- @param format std.FormatString
 --- @param ...    any
 --- @return string.buffer
 function buf:putf(format, ...) end

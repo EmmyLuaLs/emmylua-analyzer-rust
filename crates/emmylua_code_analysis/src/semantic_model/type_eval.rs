@@ -18,12 +18,15 @@ use crate::{
 };
 
 use super::SemanticModel;
+use super::format_binding::is_format_marker;
 use super::infer::unify;
 use super::type_check::{RequiredChecks, TypeCheckFailReason, TypeCheckResult, check_all};
 
 mod alias_expansion;
 use alias_expansion::AliasPath;
-pub(crate) use alias_expansion::{expand_alias_branches, expand_alias_head, with_expanded_alias};
+pub(crate) use alias_expansion::{
+    expand_alias_branches, expand_alias_branches_until, expand_alias_head, with_expanded_alias,
+};
 
 #[cfg(test)]
 mod tests;
@@ -454,7 +457,12 @@ pub fn expand_alias_generic(model: &SemanticModel, ty: &LuaType) -> LuaType {
             | LuaType::Mapped(_)
                 if alias_expansion::needs_reduction(model, current) =>
             {
-                Some(expand_alias_branches(model, current).unwrap_or_else(|| current.clone()))
+                // Signature projection must keep the same annotation for T?
+                // whether T was written directly or supplied to a generic alias.
+                Some(
+                    expand_alias_branches_until(model, current, is_format_marker)
+                        .unwrap_or_else(|| current.clone()),
+                )
             }
             _ => None,
         }

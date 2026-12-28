@@ -25,7 +25,7 @@ pub(crate) fn expand_alias_head(model: &SemanticModel, ty: &LuaType) -> Option<L
         .borrow_mut()
         .alias_heads
         .insert(key.clone(), CacheEntry::InProgress);
-    let result = expand(model, ty).filter(|result| !needs_reduction(model, result));
+    let result = expand(model, ty, |_, _| false).filter(|result| !needs_reduction(model, result));
     let mut cache = model.cache.borrow_mut();
     if result.is_none() {
         cache.mark_incomplete();
@@ -106,6 +106,16 @@ enum Task {
 /// Union and intersection branches affect the outer shape. Resolve their
 /// aliases too, but stop at data constructors so recursive fields stay lazy.
 pub(crate) fn expand_alias_branches(model: &SemanticModel, ty: &LuaType) -> Option<LuaType> {
+    expand_alias_branches_until(model, ty, |_, _| false)
+}
+
+/// Preserve a semantic marker while substituting outer generic aliases.
+/// Use the normal evaluation budget and cycle guards for this traversal.
+pub(crate) fn expand_alias_branches_until(
+    model: &SemanticModel,
+    ty: &LuaType,
+    preserve: fn(&SemanticModel, &LuaType) -> bool,
+) -> Option<LuaType> {
     enum Task {
         Enter(LuaType),
         Rebuild(LuaType, usize),
@@ -142,7 +152,7 @@ pub(crate) fn expand_alias_branches(model: &SemanticModel, ty: &LuaType) -> Opti
             }
             Task::Enter(current) => {
                 let expanded = if needs_reduction(model, &current) {
-                    let Some(expanded) = expand(model, &current) else {
+                    let Some(expanded) = expand(model, &current, preserve) else {
                         values.push(current);
                         continue;
                     };
@@ -174,7 +184,11 @@ pub(crate) fn expand_alias_branches(model: &SemanticModel, ty: &LuaType) -> Opti
     values.pop()
 }
 
-pub(super) fn expand(model: &SemanticModel, ty: &LuaType) -> Option<LuaType> {
+fn expand(
+    model: &SemanticModel,
+    ty: &LuaType,
+    preserve: fn(&SemanticModel, &LuaType) -> bool,
+) -> Option<LuaType> {
     let mut path = AliasPath::new(model)?;
     let mut pending = vec![Task::Enter(ty.clone())];
     let mut value = None;
@@ -201,7 +215,7 @@ pub(super) fn expand(model: &SemanticModel, ty: &LuaType) -> Option<LuaType> {
                 }
             }
             Task::Enter(current) => {
-                if !needs_reduction(model, &current) {
+                if preserve(model, &current) || !needs_reduction(model, &current) {
                     value = Some(current);
                     continue;
                 }

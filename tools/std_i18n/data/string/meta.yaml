@@ -40,7 +40,7 @@ b:
   g: 'Returns a formatted version of its variable number of arguments following'
   r: [119, 0, 155, 14]
   e:
-  - ['string.format', 'd', doc, [119, 0, 152, 0], 'dc3c7e8a399b8a19']
+  - ['string.format', 'd', doc, [119, 0, 152, 0], '6ac9ed04bfebc071']
 - a: 'function string.gmatch(s, pattern) end'
   g: 'Returns an iterator function that, each time it is called, returns the'
   r: [158, 0, 188, 29]
@@ -106,3 +106,8 @@ b:
   r: [387, 0, 392, 18]
   e:
   - ['string.upper', 'd', doc, [387, 0, 391, 0], '6908766e93c8de31']
+-
+  g: 'A format string using the conventions of `string.format`. The analyzer'
+  r: [395, 0, 398, 34]
+  e:
+  - ['std.FormatString', 'd', doc, [395, 0, 398, 0], '2b621ac9bbe5148b']
