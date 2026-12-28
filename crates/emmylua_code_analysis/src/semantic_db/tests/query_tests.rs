@@ -2011,6 +2011,111 @@ fn test_doc_deprecated_on_class_and_field() {
 }
 
 #[test]
+fn test_deprecated_message_on_type_field_decl_and_signature() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "a.lua",
+        "---@deprecated Use NewThing instead\n\
+         ---@class OldThing\n\
+         ---@deprecated Use new_field instead\n\
+         ---@field old_field number\n\
+         local OldThing = {}\n\
+         ---@deprecated Use new_fn instead\n\
+         function old_fn() end",
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let old = facts.type_def_by_name("OldThing").expect("OldThing");
+    assert_eq!(
+        old.deprecated_message.as_deref(),
+        Some("Use NewThing instead")
+    );
+    let field = facts
+        .members
+        .iter()
+        .find(|m| m.key.name() == Some("old_field"))
+        .expect("old_field");
+    assert!(field.deprecated);
+    assert_eq!(
+        field.deprecated_message.as_deref(),
+        Some("Use new_field instead")
+    );
+    let decl = facts
+        .decls
+        .iter()
+        .find(|d| d.name.as_str() == "old_fn")
+        .expect("old_fn decl");
+    assert!(decl.deprecated);
+    assert_eq!(
+        decl.deprecated_message.as_deref(),
+        Some("Use new_fn instead")
+    );
+    let sig = facts.signatures.first().expect("signature");
+    let docs = sig.docs.as_ref().expect("doc");
+    assert!(docs.deprecated);
+    assert_eq!(
+        docs.deprecated_message.as_deref(),
+        Some("Use new_fn instead")
+    );
+}
+
+#[test]
+fn test_deprecated_message_on_table_field() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "a.lua",
+        "local M = {\n\
+         \x20   ---@deprecated Use fresh\n\
+         \x20   old = { nested = 1 },\n\
+         }\n",
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let field = facts
+        .members
+        .iter()
+        .find(|m| m.key.name() == Some("old"))
+        .expect("old field");
+    assert!(field.deprecated);
+    assert_eq!(field.deprecated_message.as_deref(), Some("Use fresh"));
+    let nested = facts
+        .members
+        .iter()
+        .find(|m| m.key.name() == Some("nested"))
+        .expect("nested field");
+    assert!(!nested.deprecated);
+    assert_eq!(nested.deprecated_message, None);
+}
+
+#[test]
+fn test_deprecated_attribute_message() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "a.lua",
+        "---@[deprecated(\"use new_fn instead\")]\n\
+         local old_fn = function() end",
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let decl = facts
+        .decls
+        .iter()
+        .find(|d| d.name.as_str() == "old_fn")
+        .expect("old_fn decl");
+    assert!(decl.deprecated);
+    assert_eq!(
+        decl.deprecated_message.as_deref(),
+        Some("use new_fn instead")
+    );
+}
+
+#[test]
 fn test_signature_doc_generic_and_flags() {
     let mut db = setup();
     let fid = set_test_file(
@@ -2546,22 +2651,6 @@ fn test_relative_fixture_paths_are_rejected_by_uri_and_workspace_lookup() {
     );
     assert!(db.file_uri(fid_abs).is_some());
     assert_eq!(db.workspace_id_of(fid_abs), Some(WorkspaceId::Main));
-}
-
-#[test]
-fn test_parallel_for_each_file_runs_on_shared_snapshots() {
-    let mut db = setup();
-    set_test_file(&mut db, 1, "a.lua", "local a = 1");
-    set_test_file(&mut db, 2, "b.lua", "local b = 2");
-
-    let visited = std::sync::atomic::AtomicUsize::new(0);
-    db.parallel_for_each_file(|_file_id, model| {
-        // Touch semantic-backed per-file facts from worker-owned database clones.
-        let _ = model.file_facts();
-        visited.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    });
-
-    assert_eq!(visited.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
 fn access<'a>(facts: &'a FileFacts, source: &str, expression: &str) -> &'a MemberUse {

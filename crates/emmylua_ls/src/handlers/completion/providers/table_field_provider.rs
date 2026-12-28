@@ -159,6 +159,7 @@ fn member_completion_data(
         return None;
     };
     CompletionData {
+        revision: builder.semantic_model.revision(),
         field_id: builder.semantic_model.file_id().id,
         trigger_offset: Some(builder.position_offset.into()),
         typ: CompletionDataType::Member {

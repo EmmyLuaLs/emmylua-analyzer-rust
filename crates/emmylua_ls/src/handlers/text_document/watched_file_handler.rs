@@ -30,9 +30,9 @@ pub async fn process_did_change_watched_files(
         (encoding, interval, context.lsp_features())
     };
 
-    let mut watched_lua_files: Vec<(Uri, Option<String>)> = Vec::new();
     let mut removed_uris: Vec<Uri> = Vec::new();
     let mut emmyrc_updates: Vec<std::path::PathBuf> = Vec::new();
+    let mut pending_read_uris: Vec<Uri> = Vec::new();
 
     {
         let workspace = context.workspace_manager().lock().await;
@@ -55,12 +55,12 @@ pub async fn process_did_change_watched_files(
                             continue;
                         }
 
-                        collect_lua_files(
-                            &mut watched_lua_files,
-                            file_event.uri,
+                        if matches!(
                             file_event.typ,
-                            &encoding,
-                        );
+                            FileChangeType::CREATED | FileChangeType::CHANGED
+                        ) {
+                            pending_read_uris.push(file_event.uri);
+                        }
                     }
                 }
                 Some(WatchedFileType::Emmyrc) => {
@@ -75,6 +75,37 @@ pub async fn process_did_change_watched_files(
             }
         }
     }
+
+    // Reading changed files is blocking I/O. Do it off the async worker and
+    // after releasing the workspace lock, so requests can still consult the
+    // workspace while disk reads are in flight.
+    let watched_lua_files: Vec<(Uri, Option<String>)> = if pending_read_uris.is_empty() {
+        Vec::new()
+    } else {
+        match tokio::task::spawn_blocking(move || {
+            let mut files = Vec::with_capacity(pending_read_uris.len());
+            for uri in pending_read_uris {
+                let Some(path) = uri_to_file_path(&uri) else {
+                    continue;
+                };
+                if let Some(text) = read_file_with_encoding(&path, &encoding) {
+                    files.push((uri, Some(text)));
+                } else {
+                    log::warn!("failed to read watched file: {}", path.display());
+                }
+            }
+            files
+        })
+        .await
+        {
+            Ok(files) => files,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => {
+                log::error!("watched-file read task failed: {error}");
+                Vec::new()
+            }
+        }
+    };
 
     // Config updates must happen after releasing the workspace lock, as they re-acquire it internally.
     for config_path in emmyrc_updates {
@@ -101,26 +132,6 @@ pub async fn process_did_change_watched_files(
         .await;
 
     Some(())
-}
-
-fn collect_lua_files(
-    watched_lua_files: &mut Vec<(Uri, Option<String>)>,
-    uri: Uri,
-    file_change_event: FileChangeType,
-    encoding: &str,
-) {
-    match file_change_event {
-        FileChangeType::CREATED | FileChangeType::CHANGED => {
-            let path = uri_to_file_path(&uri).unwrap();
-            if let Some(text) = read_file_with_encoding(&path, encoding) {
-                watched_lua_files.push((uri, Some(text)));
-            }
-        }
-        FileChangeType::DELETED => {
-            watched_lua_files.push((uri, None));
-        }
-        _ => {}
-    }
 }
 
 enum WatchedFileType {

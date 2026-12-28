@@ -42,7 +42,7 @@ pub async fn on_formatting_handler(
     let extracted =
         match snapshot_query(context.analysis(), cancel_token.clone(), move |analysis| {
             let file_id = analysis.get_file_id(&uri)?;
-            let document = analysis.db.document(file_id)?;
+            let document = analysis.db().document(file_id)?;
             let file_path = Some(document.get_file_path().clone());
             let normalized_path = file_path
                 .as_deref()
@@ -106,7 +106,7 @@ pub async fn on_formatting_handler(
     let replace_all_limit = 50;
     let use_diff = emmyrc.format.use_diff;
     let text_edits = match snapshot_query(context.analysis(), cancel_token, move |analysis| {
-        let document = analysis.db.document(file_id)?;
+        let document = analysis.db().document(file_id)?;
         if use_diff {
             Some(format_diff(
                 &text,

@@ -70,7 +70,7 @@ pub async fn on_flags(
 
 fn flag_info(analysis: &EmmyLuaAnalysis, file: FileId, position: Position) -> Option<FlagInfo> {
     let model = analysis.semantic_model(file);
-    let document = analysis.db.document(file)?;
+    let document = analysis.db().document(file)?;
     let (literal, range) = literal_at(&model, &document, position)?;
     Some(FlagInfo {
         range,

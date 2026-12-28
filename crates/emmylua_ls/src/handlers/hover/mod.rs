@@ -43,7 +43,7 @@ pub fn hover(analysis: &EmmyLuaAnalysis, file_id: FileId, position: Position) ->
         return None;
     }
     let model = analysis.semantic_model(file_id);
-    let document = analysis.db.document(file_id)?;
+    let document = analysis.db().document(file_id)?;
     if let Some(hover) = flags::literal_hover(&model, &document, position) {
         return Some(hover);
     }
@@ -95,7 +95,7 @@ pub fn hover(analysis: &EmmyLuaAnalysis, file_id: FileId, position: Position) ->
                 range: document.to_lsp_range(literal.text_range()),
             })
         }
-        _ => build_semantic_info_hover(&model, &analysis.db, token.clone(), token.text_range()),
+        _ => build_semantic_info_hover(&model, analysis.db(), token.clone(), token.text_range()),
     }
 }
 
