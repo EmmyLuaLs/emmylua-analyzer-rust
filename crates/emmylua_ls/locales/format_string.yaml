@@ -1,0 +1,97 @@
+_version: 2
+completion.format.string:
+  en: String
+  zh_CN: 字符串
+  zh_HK: 字串
+completion.format.integer:
+  en: Signed decimal integer
+  zh_CN: 有符号十进制整数
+  zh_HK: 有符號十進制整數
+completion.format.fixed:
+  en: Fixed-point number
+  zh_CN: 定点小数
+  zh_HK: 定點小數
+completion.format.quoted:
+  en: Quoted Lua literal
+  zh_CN: Lua 字面量
+  zh_HK: Lua 字面量
+completion.format.percent:
+  en: Literal percent sign, no argument
+  zh_CN: 百分号，不消耗参数
+  zh_HK: 百分號，不消耗參數
+completion.format.byte:
+  en: Character from a byte value
+  zh_CN: 字节值对应的字符
+  zh_HK: 位元組值對應的字元
+completion.format.unsigned:
+  en: Unsigned decimal integer
+  zh_CN: 无符号十进制整数
+  zh_HK: 無符號十進制整數
+completion.format.octal:
+  en: Unsigned octal integer
+  zh_CN: 无符号八进制整数
+  zh_HK: 無符號八進制整數
+completion.format.hex:
+  en: Hexadecimal integer, lowercase
+  zh_CN: 十六进制整数（小写）
+  zh_HK: 十六進制整數（小寫）
+completion.format.hexUpper:
+  en: Hexadecimal integer, uppercase
+  zh_CN: 十六进制整数（大写）
+  zh_HK: 十六進制整數（大寫）
+completion.format.scientific:
+  en: Scientific notation, lowercase e
+  zh_CN: 科学计数法（小写 e）
+  zh_HK: 科學記數法（小寫 e）
+completion.format.scientificUpper:
+  en: Scientific notation, uppercase E
+  zh_CN: 科学计数法（大写 E）
+  zh_HK: 科學記數法（大寫 E）
+completion.format.general:
+  en: Fixed or scientific notation with e
+  zh_CN: 定点小数或科学计数法（e）
+  zh_HK: 定點小數或科學記數法（e）
+completion.format.generalUpper:
+  en: Fixed or scientific notation with E
+  zh_CN: 定点小数或科学计数法（E）
+  zh_HK: 定點小數或科學記數法（E）
+completion.format.hexFloat:
+  en: Hexadecimal floating-point number, lowercase. Modifier support depends on the Lua build.
+  zh_CN: 十六进制浮点数（小写）
+  zh_HK: 十六進制浮點數（小寫）
+completion.format.hexFloatUpper:
+  en: Hexadecimal floating-point number, uppercase. Modifier support depends on the Lua build.
+  zh_CN: 十六进制浮点数（大写）
+  zh_HK: 十六進制浮點數（大寫）
+completion.format.pointer:
+  en: Pointer representation
+  zh_CN: 指针表示
+  zh_HK: 指標表示
+completion.format.precision:
+  en: Round to a chosen number of decimal places
+  zh_CN: 四舍五入到指定小数位数
+  zh_HK: 四捨五入到指定小數位數
+completion.format.zeroPad:
+  en: Pad with zeros to a minimum width
+  zh_CN: 补零至最小宽度
+  zh_HK: 補零至最小寬度
+completion.format.left:
+  en: Left-align in a field of minimum width
+  zh_CN: 指定最小宽度并左对齐
+  zh_HK: 指定最小寬度並靠左對齊
+completion.format.limit:
+  en: Limit string length in bytes
+  zh_CN: 限制字符串的字节数
+  zh_HK: 限制字串的位元組數
+completion.format.sign:
+  en: Always show the sign
+  zh_CN: 始终显示正负号
+  zh_HK: 始終顯示正負號
+completion.format.space:
+  en: Reserve a space for the sign
+  zh_CN: 为正负号预留空格
+  zh_HK: 為正負號預留空格
+completion.format.alternate:
+  en: Prefix nonzero hexadecimal values with 0x
+  zh_CN: 为非零十六进制数添加前缀 0x
+  zh_HK: 為非零十六進制數加上前綴 0x

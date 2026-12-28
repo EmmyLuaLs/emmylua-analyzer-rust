@@ -70,6 +70,30 @@ EmmyLua provides industry-leading intelligent code completion features, supporti
 </tr>
 </table>
 
+### Lua format strings
+
+Type `%` in a literal passed to `string.format` to see the conversions available in the configured Lua runtime. Each suggestion includes a description and an example. Select `%.2f` to edit the decimal precision in clients with snippet support, or keep typing a width or precision such as `%08.3` to narrow the list. Use `%%` for a literal percent sign.
+
+Completion also works inside a concatenated pattern such as `string.format(prefix .. "Load %.2f" .. suffix, value)`. Hover previews and format diagnostics require a single literal because other pieces can contain conversions that change which argument each conversion uses.
+
+The `invalid-format-string` diagnostic checks literal patterns in `string.format` and reports unknown conversions, missing arguments and incompatible values such as `"again"` for `%d`. It follows the configured Lua version. Some Lua builds support `%a` and `%A` only without modifiers.
+
+Mark a parameter with the built-in `FormatString` alias to check your own functions. The arguments following that parameter supply the values. If your project already defines `FormatString`, use `std.FormatString` to opt in explicitly. Project definitions keep their usual meaning.
+
+```lua
+---@param level string
+---@param fmt FormatString
+---@param ... any
+local function log(level, fmt, ...)
+    print(level, string.format(fmt, ...))
+end
+
+log("info", "%s at %.2f%%", "Download", 81.375)
+log("warn", "Retry %d", "again") -- invalid-format-string
+```
+
+Hover over the first format literal to preview `Download at 81.38%`. The preview formats known values without running Lua. An unknown value such as `progress` appears as `⟨progress · %.2f⟩`.
+
 ### 🛣️ Path Completion System
 
 | Feature | Description | Example |

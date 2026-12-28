@@ -33,6 +33,15 @@ pub fn string_token_bytes(token: &LuaSyntaxToken) -> Result<Vec<u8>, LuaParseErr
     }
 }
 
+/// Decode a quoted string up to a byte offset in the token, while typing.
+pub fn string_token_prefix_bytes(token: &LuaSyntaxToken, end: usize) -> Option<Vec<u8>> {
+    if token.kind() != LuaKind::Token(LuaTokenKind::TkString) {
+        return None;
+    }
+    let text = normalize_newlines(token.text().get(..end)?);
+    normal_string(token, &text, Vec::with_capacity(text.len())).ok()
+}
+
 // Normalize physical newlines before decoding, leaving explicit \r escapes intact.
 fn normalize_newlines(text: &str) -> Cow<'_, str> {
     if !text.contains('\r') {

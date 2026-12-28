@@ -11,10 +11,11 @@ use emmylua_code_analysis::{EmmyLuaAnalysis, FileId};
 use emmylua_parser::LuaAstNode;
 use log::error;
 use lsp_types::{
-    ClientCapabilities, CompletionItem, CompletionOptions, CompletionOptionsCompletionItem,
-    CompletionParams, CompletionResponse, CompletionTriggerKind, Position, ServerCapabilities,
+    ClientCapabilities, CompletionItem, CompletionList, CompletionOptions,
+    CompletionOptionsCompletionItem, CompletionParams, CompletionResponse, CompletionTriggerKind,
+    Position, ServerCapabilities,
 };
-use providers::add_completions;
+use providers::{CompletionContext, add_completions};
 use resolve_completion::resolve_completion;
 use rowan::TokenAtOffset;
 use tokio_util::sync::CancellationToken;
@@ -34,6 +35,7 @@ pub async fn on_completion_handler(
         .context
         .map(|context| context.trigger_kind)
         .unwrap_or(CompletionTriggerKind::INVOKED);
+    let snippet_support = context.lsp_features().supports_completion_snippets();
     let cache_key = format!("completion:{}", uri.as_str());
     let external_cancel = cancel_token.clone();
     analysis_query(
@@ -52,6 +54,7 @@ pub async fn on_completion_handler(
                 file_id,
                 position,
                 trigger_kind,
+                snippet_support,
                 cancel_token.clone(),
             )
         },
@@ -64,6 +67,7 @@ pub fn completion(
     file_id: FileId,
     position: Position,
     trigger_kind: CompletionTriggerKind,
+    snippet_support: bool,
     cancel_token: CancellationToken,
 ) -> Option<CompletionResponse> {
     if !analysis.get_emmyrc().completion.enable {
@@ -94,11 +98,21 @@ pub fn completion(
         document,
         emmyrc,
         trigger_kind,
+        snippet_support,
         position_offset,
         cancel_token,
     );
     add_completions(&mut builder);
-    Some(CompletionResponse::Array(builder.get_completion_items()))
+    let format_string = matches!(builder.context, CompletionContext::FormatString(_));
+    let items = builder.get_completion_items();
+    // Recompute the directives as the user types flags, width and precision.
+    if format_string && !items.is_empty() {
+        return Some(CompletionResponse::List(CompletionList {
+            is_incomplete: true,
+            items,
+        }));
+    }
+    Some(CompletionResponse::Array(items))
 }
 
 pub async fn on_completion_resolve_handler(
@@ -147,7 +161,7 @@ impl RegisterCapabilities for CompletionCapabilities {
             resolve_provider: Some(true),
             trigger_characters: Some(
                 [
-                    '.', ':', '(', '[', '"', '\'', ' ', '@', '\\', '/', '|', '#', '?',
+                    '.', ':', '(', '[', '"', '\'', ' ', '@', '\\', '/', '|', '#', '?', '%',
                 ]
                 .into_iter()
                 .map(|s| s.to_string())

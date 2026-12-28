@@ -13,6 +13,16 @@ impl LspFeatures {
         }
     }
 
+    pub fn supports_completion_snippets(&self) -> bool {
+        self.client_capabilities
+            .text_document
+            .as_ref()
+            .and_then(|doc| doc.completion.as_ref())
+            .and_then(|completion| completion.completion_item.as_ref())
+            .and_then(|item| item.snippet_support)
+            .unwrap_or_default()
+    }
+
     pub fn supports_multiline_tokens(&self) -> bool {
         if let Some(semantic) = &self.client_capabilities.text_document {
             if let Some(semantic) = &semantic.semantic_tokens {

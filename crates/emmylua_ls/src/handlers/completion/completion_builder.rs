@@ -25,6 +25,7 @@ pub struct CompletionBuilder<'a> {
     pub context: CompletionContext,
     pub env_duplicate_name: HashSet<String>,
     pub trigger_kind: CompletionTriggerKind,
+    pub snippet_support: bool,
     /// Whether completion is triggered by a space/whitespace character (not explicitly invoked).
     pub is_space_trigger_character: bool,
     pub position_offset: TextSize,
@@ -39,6 +40,7 @@ impl<'a> CompletionBuilder<'a> {
         document: LuaDocument<'a>,
         emmyrc: Arc<Emmyrc>,
         trigger_kind: CompletionTriggerKind,
+        snippet_support: bool,
         position_offset: TextSize,
         cancel_token: CancellationToken,
     ) -> Self {
@@ -53,6 +55,7 @@ impl<'a> CompletionBuilder<'a> {
             context: CompletionContext::General,
             env_duplicate_name: HashSet::new(),
             trigger_kind,
+            snippet_support,
             is_space_trigger_character,
             position_offset,
             completion_items: Vec::new(),

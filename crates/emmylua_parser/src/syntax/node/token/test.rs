@@ -4,7 +4,8 @@ mod tests {
         LuaSyntaxNode, LuaSyntaxToken,
         kind::{LuaSyntaxKind, LuaTokenKind},
         syntax::node::{
-            float_token_value, int_token_value, string_token_bytes, string_token_value,
+            float_token_value, int_token_value, string_token_bytes, string_token_prefix_bytes,
+            string_token_value,
         },
     };
 
@@ -134,6 +135,20 @@ mod tests {
         assert_eq!(string_token_bytes(&long).unwrap(), b"x\ny\nz\n");
         let quoted = get_token("\"x\\\r\ny\\r\\n\"", LuaTokenKind::TkString);
         assert_eq!(string_token_bytes(&quoted).unwrap(), b"x\ny\r\n");
+    }
+
+    #[test]
+    fn test_string_token_prefix_bytes_keep_source_offsets() {
+        let prefix = r#""\xC3\169\37"#;
+        let quoted = get_token(&format!("{prefix}%s\""), LuaTokenKind::TkString);
+        assert_eq!(
+            string_token_prefix_bytes(&quoted, prefix.len()).unwrap(),
+            "\u{e9}%".as_bytes()
+        );
+        assert_eq!(
+            string_token_prefix_bytes(&quoted, quoted.text().len() + 1),
+            None
+        );
     }
 
     #[test]

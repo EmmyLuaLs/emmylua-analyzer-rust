@@ -35,6 +35,10 @@ pub(crate) fn version(model: &SemanticModel<'_>) -> LuaVersionNumber {
         .unwrap_or_else(|| LuaVersionNumber::new(5, 4, 0))
 }
 
+pub fn conversions(model: &SemanticModel<'_>) -> &'static str {
+    options(&version(model))
+}
+
 fn options(version: &LuaVersionNumber) -> &'static str {
     match (version.major, version.minor) {
         (2, _) => "cdiouxXeEfFgGaAqsp%",
@@ -133,6 +137,16 @@ fn modifiers<'a>(text: &'a str, version: &LuaVersionNumber) -> (Option<FormatSpe
         }),
         rest,
     )
+}
+
+/// Return `None` outside an unfinished directive. `Some(false)` suppresses
+/// other completions, such as file paths, inside an unsupported prefix.
+pub fn can_complete_directive(model: &SemanticModel<'_>, text: &str) -> Option<bool> {
+    let (spec, tail) = modifiers(text.strip_prefix('%')?, &version(model));
+    if !tail.is_empty() {
+        return None;
+    }
+    Some(spec.is_some_and(|spec| !spec.requires_luajit_21))
 }
 
 /// Render a conversion using the configured runtime's number and quoting rules.
@@ -249,6 +263,21 @@ pub(crate) fn directive_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::VirtualWorkspace;
+
+    #[test]
+    fn completion_prefixes_end_before_the_conversion() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def("");
+        let model = ws.analysis.semantic_model(file);
+        for prefix in ["%", "%#08.", "%.2"] {
+            assert_eq!(can_complete_directive(&model, prefix), Some(true));
+        }
+        assert_eq!(can_complete_directive(&model, "%123"), Some(false));
+        for other in ["%%", "%.2f", "plain"] {
+            assert_eq!(can_complete_directive(&model, other), None);
+        }
+    }
 
     #[test]
     fn parse_flags_precision_and_invalid_input() {

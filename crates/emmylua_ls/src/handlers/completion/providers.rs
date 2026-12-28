@@ -5,7 +5,7 @@
 //! semantic model and passes its corresponding tests.
 //!
 //! Pipeline:
-//! 1. Context providers (doc tag / doc name / doc type / module path / file path);
+//! 1. Context providers (doc tag / doc name / doc type / format string / module path / file path);
 //! 2. General primary providers (array append / postfix / function / equality / table field);
 //! 3. General secondary providers (env / keywords / member);
 //! 4. auto_require.
@@ -19,6 +19,7 @@ mod doc_type_provider;
 mod env_provider;
 mod equality_provider;
 mod file_path_provider;
+mod format_string_provider;
 mod function_provider;
 mod keywords_provider;
 mod member_provider;
@@ -43,6 +44,7 @@ pub use doc_type_provider::DocTypeProvider;
 pub use env_provider::EnvProvider;
 pub use equality_provider::EqualityProvider;
 pub use file_path_provider::FilePathProvider;
+pub use format_string_provider::FormatStringProvider;
 pub use function_provider::FunctionProvider;
 pub use keywords_provider::KeywordsProvider;
 pub use member_provider::MemberProvider;
@@ -58,6 +60,8 @@ pub enum CompletionContext {
     DocType,
     DocDescription,
     See,
+    // The active directive ends at the cursor. None dismisses a completed or escaped one.
+    FormatString(Option<TextRange>),
     ModulePath,
     FilePath,
     TableField,
@@ -80,6 +84,9 @@ impl CompletionContext {
         }
         if SeeCompletionProvider.supports(builder) {
             return Self::See;
+        }
+        if let Some(context) = format_string_provider::context(builder) {
+            return context;
         }
         if ModulePathProvider.supports(builder) {
             return Self::ModulePath;
@@ -179,6 +186,7 @@ fn get_context_provider(context: CompletionContext) -> Option<&'static dyn Compl
         CompletionContext::DocType => Some(&DocTypeProvider),
         CompletionContext::DocDescription => Some(&DescProvider),
         CompletionContext::See => Some(&SeeCompletionProvider),
+        CompletionContext::FormatString(_) => Some(&FormatStringProvider),
         CompletionContext::ModulePath => Some(&ModulePathProvider),
         CompletionContext::FilePath => Some(&FilePathProvider),
         CompletionContext::TableField => Some(&TableFieldProvider),

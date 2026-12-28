@@ -194,6 +194,7 @@ mod tests {
             file,
             Position::new(2, 2),
             CompletionTriggerKind::INVOKED,
+            false,
             CancellationToken::new(),
         )
         .or_fail()?;

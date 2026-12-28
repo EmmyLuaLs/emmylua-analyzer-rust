@@ -1,6 +1,8 @@
 //! Resolve calls with a FormatString parameter and the values each directive consumes.
 
-use emmylua_parser::{LuaAstToken, LuaCallArgList, LuaNumberToken, LuaStringToken, UnaryOperator};
+use emmylua_parser::{
+    BinaryOperator, LuaAstToken, LuaCallArgList, LuaNumberToken, LuaStringToken, UnaryOperator,
+};
 
 use super::infer::callable::CallableCandidateSet;
 use super::infer::overload::{CallArg, select_callable_all};
@@ -144,13 +146,30 @@ impl SemanticModel<'_> {
     /// Return the arguments formatted by a string literal bound to a
     /// `FormatString` parameter. An empty list is a valid format call.
     pub fn format_string_args(&self, literal: &LuaStringToken) -> Option<Vec<LuaExpr>> {
-        let (call, skip) = self.format_call(literal)?;
+        let (call, skip) = self.format_call(literal, false)?;
         Some(call.get_args_list()?.get_args().skip(skip).collect())
     }
 
-    fn format_call(&self, literal: &LuaStringToken) -> Option<(LuaCallExpr, usize)> {
+    /// Completion can suggest conversions in a single piece of a concatenation.
+    /// Hover and diagnostics need the entire pattern to match conversions to values.
+    pub fn is_format_string_fragment(&self, literal: &LuaStringToken) -> bool {
+        self.format_call(literal, true).is_some()
+    }
+
+    fn format_call(
+        &self,
+        literal: &LuaStringToken,
+        allow_concat: bool,
+    ) -> Option<(LuaCallExpr, usize)> {
         let mut expr = literal.get_parent::<LuaExpr>()?;
-        while let Some(parent @ LuaExpr::ParenExpr(_)) = expr.get_parent() {
+        while let Some(parent) = expr.get_parent::<LuaExpr>() {
+            match &parent {
+                LuaExpr::ParenExpr(_) => {}
+                LuaExpr::BinaryExpr(binary)
+                    if allow_concat
+                        && binary.get_op_token()?.get_op() == BinaryOperator::OpConcat => {}
+                _ => break,
+            }
             expr = parent;
         }
 
