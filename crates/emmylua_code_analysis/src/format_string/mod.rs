@@ -1,8 +1,11 @@
 //! Parsing and type checking for Lua format strings.
+mod render;
 mod value;
 
 use crate::SemanticModel;
-use emmylua_parser::{LuaSyntaxToken, LuaTokenKind, LuaVersionNumber, string_token_value};
+use emmylua_parser::{
+    LuaSyntaxToken, LuaTokenKind, LuaVersionNumber, string_token_bytes, string_token_value,
+};
 use rowan::{TextRange, TextSize};
 pub use value::Value;
 
@@ -132,6 +135,11 @@ fn modifiers<'a>(text: &'a str, version: &LuaVersionNumber) -> (Option<FormatSpe
     )
 }
 
+/// Render a conversion using the configured runtime's number and quoting rules.
+pub fn render(model: &SemanticModel<'_>, spec: &FormatSpec, value: Value<'_>) -> Option<String> {
+    render::render_version(&version(model), spec, value)
+}
+
 /// Byte offset in the decoded pattern and the corresponding literal or conversion.
 pub fn parse<'a>(
     model: &SemanticModel<'_>,
@@ -180,6 +188,11 @@ fn parts(
 /// Binary data in a format string need not prevent checking its directives.
 pub(crate) fn literal_value(token: &LuaSyntaxToken) -> Option<String> {
     string_token_value(complete_literal(token)?).ok()
+}
+
+/// Previews require displayable UTF-8, with the original byte lengths intact.
+pub fn preview_literal(token: &LuaSyntaxToken) -> Option<String> {
+    String::from_utf8(string_token_bytes(complete_literal(token)?).ok()?).ok()
 }
 
 /// While typing, a long string can still lack part or all of its closing delimiter.

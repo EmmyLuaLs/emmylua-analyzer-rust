@@ -1,0 +1,380 @@
+//! Format known values for hover without running Lua or invoking metamethods.
+use super::{FormatSpec, Value};
+use emmylua_parser::LuaVersionNumber;
+use std::fmt::Write;
+
+impl Value<'_> {
+    fn text(self, quoted: bool) -> Option<String> {
+        Some(match self {
+            Self::String(s) if quoted => quote(s),
+            Self::String(s) => s.to_owned(),
+            Self::Nil => "nil".to_owned(),
+            Self::Boolean(b) => b.to_string(),
+            Self::Integer(i64::MIN) if quoted => "0x8000000000000000".to_owned(),
+            Self::Integer(i) => i.to_string(),
+            Self::Number(n) if n.is_finite() => {
+                if quoted {
+                    return Some(hex_float(n));
+                }
+                // Lua's default double-to-string conversion uses 14 significant digits.
+                let mut s = decimal(n, 'g', 14, false)?;
+                if !s.contains(['.', 'e']) {
+                    s.push_str(".0");
+                }
+                s
+            }
+            _ => return None,
+        })
+    }
+}
+
+pub(super) fn render_version(
+    version: &LuaVersionNumber,
+    spec: &FormatSpec,
+    value: Value<'_>,
+) -> Option<String> {
+    if spec.requires_unsigned(version) {
+        // Lua 5.2 builds can use either 32 or 64 bits. Preview only portable values.
+        let n = u32::try_from(value.unsigned()?).ok()?;
+        return render(spec, Value::Integer(i64::from(n)));
+    }
+    // Before Lua 5.3, %q quotes a string conversion rather than a Lua literal.
+    if version < &LuaVersionNumber::new(5, 3, 0) && matches!(spec.conversion, 'q' | 's') {
+        let text = match value {
+            Value::String(_) => return render(spec, value),
+            Value::Number(n) if n.is_finite() => decimal(n, 'g', 14, false)?,
+            Value::Boolean(_) | Value::Nil
+                if *version != LuaVersionNumber::LUA_JIT
+                    && (spec.conversion == 'q' || version.minor == 1) =>
+            {
+                return None;
+            }
+            _ => value.text(false)?,
+        };
+        return render(spec, Value::String(&text));
+    }
+    render(spec, value)
+}
+
+/// Render a single validated directive. Unrepresentable bytes and values that
+/// depend on runtime state (e.g. pointer addresses) have no static preview.
+fn render(spec: &FormatSpec, value: Value<'_>) -> Option<String> {
+    if spec.width.unwrap_or(0) > 99
+        || spec.precision.unwrap_or(0) > 99
+        || matches!(value, Value::String(s) if s.len() > 4096)
+    {
+        return None;
+    }
+
+    let c = spec.conversion;
+    let mut prefix = "";
+    let mut zero_pad = spec.zero;
+    let body = match c {
+        'q' => return value.text(true),
+        's' => {
+            let mut text = value.text(false)?;
+            if spec.has_modifiers() && text.contains('\0') {
+                return None;
+            }
+            if let Some(limit) = spec.precision {
+                // Precision counts bytes. A partial UTF-8 character cannot be displayed.
+                if limit < text.len() && !text.is_char_boundary(limit) {
+                    return None;
+                }
+                text.truncate(limit);
+            }
+            text
+        }
+        'c' => {
+            let byte = value.integer()? as u8;
+            if !byte.is_ascii() {
+                return None;
+            }
+            char::from(byte).to_string()
+        }
+        'd' | 'i' | 'u' | 'o' | 'x' | 'X' => {
+            let n = value.integer()?;
+            let mut digits = match c {
+                'x' => format!("{n:x}"),
+                'X' => format!("{n:X}"),
+                'o' => format!("{n:o}"),
+                'u' => (n as u64).to_string(),
+                _ => n.unsigned_abs().to_string(),
+            };
+            if let Some(p) = spec.precision {
+                zero_pad = false;
+                if p == 0 && n == 0 {
+                    digits.clear();
+                } else {
+                    digits = format!("{digits:0>p$}");
+                }
+            }
+            prefix = match c {
+                'd' | 'i' => sign(spec, n < 0),
+                'x' if spec.alternate && n != 0 => "0x",
+                'X' if spec.alternate && n != 0 => "0X",
+                'o' if spec.alternate && !digits.starts_with('0') => "0",
+                _ => "",
+            };
+            digits
+        }
+        // Some Lua builds reject all modifiers on hexadecimal floats.
+        'a' | 'A' if !spec.has_modifiers() => {
+            let mut text = hex_float(value.number().filter(|n| n.is_finite())?);
+            if c == 'A' {
+                text.make_ascii_uppercase();
+            }
+            return Some(text);
+        }
+        'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+            let n = value.number().filter(|n| n.is_finite())?;
+            prefix = sign(spec, n.is_sign_negative());
+            decimal(n.abs(), c, spec.precision.unwrap_or(6), spec.alternate)?
+        }
+        _ => return None,
+    };
+    Some(pad(spec, prefix, &body, zero_pad))
+}
+
+fn sign(spec: &FormatSpec, negative: bool) -> &'static str {
+    if negative {
+        "-"
+    } else if spec.sign {
+        "+"
+    } else if spec.space {
+        " "
+    } else {
+        ""
+    }
+}
+
+fn pad(spec: &FormatSpec, prefix: &str, body: &str, zero_pad: bool) -> String {
+    let n = spec
+        .width
+        .unwrap_or(0)
+        .saturating_sub(prefix.len() + body.len());
+    if spec.left {
+        format!("{prefix}{body}{}", " ".repeat(n))
+    } else if zero_pad {
+        format!("{prefix}{}{body}", "0".repeat(n))
+    } else {
+        format!("{}{prefix}{body}", " ".repeat(n))
+    }
+}
+
+fn quote(text: &str) -> String {
+    let mut s = String::from("\"");
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\\' | '\n' => {
+                s.push('\\');
+                s.push(c);
+            }
+            c if c.is_ascii_control() => {
+                // A following digit must not become part of the escape.
+                let width = if chars.peek().is_some_and(char::is_ascii_digit) {
+                    3
+                } else {
+                    1
+                };
+                let _ = write!(s, "\\{:0width$}", c as u8);
+            }
+            _ => s.push(c),
+        }
+    }
+    s.push('"');
+    s
+}
+
+fn decimal(n: f64, conversion: char, mut precision: usize, alternate: bool) -> Option<String> {
+    let general = matches!(conversion, 'g' | 'G');
+    if general {
+        precision = precision.max(1) - 1;
+    }
+    let mut suffix = String::new();
+    let mut digits = if matches!(conversion, 'f' | 'F') {
+        format!("{n:.precision$}")
+    } else {
+        // The rounded exponent determines whether %g switches to exponential form.
+        let scientific = format!("{n:.precision$e}");
+        let (mantissa, exp) = scientific.split_once('e')?;
+        let exp: i32 = exp.parse().ok()?;
+        if general && (-4..=precision as i32).contains(&exp) {
+            let places = (precision as i32 - exp) as usize;
+            format!("{n:.places$}")
+        } else {
+            let letter = if conversion.is_ascii_uppercase() {
+                'E'
+            } else {
+                'e'
+            };
+            suffix = format!("{letter}{exp:+03}");
+            mantissa.to_owned()
+        }
+    };
+    if alternate && !digits.contains('.') {
+        digits.push('.');
+    } else if general && !alternate && digits.contains('.') {
+        digits.truncate(digits.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    digits.push_str(&suffix);
+    Some(digits)
+}
+
+fn hex_float(n: f64) -> String {
+    let sign = if n.is_sign_negative() { "-" } else { "" };
+    if n == 0.0 {
+        return format!("{sign}0x0p+0");
+    }
+
+    // Normalize subnormals so every nonzero value has a leading 1.
+    let n = n.abs();
+    let (bits, shift) = if n.is_subnormal() {
+        ((n * 2f64.powi(52)).to_bits(), 52)
+    } else {
+        (n.to_bits(), 0)
+    };
+    let exponent = (bits >> 52) as i32 - 1023 - shift;
+    let fraction = bits & ((1 << 52) - 1);
+    let mantissa = format!("1.{fraction:013x}");
+    let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+    format!("{sign}0x{mantissa}p{exponent:+}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Value::*;
+
+    fn spec(conversion: char) -> FormatSpec {
+        FormatSpec {
+            conversion,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn older_runtimes_quote_strings() {
+        let jit = LuaVersionNumber::LUA_JIT;
+        assert_eq!(
+            render_version(&jit, &spec('q'), Boolean(true)).as_deref(),
+            Some("\"true\"")
+        );
+        assert_eq!(
+            render_version(&jit, &spec('F'), Number(2.5)).as_deref(),
+            Some("2.500000")
+        );
+        let lua51 = LuaVersionNumber::new(5, 1, 0);
+        assert_eq!(render_version(&lua51, &spec('s'), Nil), None);
+        assert_eq!(
+            render_version(&lua51, &spec('q'), Number(2.0)).as_deref(),
+            Some("\"2\"")
+        );
+    }
+
+    #[test]
+    fn lua52_unsigned_conversions_truncate_before_checking_range() {
+        let lua52 = LuaVersionNumber::new(5, 2, 0);
+        assert_eq!(render_version(&lua52, &spec('x'), Integer(-1)), None);
+        assert_eq!(render_version(&lua52, &spec('u'), Integer(1 << 32)), None);
+        assert_eq!(
+            render_version(&lua52, &spec('u'), String("-0.5")).as_deref(),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn integer_flags_and_precision() {
+        let mut d = FormatSpec {
+            sign: true,
+            zero: true,
+            width: Some(6),
+            ..spec('d')
+        };
+        assert_eq!(render(&d, String(" 42 ")).as_deref(), Some("+00042"));
+        d.precision = Some(3);
+        assert_eq!(render(&d, Number(-2.0)).as_deref(), Some("  -002"));
+        d.left = true;
+        assert_eq!(render(&d, Integer(1)).as_deref(), Some("+001  "));
+        let hex = FormatSpec {
+            alternate: true,
+            zero: true,
+            width: Some(8),
+            ..spec('X')
+        };
+        assert_eq!(render(&hex, Integer(42)).as_deref(), Some("0X00002A"));
+        let mut octal = FormatSpec {
+            precision: Some(0),
+            ..spec('o')
+        };
+        assert_eq!(render(&octal, Integer(0)).as_deref(), Some(""));
+        octal.alternate = true;
+        assert_eq!(render(&octal, Integer(0)).as_deref(), Some("0"));
+        assert_eq!(render(&spec('u'), Integer(-1)), Some(u64::MAX.to_string()));
+        assert_eq!(render(&spec('c'), Integer(65)).as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn float_precision_and_exponents() {
+        let f = FormatSpec {
+            precision: Some(2),
+            ..spec('f')
+        };
+        assert_eq!(render(&f, String(" 1.234 ")).as_deref(), Some("1.23"));
+        assert_eq!(render(&f, Number(-0.0)).as_deref(), Some("-0.00"));
+        assert_eq!(
+            render(&spec('E'), Number(0.01)).as_deref(),
+            Some("1.000000E-02")
+        );
+        let g = FormatSpec {
+            precision: Some(3),
+            ..spec('g')
+        };
+        assert_eq!(render(&g, Number(999.6)).as_deref(), Some("1e+03"));
+        assert_eq!(render(&g, Number(0.00012)).as_deref(), Some("0.00012"));
+        assert_eq!(render(&spec('A'), Number(1.5)).as_deref(), Some("0X1.8P+0"));
+        for conversion in ['a', 'q'] {
+            assert_eq!(
+                render(&spec(conversion), Number(f64::from_bits(1))).as_deref(),
+                Some("0x1p-1074")
+            );
+        }
+    }
+
+    #[test]
+    fn string_bytes_and_lua_literals() {
+        let mut s = FormatSpec {
+            precision: Some(2),
+            width: Some(4),
+            ..spec('s')
+        };
+        assert_eq!(render(&s, String("éx")).as_deref(), Some("  é"));
+        s.precision = Some(1);
+        assert_eq!(render(&s, String("éx")), None);
+        assert_eq!(render(&spec('s'), Number(2.0)).as_deref(), Some("2.0"));
+        let mut q = spec('q');
+        assert_eq!(
+            render(&q, String("a\"\\\t7")).as_deref(),
+            Some(r#""a\"\\\0097""#)
+        );
+        assert_eq!(render(&q, Boolean(false)).as_deref(), Some("false"));
+        assert_eq!(render(&q, Nil).as_deref(), Some("nil"));
+        q.width = Some(8);
+        assert_eq!(render(&q, String("abc")).as_deref(), Some("\"abc\""));
+    }
+
+    #[test]
+    fn skip_uncertain_or_oversized_output() {
+        assert_eq!(render(&spec('d'), Number(1.2)), None);
+        assert_eq!(render(&spec('d'), String("abc")), None);
+        assert_eq!(render(&spec('f'), Number(f64::NAN)), None);
+        assert_eq!(render(&spec('f'), String("1e309")), None);
+        assert_eq!(render(&spec('p'), String("abc")), None);
+        let too_wide = FormatSpec {
+            width: Some(usize::MAX),
+            ..spec('d')
+        };
+        assert_eq!(render(&too_wide, Integer(7)), None);
+    }
+}

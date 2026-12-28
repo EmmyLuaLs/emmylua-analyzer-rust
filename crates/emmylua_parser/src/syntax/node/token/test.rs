@@ -3,7 +3,9 @@ mod tests {
     use crate::{
         LuaSyntaxNode, LuaSyntaxToken,
         kind::{LuaSyntaxKind, LuaTokenKind},
-        syntax::node::{float_token_value, int_token_value, string_token_value},
+        syntax::node::{
+            float_token_value, int_token_value, string_token_bytes, string_token_value,
+        },
     };
 
     fn get_token(text: &str, kind: LuaTokenKind) -> LuaSyntaxToken {
@@ -105,6 +107,41 @@ mod tests {
         "😀",
         LuaTokenKind::TkString
     );
+    #[test]
+    fn test_string_token_bytes_do_not_merge_distinct_string_keys() {
+        let binary = get_token(r#""\xE9""#, LuaTokenKind::TkString);
+        let utf8 = get_token(r#""\xC3\xA9""#, LuaTokenKind::TkString);
+        assert_ne!(
+            string_token_value(&binary).unwrap(),
+            string_token_value(&utf8).unwrap()
+        );
+        assert_eq!(string_token_bytes(&binary).unwrap(), [0xe9]);
+        assert_eq!(string_token_bytes(&utf8).unwrap(), "\u{e9}".as_bytes());
+    }
+
+    #[test]
+    fn test_string_token_bytes_mix_numeric_and_unicode_escapes() {
+        let token = get_token(
+            r#""a\xC3\xA9\195\169\240\x9F\152\x80汉\u{e9}""#,
+            LuaTokenKind::TkString,
+        );
+        assert_eq!(string_token_bytes(&token).unwrap(), "aéé😀汉é".as_bytes());
+    }
+
+    #[test]
+    fn test_string_token_bytes_normalize_only_physical_newlines() {
+        let long = get_token("[[\r\nx\r\ny\n\rz\r]]", LuaTokenKind::TkLongString);
+        assert_eq!(string_token_bytes(&long).unwrap(), b"x\ny\nz\n");
+        let quoted = get_token("\"x\\\r\ny\\r\\n\"", LuaTokenKind::TkString);
+        assert_eq!(string_token_bytes(&quoted).unwrap(), b"x\ny\r\n");
+    }
+
+    #[test]
+    fn test_string_token_bytes_keep_binary_data() {
+        let token = get_token(r#""\255\0\xC3""#, LuaTokenKind::TkString);
+        assert_eq!(string_token_bytes(&token).unwrap(), [255, 0, 195]);
+        assert_eq!(string_token_value(&token).unwrap(), "ÿ\0Ã");
+    }
     test_token_value!(
         test_string_token_value_mixed,
         "\"hello\\x20\\u{1F600}\"",
