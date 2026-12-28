@@ -1,7 +1,7 @@
 //! Repeatable synthetic benchmark for the incremental edit path.
 //!
 //! Run with:
-//! `cargo run --release -p emmylua_code_analysis --example bench_incremental_edit`
+//! `cargo test --release -p emmylua_code_analysis --test bench_incremental_edit -- --ignored --nocapture`
 //!
 //! Workloads:
 //! - leaf: edit one independent module in a workspace of N generated modules
@@ -22,7 +22,7 @@ struct Bench {
 
 impl Bench {
     fn new(name: &str) -> Self {
-        let root = PathBuf::from(format!("C:/emmylua-bench/{name}"));
+        let root = std::env::temp_dir().join("emmylua-bench").join(name);
         let mut analysis = EmmyLuaAnalysis::new();
         analysis.update_config(Arc::new(Emmyrc::default()));
         analysis.add_main_workspace(root.clone());
@@ -171,7 +171,9 @@ fn wide_owner_bench(members: usize) -> (Duration, Duration) {
     (initial, start.elapsed() / edits)
 }
 
-fn main() {
+#[test]
+#[ignore = "performance benchmark; run explicitly with --ignored --nocapture"]
+fn bench_incremental_edit() {
     println!("workload\tfiles\tinitial\tper_edit");
     for files in [200usize, 600, 1200] {
         let (initial, edit) = leaf_bench(files);
