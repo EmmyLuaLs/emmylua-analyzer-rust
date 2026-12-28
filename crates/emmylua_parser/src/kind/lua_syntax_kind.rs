@@ -1,5 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
+/// Keep the variants fieldless with implicit, contiguous `u16` discriminants:
+/// `try_from_raw` relies on that layout.
 pub enum LuaSyntaxKind {
     None,
     // source
@@ -151,138 +153,21 @@ pub enum LuaSyntaxKind {
 }
 
 impl LuaSyntaxKind {
-    /// Every variant in discriminant order: `ALL[i] as u16 == i`.
-    pub const ALL: &'static [LuaSyntaxKind] = &[
-        LuaSyntaxKind::None,
-        LuaSyntaxKind::Chunk,
-        LuaSyntaxKind::Block,
-        LuaSyntaxKind::EmptyStat,
-        LuaSyntaxKind::LocalStat,
-        LuaSyntaxKind::LocalFuncStat,
-        LuaSyntaxKind::IfStat,
-        LuaSyntaxKind::ElseIfClauseStat,
-        LuaSyntaxKind::ElseClauseStat,
-        LuaSyntaxKind::WhileStat,
-        LuaSyntaxKind::DoStat,
-        LuaSyntaxKind::ForStat,
-        LuaSyntaxKind::ForRangeStat,
-        LuaSyntaxKind::RepeatStat,
-        LuaSyntaxKind::FuncStat,
-        LuaSyntaxKind::LabelStat,
-        LuaSyntaxKind::BreakStat,
-        LuaSyntaxKind::ContinueStat,
-        LuaSyntaxKind::ConstStat,
-        LuaSyntaxKind::ReturnStat,
-        LuaSyntaxKind::GotoStat,
-        LuaSyntaxKind::CallExprStat,
-        LuaSyntaxKind::AssignStat,
-        LuaSyntaxKind::GlobalStat,
-        LuaSyntaxKind::UnknownStat,
-        LuaSyntaxKind::ParenExpr,
-        LuaSyntaxKind::LiteralExpr,
-        LuaSyntaxKind::ClosureExpr,
-        LuaSyntaxKind::UnaryExpr,
-        LuaSyntaxKind::BinaryExpr,
-        LuaSyntaxKind::TableArrayExpr,
-        LuaSyntaxKind::TableObjectExpr,
-        LuaSyntaxKind::TableEmptyExpr,
-        LuaSyntaxKind::CallExpr,
-        LuaSyntaxKind::RequireCallExpr,
-        LuaSyntaxKind::ErrorCallExpr,
-        LuaSyntaxKind::AssertCallExpr,
-        LuaSyntaxKind::TypeCallExpr,
-        LuaSyntaxKind::SetmetatableCallExpr,
-        LuaSyntaxKind::IndexExpr,
-        LuaSyntaxKind::NameExpr,
-        LuaSyntaxKind::TernaryExpr,
-        LuaSyntaxKind::SafeIndexExpr,
-        LuaSyntaxKind::LocalName,
-        LuaSyntaxKind::ParamName,
-        LuaSyntaxKind::ParamList,
-        LuaSyntaxKind::CallArgList,
-        LuaSyntaxKind::TableFieldAssign,
-        LuaSyntaxKind::TableFieldValue,
-        LuaSyntaxKind::Attribute,
-        LuaSyntaxKind::Comment,
-        LuaSyntaxKind::DocTagClass,
-        LuaSyntaxKind::DocTagEnum,
-        LuaSyntaxKind::DocTagInterface,
-        LuaSyntaxKind::DocTagAlias,
-        LuaSyntaxKind::DocTagField,
-        LuaSyntaxKind::DocTagType,
-        LuaSyntaxKind::DocTagParam,
-        LuaSyntaxKind::DocTagReturn,
-        LuaSyntaxKind::DocTagReturnOverload,
-        LuaSyntaxKind::DocTagGeneric,
-        LuaSyntaxKind::DocTagSee,
-        LuaSyntaxKind::DocTagDeprecated,
-        LuaSyntaxKind::DocTagCast,
-        LuaSyntaxKind::DocTagOverload,
-        LuaSyntaxKind::DocTagAsync,
-        LuaSyntaxKind::DocTagVisibility,
-        LuaSyntaxKind::DocTagMeta,
-        LuaSyntaxKind::DocTagOther,
-        LuaSyntaxKind::DocTagDiagnostic,
-        LuaSyntaxKind::DocTagVersion,
-        LuaSyntaxKind::DocTagAs,
-        LuaSyntaxKind::DocTagNodiscard,
-        LuaSyntaxKind::DocTagOperator,
-        LuaSyntaxKind::DocTagModule,
-        LuaSyntaxKind::DocTagMapping,
-        LuaSyntaxKind::DocTagNamespace,
-        LuaSyntaxKind::DocTagUsing,
-        LuaSyntaxKind::DocTagSource,
-        LuaSyntaxKind::DocTagReadonly,
-        LuaSyntaxKind::DocTagReturnCast,
-        LuaSyntaxKind::DocTagLanguage,
-        LuaSyntaxKind::DocTagAttributeUse,
-        LuaSyntaxKind::DocTagCallGeneric,
-        LuaSyntaxKind::DocTagSchema,
-        LuaSyntaxKind::TypeArray,
-        LuaSyntaxKind::TypeUnary,
-        LuaSyntaxKind::TypeUnion,
-        LuaSyntaxKind::TypeBinary,
-        LuaSyntaxKind::TypeConditional,
-        LuaSyntaxKind::TypeFun,
-        LuaSyntaxKind::TypeGeneric,
-        LuaSyntaxKind::TypeTuple,
-        LuaSyntaxKind::TypeObject,
-        LuaSyntaxKind::TypeLiteral,
-        LuaSyntaxKind::TypeName,
-        LuaSyntaxKind::TypeInfer,
-        LuaSyntaxKind::TypeVariadic,
-        LuaSyntaxKind::TypeNullable,
-        LuaSyntaxKind::TypeStringTemplate,
-        LuaSyntaxKind::TypeMultiLineUnion,
-        LuaSyntaxKind::TypeMatch,
-        LuaSyntaxKind::TypeIndexAccess,
-        LuaSyntaxKind::TypeMapped,
-        LuaSyntaxKind::DocObjectField,
-        LuaSyntaxKind::DocContinueOrField,
-        LuaSyntaxKind::DocTypedParameter,
-        LuaSyntaxKind::DocNamedReturnType,
-        LuaSyntaxKind::DocGenericParameter,
-        LuaSyntaxKind::DocGenericDeclareList,
-        LuaSyntaxKind::DocDiagnosticNameList,
-        LuaSyntaxKind::DocTypeList,
-        LuaSyntaxKind::DocTypeFlag,
-        LuaSyntaxKind::DocAttributeUse,
-        LuaSyntaxKind::DocAttributeCallArgList,
-        LuaSyntaxKind::DocOpType,
-        LuaSyntaxKind::DocEnumFieldList,
-        LuaSyntaxKind::DocMappedKey,
-        LuaSyntaxKind::DocEnumField,
-        LuaSyntaxKind::DocOneLineField,
-        LuaSyntaxKind::DocDiagnosticCodeList,
-        LuaSyntaxKind::DocDescription,
-        LuaSyntaxKind::DocVersion,
-    ];
+    const MAX_RAW: u16 = Self::DocVersion as u16;
 
     /// Validated conversion from the un-tagged `u16` discriminant.
     ///
-    /// Returns `None` for every value that is not a variant discriminant.
+    /// Returns `None` for values outside the enum's contiguous discriminant
+    /// range, from `None` through `DocVersion`.
     pub fn try_from_raw(raw: u16) -> Option<Self> {
-        Self::ALL.get(raw as usize).copied()
+        if raw > Self::MAX_RAW {
+            return None;
+        }
+
+        // SAFETY: `Self` is a `#[repr(u16)]` fieldless enum with implicit,
+        // contiguous discriminants from 0 through `MAX_RAW`. The bound above
+        // guarantees that `raw` is a valid discriminant for `Self`.
+        Some(unsafe { std::mem::transmute::<u16, Self>(raw) })
     }
 }
 

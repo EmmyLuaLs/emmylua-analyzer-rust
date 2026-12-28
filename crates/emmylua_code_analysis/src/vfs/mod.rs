@@ -247,7 +247,7 @@ impl Vfs {
             "file id space exhausted (max {})",
             FileId::MAX_ID
         );
-        let id = FileId::from_raw(self.next_file_id);
+        let id = FileId::new(self.next_file_id);
         self.next_file_id += 1;
         id
     }

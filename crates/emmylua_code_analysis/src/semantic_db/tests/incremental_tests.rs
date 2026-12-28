@@ -133,8 +133,8 @@ fn assert_incremental_matches_fresh(
 
 #[test]
 fn class_then_runtime_global_refreshes_consumer_references() {
-    let decl_id = FileId::new(301).expect("valid file id");
-    let use_id = FileId::new(302).expect("valid file id");
+    let decl_id = FileId::new(301);
+    let use_id = FileId::new(302);
     let mut files = BTreeMap::new();
     files.insert(
         decl_id,
@@ -176,8 +176,8 @@ fn class_then_runtime_global_refreshes_consumer_references() {
 
 #[test]
 fn namespace_class_runtime_value_uses_canonical_name_consistently() {
-    let decl_id = FileId::new(303).expect("valid file id");
-    let use_id = FileId::new(304).expect("valid file id");
+    let decl_id = FileId::new(303);
+    let use_id = FileId::new(304);
     let mut files = BTreeMap::new();
     files.insert(
         decl_id,
@@ -208,8 +208,8 @@ fn namespace_class_runtime_value_uses_canonical_name_consistently() {
 
 #[test]
 fn version_conditions_and_overload_order_changes_refresh_dependents() {
-    let lib_id = FileId::new(305).expect("valid file id");
-    let use_id = FileId::new(306).expect("valid file id");
+    let lib_id = FileId::new(305);
+    let use_id = FileId::new(306);
     let initial = "\
 ---@class Ops
 local Ops = {}
@@ -261,8 +261,8 @@ return Ops
 
 #[test]
 fn duplicate_global_names_do_not_hide_surface_changes() {
-    let file_id = FileId::new(307).expect("valid file id");
-    let consumer_id = FileId::new(309).expect("valid file id");
+    let file_id = FileId::new(307);
+    let consumer_id = FileId::new(309);
     let mut files = BTreeMap::new();
     let initial = "function Overloaded() end\nfunction Overloaded(value) return value end\n";
     files.insert(
@@ -292,8 +292,8 @@ fn duplicate_global_names_do_not_hide_surface_changes() {
 
 #[test]
 fn field_type_change_refreshes_chained_member_references() {
-    let defs_id = FileId::new(601).expect("valid file id");
-    let use_id = FileId::new(602).expect("valid file id");
+    let defs_id = FileId::new(601);
+    let use_id = FileId::new(602);
     let initial = "\
 ---@class FieldAlpha
 ---@field hit integer
@@ -335,8 +335,8 @@ return FieldHolder
 
 #[test]
 fn base_class_change_refreshes_inherited_member_references() {
-    let defs_id = FileId::new(603).expect("valid file id");
-    let use_id = FileId::new(604).expect("valid file id");
+    let defs_id = FileId::new(603);
+    let use_id = FileId::new(604);
     let initial = "\
 ---@class BaseOne
 ---@field hit integer
@@ -377,8 +377,8 @@ return SubChild
 
 #[test]
 fn inferred_return_type_change_refreshes_chained_member_references() {
-    let defs_id = FileId::new(605).expect("valid file id");
-    let use_id = FileId::new(606).expect("valid file id");
+    let defs_id = FileId::new(605);
+    let use_id = FileId::new(606);
     let initial = "\
 ---@class ReturnFoo
 ---@field hit integer
@@ -420,8 +420,8 @@ return make
 
 #[test]
 fn global_function_return_inference_change_refreshes_consumer() {
-    let defs_id = FileId::new(607).expect("valid file id");
-    let use_id = FileId::new(608).expect("valid file id");
+    let defs_id = FileId::new(607);
+    let use_id = FileId::new(608);
     let initial = "\
 ---@class GlobalFoo
 ---@field hit integer
@@ -461,8 +461,8 @@ end
 
 #[test]
 fn type_alias_target_change_refreshes_chained_member_references() {
-    let defs_id = FileId::new(609).expect("valid file id");
-    let use_id = FileId::new(610).expect("valid file id");
+    let defs_id = FileId::new(609);
+    let use_id = FileId::new(610);
     let initial = "\
 ---@class AliasAlpha
 ---@field hit integer
@@ -504,8 +504,8 @@ return AliasHolder
 
 #[test]
 fn namespace_change_refreshes_unqualified_consumer_references() {
-    let defs_id = FileId::new(611).expect("valid file id");
-    let use_id = FileId::new(612).expect("valid file id");
+    let defs_id = FileId::new(611);
+    let use_id = FileId::new(612);
     let initial = "\
 ---@namespace AlphaNs
 ---@class NsThing
@@ -542,9 +542,9 @@ return NsThing
 
 #[test]
 fn require_reexport_chain_refreshes_consumer_references() {
-    let leaf_id = FileId::new(613).expect("valid file id");
-    let bridge_id = FileId::new(614).expect("valid file id");
-    let use_id = FileId::new(615).expect("valid file id");
+    let leaf_id = FileId::new(613);
+    let bridge_id = FileId::new(614);
+    let use_id = FileId::new(615);
     let initial = "\
 ---@class LeafValue
 ---@field hit integer
@@ -583,7 +583,7 @@ return LeafValue
 
 #[test]
 fn reload_with_open_file_override_matches_fresh_state() {
-    let file_id = FileId::new(308).expect("valid file id");
+    let file_id = FileId::new(308);
     let path = diff_root().join("open_override.lua");
     let uri = file_path_to_uri(&path).expect("absolute test path");
     let disk_text = "---@class DiskOnly\nlocal x = 1\n";
@@ -734,14 +734,14 @@ impl Scenario {
         let module_name = self.module_name();
         let mut files = BTreeMap::new();
         files.insert(
-            FileId::new(400).expect("valid file id"),
+            FileId::new(400),
             FileState {
                 path: self.lib_path.clone(),
                 text: LIB_VARIANTS[self.lib_variant].replace("{mod}", &module_name),
             },
         );
         files.insert(
-            FileId::new(401).expect("valid file id"),
+            FileId::new(401),
             FileState {
                 path: diff_root().join("main.lua"),
                 text: MAIN_VARIANTS[self.main_variant].replace("{mod}", &module_name),
@@ -749,7 +749,7 @@ impl Scenario {
         );
         if self.consumer_present {
             files.insert(
-                FileId::new(402).expect("valid file id"),
+                FileId::new(402),
                 FileState {
                     path: diff_root().join("consumer.lua"),
                     text: CONSUMER_VARIANTS[self.consumer_variant].replace("{mod}", &module_name),
@@ -833,10 +833,7 @@ fn random_incremental_operations_match_a_fresh_database() {
             }
             let batch_files = scenario.files();
             let mut changes = Vec::new();
-            for id in [
-                FileId::new(401).expect("valid file id"),
-                FileId::new(402).expect("valid file id"),
-            ] {
+            for id in [FileId::new(401), FileId::new(402)] {
                 if let Some(state) = batch_files.get(&id) {
                     let uri = file_path_to_uri(&state.path).expect("absolute test path");
                     changes.push((uri, Some(state.text.clone())));

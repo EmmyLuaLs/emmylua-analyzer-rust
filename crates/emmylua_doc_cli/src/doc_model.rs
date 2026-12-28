@@ -1041,7 +1041,7 @@ fn member_file_id(id: &SemanticId) -> FileId {
         SemanticId::Member(key) => key.file_id,
         SemanticId::Decl(key) => key.file_id,
         SemanticId::Signature(key) => key.file_id,
-        _ => FileId::new(0).expect("valid file id"),
+        _ => FileId::new(0),
     }
 }
 

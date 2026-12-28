@@ -14,25 +14,15 @@ fn ast_pointer_is_automatically_send_and_sync() {
 }
 
 #[test]
-fn syntax_kind_validation_table_is_exhaustive_and_order_preserving() {
-    for (index, kind) in LuaSyntaxKind::ALL.iter().enumerate() {
-        assert_eq!(*kind as u16, index as u16, "ALL is out of order at {index}");
-        assert_eq!(LuaSyntaxKind::try_from_raw(index as u16), Some(*kind));
-    }
-
-    for (index, kind) in LuaTokenKind::ALL.iter().enumerate() {
-        assert_eq!(*kind as u16, index as u16, "ALL is out of order at {index}");
-        assert_eq!(LuaTokenKind::try_from_raw(index as u16), Some(*kind));
-    }
-}
-
-#[test]
 fn try_from_raw_never_constructs_an_invalid_kind() {
+    let last_syntax_kind = LuaSyntaxKind::DocVersion as u16;
+    let last_token_kind = LuaTokenKind::TkDocAttributeUse as u16;
+
     for raw in 0..=u16::MAX {
         let syntax = LuaSyntaxKind::try_from_raw(raw);
         assert_eq!(
             syntax.is_some(),
-            (raw as usize) < LuaSyntaxKind::ALL.len(),
+            raw <= last_syntax_kind,
             "syntax kind validity mismatch for {raw:#06x}"
         );
         if let Some(kind) = syntax {
@@ -43,7 +33,7 @@ fn try_from_raw_never_constructs_an_invalid_kind() {
         let token = LuaTokenKind::try_from_raw(raw);
         assert_eq!(
             token.is_some(),
-            (raw as usize) < LuaTokenKind::ALL.len(),
+            raw <= last_token_kind,
             "token kind validity mismatch for {raw:#06x}"
         );
         if let Some(kind) = token {
@@ -66,10 +56,25 @@ fn try_from_raw_never_constructs_an_invalid_kind() {
 
     assert_eq!(LuaKind::try_from_raw(0x7FFF), None);
     assert_eq!(LuaKind::try_from_raw(0xFFFF), None);
+    assert_eq!(LuaKind::try_from_raw(0x8000 + last_syntax_kind + 1), None);
+    assert_eq!(LuaKind::try_from_raw(last_token_kind + 1), None);
+}
+
+#[test]
+fn try_from_raw_accepts_the_last_variant_and_rejects_the_next_discriminant() {
+    let last_syntax_kind = LuaSyntaxKind::DocVersion as u16;
+    let last_token_kind = LuaTokenKind::TkDocAttributeUse as u16;
+
     assert_eq!(
-        LuaKind::try_from_raw(0x8000 + LuaSyntaxKind::ALL.len() as u16),
-        None
+        LuaSyntaxKind::try_from_raw(last_syntax_kind).map(|kind| kind as u16),
+        Some(last_syntax_kind)
     );
+    assert_eq!(LuaSyntaxKind::try_from_raw(last_syntax_kind + 1), None);
+    assert_eq!(
+        LuaTokenKind::try_from_raw(last_token_kind).map(|kind| kind as u16),
+        Some(last_token_kind)
+    );
+    assert_eq!(LuaTokenKind::try_from_raw(last_token_kind + 1), None);
 }
 
 #[test]

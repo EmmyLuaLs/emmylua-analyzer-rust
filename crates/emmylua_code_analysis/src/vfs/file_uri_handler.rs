@@ -64,7 +64,7 @@ mod tests {
         let content = vfs.get_file_content(&id).unwrap();
         assert_eq!(content, "content");
 
-        let content2 = vfs.get_file_content(&FileId::new(id.id + 1).expect("valid file id"));
+        let content2 = vfs.get_file_content(&FileId::new(id.id + 1));
         assert!(content2.is_none());
         let _ = uri2;
     }

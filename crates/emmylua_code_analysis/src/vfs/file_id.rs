@@ -64,7 +64,7 @@ impl<'de> Deserialize<'de> for FileId {
         D: Deserializer<'de>,
     {
         let id = u32::deserialize(deserializer)?;
-        FileId::new(id).map_err(serde::de::Error::custom)
+        FileId::try_new(id).map_err(serde::de::Error::custom)
     }
 }
 
@@ -76,12 +76,20 @@ impl FileId {
     /// result. Normal databases allocate ids sequentially from zero.
     pub const MAX_ID: u32 = (1 << 30) - 1;
 
+    /// Creates a file id from a raw numeric value without validation.
+    ///
+    /// Database mutation APIs validate the id before using it. For untrusted
+    /// values, such as deserialized payloads, use [`FileId::try_new`] instead.
+    pub fn new(id: u32) -> Self {
+        FileId { id }
+    }
+
     /// Validates and constructs a file id.
     ///
     /// The virtual marker and ids above [`FileId::MAX_ID`] are rejected. A
     /// syntactically valid id still has to belong to the target database when
     /// passed to a database write API.
-    pub fn new(id: u32) -> Result<Self, InvalidFileId> {
+    pub fn try_new(id: u32) -> Result<Self, InvalidFileId> {
         if id == FileId::VIRTUAL.id {
             Err(InvalidFileId::new(id, InvalidFileIdReason::Virtual))
         } else if id > FileId::MAX_ID {
@@ -89,12 +97,6 @@ impl FileId {
         } else {
             Ok(FileId { id })
         }
-    }
-
-    /// Trusted constructor for ids produced by the database allocator or
-    /// already validated by deserialization.
-    pub(crate) fn from_raw(id: u32) -> Self {
-        FileId { id }
     }
 
     pub const VIRTUAL: FileId = FileId { id: u32::MAX };
@@ -141,28 +143,38 @@ mod tests {
 
     #[test]
     fn test_file_id_new_and_virtual() {
-        let new_file_id = FileId::new(0).expect("zero is a valid file id");
+        let new_file_id = FileId::new(0);
         assert_eq!(new_file_id.id, 0);
 
         let virtual_id = FileId::VIRTUAL;
         assert_eq!(virtual_id.id, u32::MAX);
+        assert_eq!(FileId::new(u32::MAX), virtual_id);
 
         assert_eq!(
-            FileId::new(u32::MAX)
+            FileId::try_new(u32::MAX)
                 .expect_err("virtual id must be rejected")
                 .reason,
             InvalidFileIdReason::Virtual
         );
         assert_eq!(
-            FileId::new(FileId::MAX_ID + 1)
+            FileId::try_new(FileId::MAX_ID + 1)
                 .expect_err("out of range id must be rejected")
                 .reason,
             InvalidFileIdReason::OutOfRange
         );
         assert_eq!(
-            FileId::new(FileId::MAX_ID).expect("max id is valid").id,
+            FileId::try_new(FileId::MAX_ID).expect("max id is valid").id,
             FileId::MAX_ID
         );
+    }
+
+    #[test]
+    fn test_file_id_deserialization_rejects_invalid_ids() {
+        for invalid in [FileId::MAX_ID + 1, u32::MAX] {
+            let error = serde_json::from_str::<FileId>(&invalid.to_string())
+                .expect_err("invalid file id must be rejected during deserialization");
+            assert!(error.to_string().contains("file id"), "{error}");
+        }
     }
 
     #[test]

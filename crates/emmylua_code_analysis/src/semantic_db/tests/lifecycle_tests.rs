@@ -20,7 +20,7 @@ fn setup() -> SemanticDatabase {
 #[test]
 fn clear_retains_config_and_rebinds_it_to_the_new_vfs() {
     let mut db = setup();
-    let old_id = FileId::new(1).expect("valid file id");
+    let old_id = FileId::new(1);
     db.set_file(
         old_id,
         Some(portable_test_root().join("before_clear.lua")),
@@ -33,7 +33,7 @@ fn clear_retains_config_and_rebinds_it_to_the_new_vfs() {
     assert!(db.main_root().is_none());
 
     // The retained configuration must be active for files written after clear.
-    let file_id = FileId::new(2).expect("valid file id");
+    let file_id = FileId::new(2);
     db.set_file(
         file_id,
         Some(portable_test_root().join("after_clear.lua")),
@@ -56,7 +56,7 @@ fn clear_then_add_main_workspace_derives_module_names() {
 
     let root = portable_test_root().join("new_root");
     db.add_main_workspace(root.clone());
-    let file_id = FileId::new(3).expect("valid file id");
+    let file_id = FileId::new(3);
     db.set_file(
         file_id,
         Some(root.join("lib").join("mod.lua")),
@@ -93,8 +93,8 @@ fn clear_invalidates_old_ids_and_never_reuses_them() {
 #[test]
 fn same_full_name_type_defs_share_logical_identity_but_not_decl_sites() {
     let mut db = setup();
-    let first = FileId::new(30).expect("valid file id");
-    let second = FileId::new(31).expect("valid file id");
+    let first = FileId::new(30);
+    let second = FileId::new(31);
     db.set_file(
         first,
         Some(portable_test_root().join("wp1_identity_first.lua")),
@@ -130,7 +130,7 @@ fn clear_non_std_workspaces_drops_cached_main_root_and_fallback() {
     let mut db = setup();
     let root = portable_test_root().join("wp1_clear_non_std");
     db.add_main_workspace(root.clone());
-    let file_id = FileId::new(4).expect("valid file id");
+    let file_id = FileId::new(4);
     db.set_file(
         file_id,
         Some(root.join("sub").join("mod.lua")),
@@ -153,7 +153,7 @@ fn update_config_reparses_existing_files_with_the_new_version() {
     emmyrc.runtime.version = EmmyrcLuaVersion::Lua51;
     db.update_config(Arc::new(emmyrc.clone()));
 
-    let file_id = FileId::new(5).expect("valid file id");
+    let file_id = FileId::new(5);
     let path = portable_test_root().join("wp1_versioned.lua");
     let text = "goto done\n::done::\nfunction f() end\n";
     db.set_file(file_id, Some(path), text.to_string());
@@ -212,8 +212,8 @@ fn analysis_config_update_reuses_syntax_trees_when_parser_config_is_unchanged() 
 #[test]
 fn existing_file_batch_uses_incremental_updates() {
     let mut db = setup();
-    let first = FileId::new(40).expect("valid file id");
-    let second = FileId::new(41).expect("valid file id");
+    let first = FileId::new(40);
+    let second = FileId::new(41);
     let first_path = portable_test_root().join("wp1_incremental_batch_one.lua");
     let second_path = portable_test_root().join("wp1_incremental_batch_two.lua");
     let first_uri = file_path_to_uri(&first_path).expect("absolute test path");
@@ -247,7 +247,7 @@ fn semantic_revision_tracks_mutations_and_database_identity() {
     assert!(!other.owns_revision(&initial));
     assert!(!other.is_current(&initial));
 
-    let file_id = FileId::new(50).expect("valid file id");
+    let file_id = FileId::new(50);
     let path = portable_test_root().join("wp1_revision.lua");
     db.set_file(file_id, Some(path.clone()), "local x = 1".to_string());
     let after_write = db.revision();
@@ -277,7 +277,7 @@ fn parallel_for_each_file_uses_bounded_compute_pool() {
     let mut db = setup();
     let mut ids = Vec::new();
     for index in 0..16 {
-        let file_id = FileId::new(100 + index).expect("valid file id");
+        let file_id = FileId::new(100 + index);
         db.set_file(
             file_id,
             Some(portable_test_root().join(format!("wp1_parallel_{index}.lua"))),
@@ -309,8 +309,8 @@ fn vfs_rejects_duplicate_path_and_uri_owners() {
     vfs.update_config(Arc::new(Emmyrc::default()));
     let path = portable_test_root().join("wp1_vfs_conflict.lua");
     let uri = file_path_to_uri(&path).expect("absolute test path");
-    let first = FileId::new(10).expect("valid file id");
-    let second = FileId::new(11).expect("valid file id");
+    let first = FileId::new(10);
+    let second = FileId::new(11);
 
     assert!(vfs.insert_at(
         first,
@@ -346,8 +346,8 @@ fn apply_file_change_rejects_conflicting_file_id_without_corrupting_mappings() {
     let mut db = setup();
     let path = portable_test_root().join("wp1_conflict.lua");
     let uri = file_path_to_uri(&path).expect("absolute test path");
-    let first = FileId::new(20).expect("valid file id");
-    let second = FileId::new(21).expect("valid file id");
+    let first = FileId::new(20);
+    let second = FileId::new(21);
     let other_path = portable_test_root().join("wp1_conflict_other.lua");
 
     db.set_file(first, Some(path.clone()), "local first = 1".to_string());
@@ -375,7 +375,7 @@ fn apply_file_change_rejects_conflicting_file_id_without_corrupting_mappings() {
     assert_eq!(db.get_file_text(first), Some("local first = 1"));
 
     // Public entry points validate that an id belongs to this database.
-    let unknown = FileId::new(999).expect("valid id range");
+    let unknown = FileId::new(999);
     let error = db
         .apply_file_change(FileChange::Remove { file_id: unknown })
         .expect_err("unknown id must be rejected");
@@ -386,7 +386,14 @@ fn apply_file_change_rejects_conflicting_file_id_without_corrupting_mappings() {
         })
         .expect_err("virtual id must be rejected");
     assert_eq!(error.reason, crate::vfs::InvalidFileIdReason::Virtual);
-    assert!(FileId::new(FileId::MAX_ID + 1).is_err());
+    let out_of_range = FileId::new(FileId::MAX_ID + 1);
+    let error = db
+        .apply_file_change(FileChange::Remove {
+            file_id: out_of_range,
+        })
+        .expect_err("out of range id must be rejected");
+    assert_eq!(error.reason, crate::vfs::InvalidFileIdReason::OutOfRange);
+    assert!(FileId::try_new(FileId::MAX_ID + 1).is_err());
 }
 
 #[test]

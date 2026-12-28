@@ -14,8 +14,7 @@ use super::def::TypeScope;
 use super::def::{
     AccessPath, ConstructorAttribute, DeclKind, DocGenericParam, ExportKey, LuaMemberKey,
     MemberPathKey, MemberRef, MemberSource, MemberUse, ModuleExport, ModuleInfo, ModuleNode,
-    ModuleNodeId, ModuleVisibility, OwnerId, SemanticId, TypeDef, TypeDefKind,
-    version_conds_match,
+    ModuleNodeId, ModuleVisibility, OwnerId, SemanticId, TypeDef, TypeDefKind, version_conds_match,
 };
 use super::exports::{FileExports, module_export_owner_file, owner_id_from_semantic_id};
 use super::facts::{FactsBuilder, FileFacts};
@@ -3453,7 +3452,7 @@ fn expr_type_index(
     // Anonymous table literal: members are collected under a synthetic owner; look them up by that owner.
     if let TypeShell::Table(table_id) = &prefix_shell {
         let owner = SemanticId::member(
-            FileId::new(table_id.file_id).expect("valid file id"),
+            FileId::new(table_id.file_id),
             TextRange::new(TextSize::from(table_id.start), TextSize::from(table_id.end)),
         );
         if let Some(shell) = member_type_via_owner(db, config, &owner, &name) {

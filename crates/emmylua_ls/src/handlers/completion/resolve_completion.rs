@@ -23,7 +23,7 @@ pub fn resolve_completion(
     let (file_id, offset) = match &completion_data.typ {
         CompletionDataType::Member { file_id, range }
         | CompletionDataType::Decl { file_id, range } => {
-            let Some(file_id) = FileId::new(*file_id).ok() else {
+            let Some(file_id) = FileId::try_new(*file_id).ok() else {
                 return completion_item;
             };
             (file_id, range.0)

@@ -44,7 +44,7 @@ impl From<&SemanticId> for SemanticIdData {
 
 impl SemanticIdData {
     pub fn to_semantic_id(&self) -> Option<SemanticId> {
-        let file_id = FileId::new(self.file_id).ok()?;
+        let file_id = FileId::try_new(self.file_id).ok()?;
         if self.range.0 > self.range.1 {
             return None;
         }
