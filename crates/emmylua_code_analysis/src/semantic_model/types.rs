@@ -256,6 +256,9 @@ impl<'db> SemanticModel<'db> {
                 && let Some(def) = facts
                     .type_def_by_owner_syntax(owner_syntax)
                     .filter(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum))
+                // A flags type describes integer values. Infer the variable
+                // from its initializer to keep the table distinct from a mask.
+                && !def.flags.enum_flags
             {
                 return Some(self.type_def_ref(def));
             }
@@ -1029,6 +1032,32 @@ impl<'db> SemanticModel<'db> {
         Some(SemanticId::member(def.file_id, table.get_range()))
     }
 
+    pub(crate) fn table_enum_def(
+        &self,
+        member_file: FileId,
+        table_range: rowan::TextRange,
+    ) -> Option<&'db TypeDef> {
+        let facts = self.file_facts_of(member_file)?;
+        let def = if let Some(decl) = facts.decl_by_value_range(table_range) {
+            facts.type_def_by_owner_syntax(decl.owner_syntax?)?
+        } else {
+            // Assignments to a predeclared name or dotted path have no new
+            // declaration. Confirm the exact table via the annotation owner below.
+            let def = facts.nearest_type_def_before(table_range.start())?;
+            if !def.flags.enum_flags || !def.owner_syntax?.get_range().contains_range(table_range) {
+                return None;
+            }
+            def
+        };
+        if def.kind != TypeDefKind::Enum
+            || (def.flags.enum_flags
+                && self.enum_table_owner(def)?.member_key_range()? != table_range)
+        {
+            return None;
+        }
+        Some(def)
+    }
+
     /// If the member belongs to an `---@enum` table and its value is an integer literal, return the corresponding IntegerConst.
     pub(crate) fn enum_member_const(
         &self,
@@ -1040,11 +1069,14 @@ impl<'db> SemanticModel<'db> {
         let SemanticId::Member(table_key) = &member_def.owner else {
             return None;
         };
-        let table_range = table_key.key_range;
-        let decl = facts.decl_by_value_range(table_range)?;
-        facts
-            .type_def_by_owner_syntax(decl.owner_syntax?)
-            .filter(|def| matches!(def.kind, TypeDefKind::Enum))?;
+        let def = self.table_enum_def(member_file, table_key.key_range)?;
+        if def.flags.enum_flags {
+            let ty = LuaType::Ref(def.type_decl_id());
+            if let Some(flags) = self.flag_enum(&ty) {
+                let entry = flags.members.iter().find(|entry| &entry.id == member)?;
+                return Some(LuaType::FlagConst(flags.id.clone(), entry.value));
+            }
+        }
         let value_syntax = member_def.value_syntax?;
         let tree = self.syntax_tree_of(member_file)?;
         let node = value_syntax.to_node_from_root(&tree.get_red_root())?;

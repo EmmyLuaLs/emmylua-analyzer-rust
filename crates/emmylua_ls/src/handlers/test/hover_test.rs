@@ -6,6 +6,24 @@ mod tests {
     use lsp_types::HoverContents;
 
     #[gtest]
+    fn flags_hover_decomposes_combinations() -> Result<()> {
+        for initializer in ["5", "Seg.A | Seg.C"] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            check!(ws.check_hover(
+                &format!("---@enum (flags) Seg\nlocal Seg = {{ A = 1, C = 4, All = 5 }}\n---@type Seg\nlocal ma<??>sk = {initializer}"),
+                VirtualHoverResult {
+                    value: concat!(
+                        "```lua\nlocal mask: Seg = 5  -- Seg.A | Seg.C\n```\n\n---\n\n",
+                        "| Flag | Mask | State |\n| :--- | ---: | :--- |",
+                        "\n| `A` | 1 | **true** |\n| `C` | 4 | **true** |\n| `All` | 5 | **true** |"
+                    ).to_string(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    #[gtest]
     fn test_hover_generic_index_signature_and_named_field() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
         check!(ws.check_hover(

@@ -24,6 +24,8 @@ pub enum UpdateEvent {
     DidClose(DidCloseTextDocumentParams),
     DidChangeWatchedFiles(DidChangeWatchedFilesParams),
     DidRenameFiles(RenameFilesParams),
+    /// Wake a request after every earlier document change is visible.
+    Flush(tokio::sync::oneshot::Sender<()>),
     Shutdown,
 }
 
@@ -35,6 +37,7 @@ impl UpdateEvent {
             UpdateEvent::DidClose(_) => "textDocument/didClose",
             UpdateEvent::DidChangeWatchedFiles(_) => "workspace/didChangeWatchedFiles",
             UpdateEvent::DidRenameFiles(_) => "workspace/didRenameFiles",
+            UpdateEvent::Flush(_) => "flush",
             UpdateEvent::Shutdown => "shutdown",
         }
     }
@@ -60,6 +63,10 @@ async fn handle_update_event(snapshot: ServerContextSnapshot, event: UpdateEvent
         }
         UpdateEvent::DidRenameFiles(params) => {
             handlers::process_did_rename_files_handler(snapshot, params).await;
+            false
+        }
+        UpdateEvent::Flush(ready) => {
+            let _ = ready.send(());
             false
         }
         UpdateEvent::Shutdown => true,

@@ -105,6 +105,8 @@ impl AccessPath {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberUse {
     pub syntax: LuaSyntaxId,
+    /// Includes assignment targets with a computed key or unresolved owner.
+    pub is_write: bool,
     pub key: LuaMemberKey,
     pub key_range: TextRange,
     pub key_expr: Option<LuaSyntaxId>,

@@ -42,6 +42,7 @@ use resources::load_resource_std;
 pub use semantic_db::*;
 /// Semantic model entry point.
 pub use semantic_model::SemanticModel;
+pub use semantic_model::flags::FlagEnum;
 pub use semantic_model::index_signature::IndexInfo;
 pub use semantic_model::infer::{InferFailReason, InferGuard, InferGuardKey, InferResult};
 pub use semantic_model::member::MemberCollectMode;

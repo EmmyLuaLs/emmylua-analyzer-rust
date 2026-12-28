@@ -273,6 +273,7 @@ pub(super) fn build_file_exports(
     let runtime_values = facts
         .type_defs
         .iter()
+        .filter(|def| !def.is_type_only_flags())
         .filter_map(|def| {
             facts
                 .decl_named(def.name.as_str())

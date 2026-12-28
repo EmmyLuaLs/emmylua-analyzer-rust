@@ -1744,7 +1744,9 @@ impl TypeTextRenderer<'_> {
             }
             LuaType::Language(value) => value.to_string(),
             LuaType::Namespace(value) => format!("{{ {value} }}"),
-            LuaType::Ref(id) | LuaType::Def(id) => self.render_named(id),
+            LuaType::Ref(id) | LuaType::Def(id) | LuaType::FlagConst(id, _) => {
+                self.render_named(id)
+            }
             LuaType::Array(array) => format!("{}[]", self.render(array.get_base())),
             LuaType::Tuple(tuple) => self.render_tuple(tuple),
             LuaType::Union(union) => union
