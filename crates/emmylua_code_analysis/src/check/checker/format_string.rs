@@ -154,7 +154,7 @@ impl Expected {
         let accepts_value = |value: Value| match self {
             Self::Integer => value.integer().is_some(),
             Self::Unsigned => value.unsigned().is_some(),
-            Self::Number => value.number().is_some(),
+            Self::Number => value.number_for(&version(model)).is_some(),
             _ => true,
         };
         match ty {

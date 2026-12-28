@@ -1,5 +1,7 @@
 //! Numeric coercions for Lua format operands.
 
+use emmylua_parser::LuaVersionNumber;
+
 #[derive(Debug, Clone, Copy)]
 pub enum Value<'a> {
     Integer(i64),
@@ -9,9 +11,13 @@ pub enum Value<'a> {
     Nil,
 }
 
+fn trim_number(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b')
+}
+
 // Lua tries integer conversion first, so "-0" is zero but "-0.0" keeps its sign.
 fn numeric_string(text: &str) -> Option<Value<'static>> {
-    let text = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    let text = trim_number(text);
     if let Ok(n) = text.parse() {
         return Some(Value::Integer(n));
     }
@@ -74,6 +80,30 @@ fn parse_hex_float(hex: &str) -> Option<f64> {
 }
 
 impl Value<'_> {
+    pub(crate) fn number_for(self, version: &LuaVersionNumber) -> Option<f64> {
+        if *version <= LuaVersionNumber::new(5, 1, 0)
+            && let Self::String(text) = self
+        {
+            let text = trim_number(text);
+            // Lua 5.1 and LuaJIT also accept inf, infinity and nan.
+            if let Ok(n) = text.parse() {
+                return Some(n);
+            }
+            // LuaJIT 2.1 accepts signed binary strings, with the sign before 0b.
+            let magnitude = text.strip_prefix(['+', '-']).unwrap_or(text);
+            if *version == LuaVersionNumber::LUA_JIT
+                && let Some(bits) = magnitude
+                    .strip_prefix("0b")
+                    .or_else(|| magnitude.strip_prefix("0B"))
+                && bits.starts_with(['0', '1'])
+            {
+                let n = u64::from_str_radix(bits, 2).ok()? as f64;
+                return Some(if text.starts_with('-') { -n } else { n });
+            }
+        }
+        self.number()
+    }
+
     pub(crate) fn number(self) -> Option<f64> {
         match self {
             Self::Integer(i) => Some(i as f64),

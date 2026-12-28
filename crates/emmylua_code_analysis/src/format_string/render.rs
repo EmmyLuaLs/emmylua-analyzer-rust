@@ -4,12 +4,22 @@ use emmylua_parser::LuaVersionNumber;
 use std::fmt::Write;
 
 impl Value<'_> {
-    fn text(self, quoted: bool) -> Option<String> {
-        Some(match self {
-            Self::String(s) if quoted => quote(s),
+    fn text(self, version: &LuaVersionNumber, quoted: bool) -> Option<String> {
+        let lua51 = *version == LuaVersionNumber::new(5, 1, 0);
+        let legacy = *version < LuaVersionNumber::new(5, 3, 0);
+        let text = match self {
+            Self::String(s) if quoted => return Some(quote(s, lua51)),
             Self::String(s) => s.to_owned(),
+            Self::Boolean(_) | Self::Nil
+                if lua51 || (quoted && *version == LuaVersionNumber::new(5, 2, 0)) =>
+            {
+                return None;
+            }
             Self::Nil => "nil".to_owned(),
             Self::Boolean(b) => b.to_string(),
+            Self::Integer(_) | Self::Number(_) if legacy => {
+                decimal(self.number().filter(|n| n.is_finite())?, 'g', 14, false)?
+            }
             Self::Integer(i64::MIN) if quoted => "0x8000000000000000".to_owned(),
             Self::Integer(i) => i.to_string(),
             Self::Number(n) if n.is_finite() => {
@@ -24,41 +34,41 @@ impl Value<'_> {
                 s
             }
             _ => return None,
+        };
+        // Before Lua 5.3, %q quotes a string conversion rather than a Lua literal.
+        Some(if quoted && legacy {
+            quote(&text, lua51)
+        } else {
+            text
         })
+    }
+
+    fn format_integer(self, version: &LuaVersionNumber, spec: &FormatSpec) -> Option<i64> {
+        if spec.requires_unsigned(version) {
+            // Lua 5.2 builds can use either 32 or 64 bits. Preview only portable values.
+            return u32::try_from(self.unsigned()?).ok().map(i64::from);
+        }
+        if *version == LuaVersionNumber::new(5, 1, 0)
+            && matches!(spec.conversion, 'u' | 'o' | 'x' | 'X')
+        {
+            // Stock Lua 5.1 formats unsigned values as C unsigned long.
+            let n = Self::Number(self.number_for(version)?.trunc()).integer()?;
+            return Some(n as std::ffi::c_ulong as i64);
+        }
+        if *version == LuaVersionNumber::LUA_JIT {
+            return Self::Number(self.number_for(version)?).integer();
+        }
+        self.integer()
     }
 }
 
+/// Render a single validated directive. Unrepresentable bytes and values that
+/// depend on runtime state (e.g. pointer addresses) have no static preview.
 pub(super) fn render_version(
     version: &LuaVersionNumber,
     spec: &FormatSpec,
     value: Value<'_>,
 ) -> Option<String> {
-    if spec.requires_unsigned(version) {
-        // Lua 5.2 builds can use either 32 or 64 bits. Preview only portable values.
-        let n = u32::try_from(value.unsigned()?).ok()?;
-        return render(spec, Value::Integer(i64::from(n)));
-    }
-    // Before Lua 5.3, %q quotes a string conversion rather than a Lua literal.
-    if version < &LuaVersionNumber::new(5, 3, 0) && matches!(spec.conversion, 'q' | 's') {
-        let text = match value {
-            Value::String(_) => return render(spec, value),
-            Value::Number(n) if n.is_finite() => decimal(n, 'g', 14, false)?,
-            Value::Boolean(_) | Value::Nil
-                if *version != LuaVersionNumber::LUA_JIT
-                    && (spec.conversion == 'q' || version.minor == 1) =>
-            {
-                return None;
-            }
-            _ => value.text(false)?,
-        };
-        return render(spec, Value::String(&text));
-    }
-    render(spec, value)
-}
-
-/// Render a single validated directive. Unrepresentable bytes and values that
-/// depend on runtime state (e.g. pointer addresses) have no static preview.
-fn render(spec: &FormatSpec, value: Value<'_>) -> Option<String> {
     if spec.width.unwrap_or(0) > 99
         || spec.precision.unwrap_or(0) > 99
         || matches!(value, Value::String(s) if s.len() > 4096)
@@ -68,11 +78,13 @@ fn render(spec: &FormatSpec, value: Value<'_>) -> Option<String> {
 
     let c = spec.conversion;
     let mut prefix = "";
-    let mut zero_pad = spec.zero;
+    // LuaJIT 2.1 pads strings and characters with spaces even with the zero flag.
+    let mut zero_pad =
+        spec.zero && !(*version == LuaVersionNumber::LUA_JIT && matches!(c, 's' | 'c'));
     let body = match c {
-        'q' => return value.text(true),
+        'q' => return value.text(version, true),
         's' => {
-            let mut text = value.text(false)?;
+            let mut text = value.text(version, false)?;
             if spec.has_modifiers() && text.contains('\0') {
                 return None;
             }
@@ -86,14 +98,14 @@ fn render(spec: &FormatSpec, value: Value<'_>) -> Option<String> {
             text
         }
         'c' => {
-            let byte = value.integer()? as u8;
+            let byte = value.format_integer(version, spec)? as u8;
             if !byte.is_ascii() {
                 return None;
             }
             char::from(byte).to_string()
         }
         'd' | 'i' | 'u' | 'o' | 'x' | 'X' => {
-            let n = value.integer()?;
+            let n = value.format_integer(version, spec)?;
             let mut digits = match c {
                 'x' => format!("{n:x}"),
                 'X' => format!("{n:X}"),
@@ -118,22 +130,45 @@ fn render(spec: &FormatSpec, value: Value<'_>) -> Option<String> {
             };
             digits
         }
-        // Some Lua builds reject all modifiers on hexadecimal floats.
-        'a' | 'A' if !spec.has_modifiers() => {
-            let mut text = hex_float(value.number().filter(|n| n.is_finite())?);
-            if c == 'A' {
-                text.make_ascii_uppercase();
+        'a' | 'A' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+            let n = value.number_for(version)?;
+            if !n.is_finite() {
+                return non_finite(version, spec, n);
             }
-            return Some(text);
-        }
-        'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
-            let n = value.number().filter(|n| n.is_finite())?;
+            if matches!(c, 'a' | 'A') {
+                // Some Lua builds reject all modifiers on hexadecimal floats.
+                if spec.has_modifiers() {
+                    return None;
+                }
+                let mut text = hex_float(n);
+                if c == 'A' {
+                    text.make_ascii_uppercase();
+                }
+                return Some(text);
+            }
             prefix = sign(spec, n.is_sign_negative());
             decimal(n.abs(), c, spec.precision.unwrap_or(6), spec.alternate)?
         }
         _ => return None,
     };
     Some(pad(spec, prefix, &body, zero_pad))
+}
+
+fn non_finite(version: &LuaVersionNumber, spec: &FormatSpec, n: f64) -> Option<String> {
+    if *version > LuaVersionNumber::new(5, 1, 0) {
+        return None;
+    }
+    let body = if n.is_nan() { "nan" } else { "inf" };
+    let prefix = if n.is_nan() && *version == LuaVersionNumber::LUA_JIT {
+        if spec.space { " " } else { "" }
+    } else {
+        sign(spec, n.is_sign_negative())
+    };
+    let mut text = pad(spec, prefix, body, false);
+    if spec.conversion.is_ascii_uppercase() {
+        text.make_ascii_uppercase();
+    }
+    Some(text)
 }
 
 fn sign(spec: &FormatSpec, negative: bool) -> &'static str {
@@ -162,7 +197,7 @@ fn pad(spec: &FormatSpec, prefix: &str, body: &str, zero_pad: bool) -> String {
     }
 }
 
-fn quote(text: &str) -> String {
+fn quote(text: &str, lua51: bool) -> String {
     let mut s = String::from("\"");
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -171,7 +206,9 @@ fn quote(text: &str) -> String {
                 s.push('\\');
                 s.push(c);
             }
-            c if c.is_ascii_control() => {
+            '\r' if lua51 => s.push_str("\\r"),
+            '\0' if lua51 => s.push_str("\\000"),
+            c if !lua51 && c.is_ascii_control() => {
                 // A following digit must not become part of the escape.
                 let width = if chars.peek().is_some_and(char::is_ascii_digit) {
                     3
@@ -247,6 +284,10 @@ mod tests {
     use super::*;
     use Value::*;
 
+    fn render(spec: &FormatSpec, value: Value<'_>) -> Option<std::string::String> {
+        render_version(&LuaVersionNumber::new(5, 4, 0), spec, value)
+    }
+
     fn spec(conversion: char) -> FormatSpec {
         FormatSpec {
             conversion,
@@ -271,6 +312,40 @@ mod tests {
             render_version(&lua51, &spec('q'), Number(2.0)).as_deref(),
             Some("\"2\"")
         );
+    }
+
+    #[test]
+    fn lua51_quotes_and_unsigned_integers() {
+        let lua51 = LuaVersionNumber::new(5, 1, 0);
+        assert_eq!(
+            render_version(&lua51, &spec('q'), String("\t\r\0a")).as_deref(),
+            Some("\"\t\\r\\000a\"")
+        );
+        assert_eq!(
+            render_version(&lua51, &spec('u'), Integer(-1)),
+            Some(std::ffi::c_ulong::MAX.to_string())
+        );
+    }
+
+    #[test]
+    fn luajit_conversions() {
+        let jit = LuaVersionNumber::LUA_JIT;
+        for (c, value, expected) in [
+            ('s', String("hi"), "  hi"),
+            ('c', Integer(65), "   A"),
+            ('d', String(" -0B11 "), "-003"),
+            ('g', String("inf"), " inf"),
+        ] {
+            let spec = FormatSpec {
+                zero: true,
+                width: Some(4),
+                ..spec(c)
+            };
+            assert_eq!(
+                render_version(&jit, &spec, value).as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

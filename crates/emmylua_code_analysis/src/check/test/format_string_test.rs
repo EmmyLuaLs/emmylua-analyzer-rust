@@ -216,6 +216,20 @@ fn uses_the_configured_runtime_for_integer_and_quoted_values() {
 }
 
 #[test]
+fn numeric_strings_follow_the_runtime() {
+    let source = r#"string.format("%g %f %d %d", "inf", "-NaN", "0b11", "0b2")"#;
+    assert_eq!(warnings(source, EmmyrcLuaVersion::LuaJIT), [r#""0b2""#]);
+    assert_eq!(
+        warnings(source, EmmyrcLuaVersion::Lua51),
+        [r#""0b11""#, r#""0b2""#]
+    );
+    assert_eq!(
+        warnings(source, EmmyrcLuaVersion::Lua54),
+        [r#""inf""#, r#""-NaN""#, r#""0b11""#, r#""0b2""#]
+    );
+}
+
+#[test]
 fn lua52_checks_unsigned_values_after_truncation() {
     let source = r#"string.format("%u %x %o %X %d", -1, "-2", -3.0, -4, -5)"#;
     assert_eq!(
