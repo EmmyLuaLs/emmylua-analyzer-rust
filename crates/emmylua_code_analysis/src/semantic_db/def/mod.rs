@@ -29,7 +29,9 @@ pub use decl::{Decl, DeclKind};
 pub use generic_param::DocGenericParam;
 pub use identity::{ChangedKeys, DependencyKey, ExportKey, FileDependencies, OwnerId};
 pub use lua_type::*;
-pub use member::{AccessPath, Member, MemberPathKey, MemberRef, MemberSource, MemberUse};
+pub use member::{
+    AccessPath, Member, MemberAccess, MemberPathKey, MemberRef, MemberSource, MemberUse,
+};
 pub use member_key::LuaMemberKey;
 pub use module_export::ModuleExport;
 pub(crate) use module_info::version_conds_match;
