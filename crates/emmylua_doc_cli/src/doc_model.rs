@@ -95,6 +95,22 @@ pub struct DocProperty {
     pub tag_content: Option<Vec<DocTagContent>>,
 }
 
+fn merge_doc_property(target: &mut DocProperty, incoming: DocProperty) {
+    if target.visibility.is_none() {
+        target.visibility = incoming.visibility;
+    }
+    target.deprecated |= incoming.deprecated;
+    if target.deprecation_reason.is_none() {
+        target.deprecation_reason = incoming.deprecation_reason;
+    }
+    if target.description.is_none() {
+        target.description = incoming.description;
+    }
+    if target.tag_content.is_none() {
+        target.tag_content = incoming.tag_content;
+    }
+}
+
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum DocOwner {
     Type(SemanticId),
@@ -336,19 +352,22 @@ impl DocModel {
                     .entry(member.owner.clone())
                     .or_default()
                     .push((file_id, member.clone()));
-                properties.insert(
-                    DocOwner::Member(member.id.clone()),
-                    DocProperty {
-                        visibility: Some(member.visibility),
-                        deprecated: member.deprecated,
-                        deprecation_reason: member
-                            .deprecated_message
-                            .as_ref()
-                            .map(|message| message.to_string()),
-                        description: member_description(&model, member),
-                        tag_content: member_tag_content(&model, member),
-                    },
-                );
+                let owner = DocOwner::Member(member.id.clone());
+                let property = DocProperty {
+                    visibility: Some(member.visibility),
+                    deprecated: member.deprecated,
+                    deprecation_reason: member
+                        .deprecated_message
+                        .as_ref()
+                        .map(|message| message.to_string()),
+                    description: member_description(&model, member),
+                    tag_content: member_tag_content(&model, member),
+                };
+                if let Some(existing) = properties.get_mut(&owner) {
+                    merge_doc_property(existing, property);
+                } else {
+                    properties.insert(owner, property);
+                }
             }
 
             for signature in &facts.signatures {
@@ -426,8 +445,20 @@ impl DocModel {
                     .value_syntax
                     .as_ref()
                     .and_then(|syntax| signatures.get(syntax));
-                let Some(doc) = project_member(&model, member, &file_paths, signature, &signatures)
+                let Some(property) = properties
+                    .get(&DocOwner::Member(member.id.clone()))
+                    .cloned()
                 else {
+                    continue;
+                };
+                let Some(doc) = project_member(
+                    &model,
+                    member,
+                    &file_paths,
+                    signature,
+                    &signatures,
+                    property,
+                ) else {
                     continue;
                 };
                 member_by_id.insert(member.id.clone(), doc.clone());
@@ -1008,6 +1039,7 @@ fn project_member(
     file_paths: &HashMap<FileId, PathBuf>,
     signature: Option<&DocSignature>,
     signatures: &HashMap<LuaSyntaxId, DocSignature>,
+    mut property: DocProperty,
 ) -> Option<DocMember> {
     let file_id = member_file_id(&member.id);
     let name = if let Some(syntax) = member.index_key_syntax {
@@ -1022,7 +1054,10 @@ fn project_member(
     };
     let mut ty = model.type_of_member(&member.id).unwrap_or(LuaType::Unknown);
     let mut signature = signature.cloned();
-    let mut description = member_description(model, member);
+    if property.description.is_none() {
+        property.description = member_description(model, member);
+    }
+    let mut description = property.description.clone();
 
     let unresolved = matches!(
         ty,
@@ -1049,6 +1084,7 @@ fn project_member(
             description = resolved.description;
         }
     }
+    property.description = description;
 
     let key_range = member.id.member_key_range().unwrap_or_else(|| {
         member
@@ -1060,16 +1096,7 @@ fn project_member(
         name,
         key: member.key.clone(),
         ty,
-        property: DocProperty {
-            visibility: Some(member.visibility),
-            deprecated: member.deprecated,
-            deprecation_reason: member
-                .deprecated_message
-                .as_ref()
-                .map(|message| message.to_string()),
-            description,
-            tag_content: member_tag_content(model, member),
-        },
+        property,
         is_method: member.is_method,
         loc: make_loc(model, file_paths, file_id, key_range),
         signature,
