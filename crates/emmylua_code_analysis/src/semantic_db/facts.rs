@@ -8,11 +8,12 @@ use std::str::FromStr;
 
 use emmylua_parser::{
     BinaryOperator, LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaBlock, LuaCallExpr,
-    LuaChunk, LuaClosureExpr, LuaComment, LuaDocFieldKey, LuaDocGenericDeclList, LuaDocTag,
-    LuaDocTagAttributeUse, LuaDocTagDiagnostic, LuaDocTagField, LuaDocType, LuaDocTypeFlag,
-    LuaExpr, LuaFuncStat, LuaIfClauseStat, LuaIndexExpr, LuaIndexKey, LuaLiteralExpr,
-    LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaNameToken, LuaStat, LuaSyntaxId, LuaSyntaxKind,
-    LuaTableExpr, LuaTableField, LuaVarExpr, LuaVersionCondition, NumberResult, UnaryOperator,
+    LuaChunk, LuaClosureExpr, LuaComment, LuaDocDescriptionOwner, LuaDocFieldKey,
+    LuaDocGenericDeclList, LuaDocTag, LuaDocTagAttributeUse, LuaDocTagDiagnostic, LuaDocTagField,
+    LuaDocType, LuaDocTypeFlag, LuaExpr, LuaFuncStat, LuaIfClauseStat, LuaIndexExpr, LuaIndexKey,
+    LuaLiteralExpr, LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaNameToken, LuaStat, LuaSyntaxId,
+    LuaSyntaxKind, LuaTableExpr, LuaTableField, LuaVarExpr, LuaVersionCondition, NumberResult,
+    UnaryOperator,
 };
 use rowan::{TextRange, TextSize, WalkEvent};
 use smol_str::SmolStr;
@@ -666,12 +667,16 @@ pub struct FactsBuilder {
     current_owner_syntax: Option<LuaSyntaxId>,
     /// Whether the comment block right after the statement contains `---@deprecated` (consumed by runtime members `T.x = v`; reset after statement processing).
     current_comment_deprecated: bool,
+    /// Message from `---@deprecated [message]` on the current statement's comment block.
+    current_comment_deprecated_message: Option<SmolStr>,
     /// `---@type` annotations: owner statement position → type nodes.
     doc_type_map: HashMap<LuaSyntaxId, Vec<LuaSyntaxId>>,
     /// `---@module "name"` annotations: owner statement position → module name.
     doc_module_map: HashMap<LuaSyntaxId, SmolStr>,
     /// Owner statements of `---@deprecated` annotations (attributed to declarations).
     doc_deprecated_owners: HashSet<LuaSyntaxId>,
+    /// Messages of owner-level `---@deprecated [message]` annotations.
+    doc_deprecated_messages: HashMap<LuaSyntaxId, SmolStr>,
     /// Owner statements of `---@readonly` annotations (attributed to declarations / members).
     doc_readonly_owners: HashSet<LuaSyntaxId>,
     /// Function doc annotations: owner statement → signature doc details.
@@ -1049,9 +1054,11 @@ impl FactsBuilder {
             usings: Vec::new(),
             current_owner_syntax: None,
             current_comment_deprecated: false,
+            current_comment_deprecated_message: None,
             doc_type_map: HashMap::new(),
             doc_module_map: HashMap::new(),
             doc_deprecated_owners: HashSet::new(),
+            doc_deprecated_messages: HashMap::new(),
             doc_readonly_owners: HashSet::new(),
             signature_doc_map: HashMap::new(),
             doc_comment_owners: HashSet::new(),
@@ -1411,28 +1418,34 @@ impl FactsBuilder {
         // 1) if the next tag is `@field` → only mark that field;
         // 2) otherwise → mark the type (`@class`/`@alias`/`@enum`) + statement owner (decl/member/signature).
         // Consecutive doc lines in one comment block are merged into one LuaComment by the parser; tag order is line order.
-        let mut field_deprecated: HashSet<usize> = HashSet::new();
+        let mut field_deprecated: HashMap<usize, Option<SmolStr>> = HashMap::new();
         // Set only for owner-level deprecation. A deprecated tag immediately
         // followed by `@field` is recorded in `field_deprecated` instead and
         // must not mark the type or signature below.
         let mut owner_type_deprecated = false;
+        let mut owner_type_deprecated_message: Option<SmolStr> = None;
         for (idx, tag) in tags.iter().enumerate() {
-            let deprecated = match tag {
-                LuaDocTag::Deprecated(_) => true,
-                LuaDocTag::AttributeUse(attribute_use_tag) => {
-                    attribute_use_has_deprecated(attribute_use_tag)
-                }
-                _ => false,
+            let Some(message) = deprecated_tag_message(tag) else {
+                continue;
             };
-            if deprecated {
-                if matches!(tags.get(idx + 1), Some(LuaDocTag::Field(_))) {
-                    field_deprecated.insert(idx + 1);
-                } else {
-                    owner_type_deprecated = true;
+            if matches!(tags.get(idx + 1), Some(LuaDocTag::Field(_))) {
+                field_deprecated.insert(idx + 1, message);
+            } else {
+                owner_type_deprecated = true;
+                if message.is_some() {
+                    owner_type_deprecated_message = message;
                 }
             }
         }
         self.current_comment_deprecated = owner_type_deprecated;
+        self.current_comment_deprecated_message = owner_type_deprecated_message.clone();
+        if owner_type_deprecated
+            && let Some(owner_syntax) = owner_syntax
+            && let Some(message) = &owner_type_deprecated_message
+        {
+            self.doc_deprecated_messages
+                .insert(owner_syntax, message.clone());
+        }
         for (idx, tag) in tags.iter().enumerate() {
             match tag {
                 LuaDocTag::Namespace(ns_tag) => {
@@ -1458,6 +1471,7 @@ impl FactsBuilder {
                         supers,
                         collect_generics(class_tag.get_generic_decl()),
                         owner_type_deprecated,
+                        owner_type_deprecated_message.clone(),
                         None,
                         owner_syntax,
                     );
@@ -1470,6 +1484,7 @@ impl FactsBuilder {
                         Vec::new(),
                         collect_generics(alias_tag.get_generic_decl_list()),
                         owner_type_deprecated,
+                        owner_type_deprecated_message.clone(),
                         alias_tag.get_type().map(|t| t.get_syntax_id()),
                         owner_syntax,
                     );
@@ -1482,6 +1497,7 @@ impl FactsBuilder {
                         Vec::new(),
                         Vec::new(),
                         owner_type_deprecated,
+                        owner_type_deprecated_message.clone(),
                         None,
                         owner_syntax,
                     );
@@ -1493,7 +1509,12 @@ impl FactsBuilder {
                             message: SmolStr::new("`@field` must be used under a `@class`"),
                         });
                     }
-                    self.collect_field_member(&field_tag, field_deprecated.contains(&idx));
+                    let deprecated_message = field_deprecated.get(&idx).cloned().flatten();
+                    self.collect_field_member(
+                        &field_tag,
+                        field_deprecated.contains_key(&idx),
+                        deprecated_message,
+                    );
                 }
                 LuaDocTag::Operator(operator_tag) => {
                     let Some(name_token) = operator_tag.get_name_token() else {
@@ -1606,12 +1627,10 @@ impl FactsBuilder {
                         // `---@[deprecated]` / `---@[deprecated("message")]`: the attribute form
                         // of `---@deprecated`. A following `@field` marks only that field (handled
                         // above); otherwise it applies to the type/signature/declaration owner.
-                        if owner_type_deprecated && attribute_use_has_deprecated(attribute_use_tag)
-                        {
-                            self.signature_doc_map
-                                .entry(owner_syntax)
-                                .or_default()
-                                .deprecated = true;
+                        if owner_type_deprecated && deprecated_tag_message(tag).is_some() {
+                            let entry = self.signature_doc_map.entry(owner_syntax).or_default();
+                            entry.deprecated = true;
+                            entry.deprecated_message = owner_type_deprecated_message.clone();
                             self.doc_deprecated_owners.insert(owner_syntax);
                         }
                     }
@@ -1712,10 +1731,9 @@ impl FactsBuilder {
                     if let Some(owner_syntax) = owner_syntax
                         && owner_type_deprecated
                     {
-                        self.signature_doc_map
-                            .entry(owner_syntax)
-                            .or_default()
-                            .deprecated = true;
+                        let entry = self.signature_doc_map.entry(owner_syntax).or_default();
+                        entry.deprecated = true;
+                        entry.deprecated_message = owner_type_deprecated_message.clone();
                         self.doc_deprecated_owners.insert(owner_syntax);
                     }
                 }
@@ -1860,6 +1878,7 @@ impl FactsBuilder {
         super_types: Vec<LuaDocType>,
         generic_params: Vec<DocGenericParam>,
         deprecated: bool,
+        deprecated_message: Option<SmolStr>,
         alias_type: Option<LuaSyntaxId>,
         owner_syntax: Option<LuaSyntaxId>,
     ) {
@@ -1884,6 +1903,7 @@ impl FactsBuilder {
         def.generic_params = generic_params;
         def.alias_type = alias_type;
         def.deprecated = deprecated;
+        def.deprecated_message = deprecated_message;
         def.owner_syntax = owner_syntax;
         def.flags = type_def_flags(flag, self.is_meta);
         self.current_class = Some(def.id.clone());
@@ -1891,7 +1911,12 @@ impl FactsBuilder {
     }
 
     /// `---@field bar string` → named-type member (owner = current class `TypeDef` id).
-    fn collect_field_member(&mut self, field_tag: &LuaDocTagField, deprecated: bool) {
+    fn collect_field_member(
+        &mut self,
+        field_tag: &LuaDocTagField,
+        deprecated: bool,
+        deprecated_message: Option<SmolStr>,
+    ) {
         let Some(type_def_id) = self.current_class.clone() else {
             return;
         };
@@ -1925,6 +1950,7 @@ impl FactsBuilder {
             .get_type()
             .map(|doc_type| doc_type.get_syntax_id());
         member.deprecated = deprecated;
+        member.deprecated_message = deprecated_message;
         // Access visibility annotation: `---@field private pin string` (prefix) or `---@field x number @private` (trailing).
         member.visibility = field_tag
             .syntax()
@@ -1964,12 +1990,14 @@ impl FactsBuilder {
                 self.current_owner_syntax = Some(stat.get_syntax_id());
                 self.collect_local_stat(stat);
                 self.current_comment_deprecated = false;
+                self.current_comment_deprecated_message = None;
             }
             LuaAst::LuaAssignStat(stat) => {
                 self.push_scope(stat.get_range(), ScopeKind::AssignStat);
                 self.current_owner_syntax = Some(stat.get_syntax_id());
                 self.collect_assign_stat(stat);
                 self.current_comment_deprecated = false;
+                self.current_comment_deprecated_message = None;
             }
             LuaAst::LuaForStat(stat) => {
                 self.push_scope(stat.get_range(), ScopeKind::ForStat);
@@ -2004,6 +2032,7 @@ impl FactsBuilder {
                 self.current_owner_syntax = Some(stat.get_syntax_id());
                 self.collect_func_stat(stat);
                 self.current_comment_deprecated = false;
+                self.current_comment_deprecated_message = None;
             }
             LuaAst::LuaLocalFuncStat(stat) => {
                 // `local function f`: the name is registered in the **outer scope** (visible after the function ends),
@@ -2269,6 +2298,7 @@ impl FactsBuilder {
         member.is_method = is_method;
         member.implicit_self = implicit_self;
         member.deprecated = self.current_comment_deprecated;
+        member.deprecated_message = self.current_comment_deprecated_message.clone();
         // A `---@type` annotation on the assignment statement is also attached to the runtime member, as a fallback annotation for flow member assignment.
         if member.doc_type_syntax.is_none()
             && let Some(owner_syntax) = self.current_owner_syntax
@@ -2577,9 +2607,23 @@ impl FactsBuilder {
     }
 
     /// Inline `---@type` / `---@module` on table fields or member assignment
-    /// statements: attach to the LHS member(s) by key range.
+    /// statements, and `---@deprecated` on table fields: attach to the LHS
+    /// member(s) by key range.
+    ///
+    /// Table fields are collected before the comments inside the table are
+    /// visited during the tree walk, so their `---@deprecated` ownership is
+    /// resolved here, after the walk.
     fn assign_member_doc_types(&mut self, chunk: &LuaChunk) {
-        if self.doc_type_map.is_empty() && self.doc_module_map.is_empty() {
+        let has_table_field_deprecation = self.doc_deprecated_owners.iter().any(|owner| {
+            matches!(
+                owner.get_kind(),
+                LuaSyntaxKind::TableFieldAssign | LuaSyntaxKind::TableFieldValue
+            )
+        });
+        if self.doc_type_map.is_empty()
+            && self.doc_module_map.is_empty()
+            && !has_table_field_deprecation
+        {
             return;
         }
         let root = chunk.get_root();
@@ -2686,8 +2730,37 @@ impl FactsBuilder {
         for (index, type_syntax) in doc_type_assignments {
             self.members[index].doc_type_syntax = Some(type_syntax);
         }
+        let mut deprecated_assignments: Vec<(usize, Option<SmolStr>)> = Vec::new();
+        for owner in &self.doc_deprecated_owners {
+            if !matches!(
+                owner.get_kind(),
+                LuaSyntaxKind::TableFieldAssign | LuaSyntaxKind::TableFieldValue
+            ) {
+                continue;
+            }
+            let Some(node) = owner.to_node_from_root(&root) else {
+                continue;
+            };
+            let Some(field) = LuaTableField::cast(node) else {
+                continue;
+            };
+            let key_range = field_key_range(&field);
+            let Some(index) = self.members.iter().position(|member| {
+                matches!(member.source, MemberSource::TableField { .. })
+                    && member.id.member_key_range() == Some(key_range)
+            }) else {
+                continue;
+            };
+            deprecated_assignments.push((index, self.doc_deprecated_messages.get(owner).cloned()));
+        }
+
         for (index, module_path) in module_assignments {
             self.members[index].module_path = Some(module_path);
+        }
+        for (index, message) in deprecated_assignments {
+            let member = &mut self.members[index];
+            member.deprecated = true;
+            member.deprecated_message = message;
         }
     }
 
@@ -2703,6 +2776,7 @@ impl FactsBuilder {
                 }
                 decl.module_path = self.doc_module_map.get(&owner).cloned();
                 decl.deprecated = self.doc_deprecated_owners.contains(&owner);
+                decl.deprecated_message = self.doc_deprecated_messages.get(&owner).cloned();
                 decl.readonly = self.doc_readonly_owners.contains(&owner);
             }
         }
@@ -2950,14 +3024,64 @@ fn is_lsp_delayed_definition(tag: &LuaDocTagAttributeUse) -> bool {
     false
 }
 
-/// Whether the attribute-use tag contains `---@[deprecated]` or `---@[deprecated("message")]`.
-fn attribute_use_has_deprecated(tag: &LuaDocTagAttributeUse) -> bool {
-    tag.get_attribute_uses().any(|attribute_use| {
-        attribute_use
-            .get_type()
-            .and_then(|name_type| name_type.get_name_text())
-            .is_some_and(|name| name == "deprecated")
-    })
+/// If the tag is `---@deprecated [message]` or `---@[deprecated("message")]`,
+/// returns `Some(message)` where `None` means deprecated without a message.
+fn deprecated_tag_message(tag: &LuaDocTag) -> Option<Option<SmolStr>> {
+    match tag {
+        LuaDocTag::Deprecated(deprecated) => {
+            Some(deprecated.get_description().and_then(|description| {
+                normalize_deprecation_message(&description.get_description_text())
+            }))
+        }
+        LuaDocTag::AttributeUse(attribute_use_tag) => {
+            for attribute_use in attribute_use_tag.get_attribute_uses() {
+                let is_deprecated = attribute_use
+                    .get_type()
+                    .and_then(|name_type| name_type.get_name_text())
+                    .is_some_and(|name| name == "deprecated");
+                if is_deprecated {
+                    let message = attribute_use
+                        .get_arg_list()
+                        .and_then(|list| list.get_args().next())
+                        .and_then(literal_string)
+                        .and_then(|message| normalize_deprecation_message(message.as_str()));
+                    return Some(message);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn normalize_deprecation_message(text: &str) -> Option<SmolStr> {
+    let description = text.trim_start_matches(['#', '@']);
+    let mut result = String::new();
+    let mut start_with_one_space = None;
+    for mut line in description.lines() {
+        let indent_count = line.chars().take_while(|c| c.is_whitespace()).count();
+        if indent_count == line.len() {
+            result.push('\n');
+            continue;
+        }
+        if start_with_one_space.is_none() {
+            start_with_one_space = Some(indent_count == 1);
+        }
+        if let Some(true) = start_with_one_space
+            && let Some(c) = line.chars().next()
+            && c.is_whitespace()
+        {
+            line = &line[c.len_utf8()..];
+        }
+        result.push_str(line);
+        result.push('\n');
+    }
+    let trimmed = result.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(SmolStr::new(trimmed))
+    }
 }
 
 /// `---@[constructor("init", "Base", false, "doc")]` → constructor attributes.

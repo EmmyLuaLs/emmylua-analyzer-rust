@@ -15,9 +15,10 @@ use emmylua_code_analysis::{
     Signature, TypeDef, TypeDefKind, TypeVisibility, VariadicType, WorkspaceId,
 };
 use emmylua_parser::{
-    LuaAstNode, LuaCommentOwner, LuaDocDescription, LuaDocDescriptionOwner, LuaDocTagField,
-    LuaDocTagParam, LuaDocTagRaises, LuaDocTagReturn, LuaDocTagReturnOverload, LuaExpr, LuaStat,
-    LuaSyntaxId, LuaTableExpr, LuaTableField, VisibilityKind,
+    LuaAstNode, LuaAstToken, LuaComment, LuaCommentOwner, LuaDocDescription,
+    LuaDocDescriptionOwner, LuaDocTag, LuaDocTagField, LuaDocTagParam, LuaDocTagRaises,
+    LuaDocTagReturn, LuaDocTagReturnOverload, LuaExpr, LuaStat, LuaSyntaxId, LuaTableExpr,
+    LuaTableField, VisibilityKind,
 };
 use rowan::TextRange;
 
@@ -74,13 +75,24 @@ pub struct DocLoc {
     pub line: usize,
 }
 
+/// A documented doc tag (for example `---@see` or a custom tag).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocTagContent {
+    pub tag_name: String,
+    pub content: String,
+}
+
 /// Property annotations attached to a declaration, type or member.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DocProperty {
     pub visibility: Option<VisibilityKind>,
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]` / `---@[deprecated("message")]`.
+    pub deprecation_reason: Option<String>,
     /// Doc-comment text attached to the owner (prose before the `---@` tags).
     pub description: Option<String>,
+    /// Extra documented tags (`@see`, custom tags) attached to the owner.
+    pub tag_content: Option<Vec<DocTagContent>>,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -305,9 +317,16 @@ impl DocModel {
                     DocProperty {
                         visibility: type_visibility(def.visibility),
                         deprecated: def.deprecated,
+                        deprecation_reason: def
+                            .deprecated_message
+                            .as_ref()
+                            .map(|message| message.to_string()),
                         description: def
                             .owner_syntax
                             .and_then(|owner| doc_comment_description(&model, file_id, owner)),
+                        tag_content: def.owner_syntax.and_then(|owner| {
+                            doc_comment_tag_content_for_owner(&model, file_id, owner)
+                        }),
                     },
                 );
             }
@@ -322,7 +341,12 @@ impl DocModel {
                     DocProperty {
                         visibility: Some(member.visibility),
                         deprecated: member.deprecated,
+                        deprecation_reason: member
+                            .deprecated_message
+                            .as_ref()
+                            .map(|message| message.to_string()),
                         description: member_description(&model, member),
+                        tag_content: member_tag_content(&model, member),
                     },
                 );
             }
@@ -337,9 +361,16 @@ impl DocModel {
                     DocProperty {
                         visibility: None,
                         deprecated: decl.deprecated,
+                        deprecation_reason: decl
+                            .deprecated_message
+                            .as_ref()
+                            .map(|message| message.to_string()),
                         description: decl
                             .owner_syntax
                             .and_then(|owner| doc_comment_description(&model, file_id, owner)),
+                        tag_content: decl.owner_syntax.and_then(|owner| {
+                            doc_comment_tag_content_for_owner(&model, file_id, owner)
+                        }),
                     },
                 );
                 if let Some(owner_syntax) = decl.owner_syntax {
@@ -584,11 +615,15 @@ impl DocModel {
                 .as_ref()
                 .and_then(|owner| properties.get(owner).cloned())
                 .unwrap_or_default();
-            if property.description.is_none()
-                && let ModuleExport::Expr { value_syntax } = &source.module_export
-            {
-                property.description =
-                    value_owner_description(&model, source.file_id, *value_syntax);
+            if let ModuleExport::Expr { value_syntax } = &source.module_export {
+                if property.description.is_none() {
+                    property.description =
+                        value_owner_description(&model, source.file_id, *value_syntax);
+                }
+                if property.tag_content.is_none() {
+                    property.tag_content =
+                        value_owner_tag_content(&model, source.file_id, *value_syntax);
+                }
             }
             let module_name = module_name_by_file
                 .get(&source.file_id)
@@ -1028,7 +1063,12 @@ fn project_member(
         property: DocProperty {
             visibility: Some(member.visibility),
             deprecated: member.deprecated,
+            deprecation_reason: member
+                .deprecated_message
+                .as_ref()
+                .map(|message| message.to_string()),
             description,
+            tag_content: member_tag_content(model, member),
         },
         is_method: member.is_method,
         loc: make_loc(model, file_paths, file_id, key_range),
@@ -1258,6 +1298,88 @@ fn member_description(model: &SemanticModel<'_>, member: &Member) -> Option<Stri
     None
 }
 
+/// Extra documented tags (`@see`, custom tags) attached to a doc comment.
+fn doc_comment_tag_content(comment: &LuaComment) -> Option<Vec<DocTagContent>> {
+    let mut tags = Vec::new();
+    for tag in comment.get_doc_tags() {
+        match tag {
+            LuaDocTag::See(see) => {
+                let Some(see_content) = see.get_see_content() else {
+                    continue;
+                };
+                let mut content = see_content.get_text().trim().to_string();
+                if let Some(description) = see.get_description() {
+                    let description = preprocess_description(&description.get_description_text());
+                    if !description.is_empty() {
+                        if !content.is_empty() {
+                            content.push(' ');
+                        }
+                        content.push_str(&description);
+                    }
+                }
+                tags.push(DocTagContent {
+                    tag_name: "see".to_string(),
+                    content,
+                });
+            }
+            LuaDocTag::Other(other) => {
+                let Some(tag_name) = other.get_tag_name() else {
+                    continue;
+                };
+                let content = other
+                    .get_description()
+                    .map(|description| preprocess_description(&description.get_description_text()))
+                    .unwrap_or_default();
+                tags.push(DocTagContent { tag_name, content });
+            }
+            _ => {}
+        }
+    }
+    (!tags.is_empty()).then_some(tags)
+}
+
+/// Extra documented tags attached to the statement that owns a declaration or type.
+fn doc_comment_tag_content_for_owner(
+    model: &SemanticModel<'_>,
+    file_id: FileId,
+    owner_syntax: LuaSyntaxId,
+) -> Option<Vec<DocTagContent>> {
+    let tree = model.syntax_tree_of(file_id)?;
+    let node = owner_syntax.to_node_from_root(&tree.get_red_root())?;
+    let stat = LuaStat::cast(node)?;
+    let comment = stat.get_left_comment()?;
+    doc_comment_tag_content(&comment)
+}
+
+/// Extra documented tags attached to a member's own statement or table field.
+///
+/// `---@field` members own only their field tag, not the surrounding class
+/// comment, so class-level `@see`/custom tags stay on the type.
+fn member_tag_content(model: &SemanticModel<'_>, member: &Member) -> Option<Vec<DocTagContent>> {
+    let file_id = member_file_id(&member.id);
+    let tree = model.syntax_tree_of(file_id)?;
+    let node = member
+        .value_syntax?
+        .to_node_from_root(&tree.get_red_root())?;
+    if node
+        .ancestors()
+        .any(|ancestor| LuaDocTagField::cast(ancestor).is_some())
+    {
+        return None;
+    }
+    if let Some(field) = node.ancestors().find_map(LuaTableField::cast) {
+        let comment = field.get_left_comment()?;
+        return doc_comment_tag_content(&comment);
+    }
+    for ancestor in node.ancestors().skip(1) {
+        if let Some(stat) = LuaStat::cast(ancestor) {
+            let comment = stat.get_left_comment()?;
+            return doc_comment_tag_content(&comment);
+        }
+    }
+    None
+}
+
 /// Extracts and normalizes the prose of a doc-comment description.
 fn doc_description(description: Option<LuaDocDescription>) -> Option<String> {
     description
@@ -1265,11 +1387,11 @@ fn doc_description(description: Option<LuaDocDescription>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-fn value_owner_description(
+fn value_owner_comment(
     model: &SemanticModel<'_>,
     file_id: FileId,
     value_syntax: LuaSyntaxId,
-) -> Option<String> {
+) -> Option<LuaComment> {
     let tree = model.syntax_tree_of(file_id)?;
     let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
     for ancestor in node.ancestors().skip(1) {
@@ -1277,11 +1399,28 @@ fn value_owner_description(
             return None;
         }
         if let Some(stat) = LuaStat::cast(ancestor) {
-            let comment = stat.get_left_comment()?;
-            return doc_description(comment.get_description());
+            return stat.get_left_comment();
         }
     }
     None
+}
+
+fn value_owner_description(
+    model: &SemanticModel<'_>,
+    file_id: FileId,
+    value_syntax: LuaSyntaxId,
+) -> Option<String> {
+    let comment = value_owner_comment(model, file_id, value_syntax)?;
+    doc_description(comment.get_description())
+}
+
+fn value_owner_tag_content(
+    model: &SemanticModel<'_>,
+    file_id: FileId,
+    value_syntax: LuaSyntaxId,
+) -> Option<Vec<DocTagContent>> {
+    let comment = value_owner_comment(model, file_id, value_syntax)?;
+    doc_comment_tag_content(&comment)
 }
 
 /// Docs attached to a statement owner (declaration / type definition).
@@ -1502,6 +1641,15 @@ fn dedupe_members(members: Vec<DocMember>) -> Vec<DocMember> {
             }
             if existing.property.description.is_none() {
                 existing.property.description = member.property.description;
+            }
+            if existing.property.deprecated || member.property.deprecated {
+                existing.property.deprecated = true;
+                if existing.property.deprecation_reason.is_none() {
+                    existing.property.deprecation_reason = member.property.deprecation_reason;
+                }
+            }
+            if existing.property.tag_content.is_none() {
+                existing.property.tag_content = member.property.tag_content;
             }
             continue;
         }
