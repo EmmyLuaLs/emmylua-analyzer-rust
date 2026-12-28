@@ -11,7 +11,7 @@ use super::prelude::*;
 use super::result_pack::{ResultPack, can_expand_results};
 use crate::LuaTypeIdentifier;
 use crate::check::checker::param_count::first_param_is_self;
-use crate::format_string::Value;
+use crate::format_string::{Value, version};
 use crate::semantic_db::flow::{FlowAntecedent, FlowEffect, FlowId, FlowNodeKind, LuaClosureId};
 
 impl SemanticModel<'_> {
@@ -88,9 +88,9 @@ impl SemanticModel<'_> {
         let number = source.token::<LuaNumberToken>()?;
         let text = number.get_text();
         let value = if text.contains('_') {
-            Value::String(&text.replace('_', "")).number()?
+            Value::String(&text.replace('_', "")).number_for(&version(self))?
         } else {
-            Value::String(text).number()?
+            Value::String(text).number_for(&version(self))?
         };
         Some(if negative { -value } else { value })
     }
@@ -440,7 +440,7 @@ impl SemanticModel<'_> {
                 .ok_or(LuaType::Unknown)?;
             let writer = LuaClosureId::from_node(&node);
             if !writer.get_range().contains(offset)
-                && self.format_capture_may_run(writer, source, offset)
+                && self.format_capture_may_run(writer, source.get_range().end(), offset)
             {
                 return Err(LuaType::Unknown);
             }
@@ -453,7 +453,7 @@ impl SemanticModel<'_> {
     fn format_capture_may_run(
         &self,
         writer: LuaClosureId,
-        source: LuaSyntaxId,
+        since: TextSize,
         offset: TextSize,
     ) -> bool {
         let Some(decl) = self
@@ -463,9 +463,9 @@ impl SemanticModel<'_> {
         else {
             return true;
         };
-        self.decl_references(&decl.id).iter().any(|id| {
-            source.get_range().end() <= id.get_range().start() && id.get_range().end() <= offset
-        })
+        self.decl_references(&decl.id)
+            .iter()
+            .any(|id| since <= id.get_range().start() && id.get_range().end() <= offset)
     }
 
     /// Only follow unannotated names in this file, always to an earlier expression.
@@ -649,13 +649,15 @@ impl SemanticModel<'_> {
         } else {
             self.format_reaching_value(&tree, offset, initial, |flow| writes.get(&flow).copied())?
         };
-        let Some(value) = value else { return Ok(None) };
+        // A library member has no initializer here, but a closure can still replace it.
+        let since = value.map(|id| id.get_range().end()).unwrap_or_default();
         if captured
             .into_iter()
-            .any(|writer| self.format_capture_may_run(writer, value, offset))
+            .any(|writer| self.format_capture_may_run(writer, since, offset))
         {
             return Err(LuaType::Unknown);
         }
+        let Some(value) = value else { return Ok(None) };
         let expr = value
             .to_node_from_root(&root)
             .and_then(LuaExpr::cast)

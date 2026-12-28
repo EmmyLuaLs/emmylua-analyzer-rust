@@ -246,6 +246,22 @@ fn format_library_replacement_applies_to_closures_and_string_methods() {
 }
 
 #[test]
+fn format_library_replacement_in_a_called_function() {
+    let source = r#"
+        local lib = string
+        local original = lib.format
+        local function install() lib.format = print end
+        string.format("%d", 1)
+        install()
+        string.format("%d", false)
+        local plain = ("%d"):format(false)
+        string.format = original
+        lib.format("%d", 2)
+    "#;
+    assert_eq!(bindings(source), [Some(1), None, None, Some(1)]);
+}
+
+#[test]
 fn format_calls_through_local_table_exports() {
     let source = r#"
         local api = { emit = string.format }

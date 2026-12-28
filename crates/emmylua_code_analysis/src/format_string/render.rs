@@ -17,17 +17,24 @@ impl Value<'_> {
             }
             Self::Nil => "nil".to_owned(),
             Self::Boolean(b) => b.to_string(),
-            Self::Integer(_) | Self::Number(_) if legacy => {
-                decimal(self.number().filter(|n| n.is_finite())?, 'g', 14, false)?
-            }
+            Self::Integer(_) | Self::Number(_) if legacy => decimal(
+                self.number_for(version).filter(|n| n.is_finite())?,
+                'g',
+                14,
+                false,
+            )?,
             Self::Integer(i64::MIN) if quoted => "0x8000000000000000".to_owned(),
             Self::Integer(i) => i.to_string(),
             Self::Number(n) if n.is_finite() => {
                 if quoted {
                     return Some(hex_float(n));
                 }
-                // Lua's default double-to-string conversion uses 14 significant digits.
-                let mut s = decimal(n, 'g', 14, false)?;
+                // Lua 5.5 retries with 17 digits when 15 cannot round-trip the value.
+                let round_trip = *version >= LuaVersionNumber::new(5, 5, 0);
+                let mut s = decimal(n, 'g', if round_trip { 15 } else { 14 }, false)?;
+                if round_trip && s.parse::<f64>().ok()? != n {
+                    s = decimal(n, 'g', 17, false)?;
+                }
                 if !s.contains(['.', 'e']) {
                     s.push_str(".0");
                 }
@@ -46,19 +53,16 @@ impl Value<'_> {
     fn format_integer(self, version: &LuaVersionNumber, spec: &FormatSpec) -> Option<i64> {
         if spec.requires_unsigned(version) {
             // Lua 5.2 builds can use either 32 or 64 bits. Preview only portable values.
-            return u32::try_from(self.unsigned()?).ok().map(i64::from);
+            return u32::try_from(self.unsigned(version)?).ok().map(i64::from);
         }
-        if *version == LuaVersionNumber::new(5, 1, 0)
-            && matches!(spec.conversion, 'u' | 'o' | 'x' | 'X')
-        {
+        let n = self.integer(version)?;
+        match (version.major, version.minor, spec.conversion) {
+            // On Lua 5.1/5.2 the signed range depends on the build.
+            (5, 1 | 2, 'd' | 'i') => i32::try_from(n).ok().map(i64::from),
             // Stock Lua 5.1 formats unsigned values as C unsigned long.
-            let n = Self::Number(self.number_for(version)?.trunc()).integer()?;
-            return Some(n as std::ffi::c_ulong as i64);
+            (5, 1, 'u' | 'o' | 'x' | 'X') => Some(n as std::ffi::c_ulong as i64),
+            _ => Some(n),
         }
-        if *version == LuaVersionNumber::LUA_JIT {
-            return Self::Number(self.number_for(version)?).integer();
-        }
-        self.integer()
     }
 }
 
@@ -85,8 +89,15 @@ pub(super) fn render_version(
         'q' => return value.text(version, true),
         's' => {
             let mut text = value.text(version, false)?;
-            if spec.has_modifiers() && text.contains('\0') {
-                return None;
+            if let Some(zero) = text.find('\0') {
+                // Lua 5.1/5.2 use C strings except for long values without precision.
+                if matches!((version.major, version.minor), (5, 1 | 2)) {
+                    if text.len() < 100 || spec.precision.is_some() {
+                        text.truncate(zero);
+                    }
+                } else if *version != LuaVersionNumber::LUA_JIT && spec.has_modifiers() {
+                    return None;
+                }
             }
             if let Some(limit) = spec.precision {
                 // Precision counts bytes. A partial UTF-8 character cannot be displayed.
@@ -151,7 +162,15 @@ pub(super) fn render_version(
         }
         _ => return None,
     };
-    Some(pad(spec, prefix, &body, zero_pad))
+    let mut text = pad(spec, prefix, &body, zero_pad);
+    // Lua 5.1 takes the C string length after padding a character.
+    if c == 'c'
+        && *version == LuaVersionNumber::new(5, 1, 0)
+        && let Some(zero) = text.find('\0')
+    {
+        text.truncate(zero);
+    }
+    Some(text)
 }
 
 fn non_finite(version: &LuaVersionNumber, spec: &FormatSpec, n: f64) -> Option<String> {
@@ -357,6 +376,52 @@ mod tests {
             render_version(&lua52, &spec('u'), String("-0.5")).as_deref(),
             Some("0")
         );
+    }
+
+    #[test]
+    fn lua55_preserves_significant_digits_in_string_conversions() {
+        let lua55 = LuaVersionNumber::new(5, 5, 0);
+        let preview = |n| render_version(&lua55, &spec('s'), Number(n));
+        assert_eq!(preview(1e14).as_deref(), Some("100000000000000.0"));
+        assert_eq!(
+            preview(1.0000000000000002).as_deref(),
+            Some("1.0000000000000002")
+        );
+        assert_eq!(render(&spec('s'), Number(1e14)).as_deref(), Some("1e+14"));
+    }
+
+    #[test]
+    fn zero_bytes_follow_the_runtime() {
+        let lua51 = LuaVersionNumber::new(5, 1, 0);
+        let lua52 = LuaVersionNumber::new(5, 2, 0);
+        let long = format!("a\0{}", "b".repeat(98));
+        for version in [&lua51, &lua52] {
+            let preview = |s| render_version(version, &spec('s'), String(s));
+            assert_eq!(preview(&long[..99]).as_deref(), Some("a"));
+            assert_eq!(preview(&long).as_deref(), Some(long.as_str()));
+        }
+        assert_eq!(
+            render_version(&lua51, &spec('c'), Integer(0)).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            render_version(&lua52, &spec('c'), Integer(0)).as_deref(),
+            Some("\0")
+        );
+    }
+
+    #[test]
+    fn legacy_signed_previews_use_the_portable_range() {
+        let large = String("0xFFFFFFFF");
+        for minor in [1, 2] {
+            let version = LuaVersionNumber::new(5, minor, 0);
+            assert_eq!(render_version(&version, &spec('d'), large), None);
+            assert_eq!(
+                render_version(&version, &spec('i'), Integer(-2147483649)),
+                None
+            );
+        }
+        assert_eq!(render(&spec('d'), large).as_deref(), Some("4294967295"));
     }
 
     #[test]

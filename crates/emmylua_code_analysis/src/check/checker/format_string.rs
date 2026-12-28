@@ -152,8 +152,8 @@ impl Expected {
 
     fn accepts(self, model: &SemanticModel, ty: &LuaType) -> bool {
         let accepts_value = |value: Value| match self {
-            Self::Integer => value.integer().is_some(),
-            Self::Unsigned => value.unsigned().is_some(),
+            Self::Integer => value.integer(&version(model)).is_some(),
+            Self::Unsigned => value.unsigned(&version(model)).is_some(),
             Self::Number => value.number_for(&version(model)).is_some(),
             _ => true,
         };

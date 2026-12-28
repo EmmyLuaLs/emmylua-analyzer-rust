@@ -11,29 +11,38 @@ pub enum Value<'a> {
     Nil,
 }
 
-fn trim_number(text: &str) -> &str {
-    text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b')
-}
-
-// Lua tries integer conversion first, so "-0" is zero but "-0.0" keeps its sign.
-fn numeric_string(text: &str) -> Option<Value<'static>> {
-    let text = trim_number(text);
-    if let Ok(n) = text.parse() {
+fn numeric_string(text: &str, version: &LuaVersionNumber) -> Option<Value<'static>> {
+    let text = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    // Only Lua 5.3+ tries integers first and wraps hexadecimal integers at 64 bits.
+    let integers = *version >= LuaVersionNumber::new(5, 3, 0);
+    if integers && let Ok(n) = text.parse() {
         return Some(Value::Integer(n));
     }
     let magnitude = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let negative = text.starts_with('-');
+    // LuaJIT 2.1 accepts a sign before the binary prefix.
+    if *version == LuaVersionNumber::LUA_JIT
+        && let Some(bits) = magnitude
+            .strip_prefix("0b")
+            .or_else(|| magnitude.strip_prefix("0B"))
+        && bits.starts_with(['0', '1'])
+    {
+        let n = u64::from_str_radix(bits, 2).ok()? as f64;
+        return Some(Value::Number(if negative { -n } else { n }));
+    }
     let Some(hex) = magnitude
         .strip_prefix("0x")
         .or_else(|| magnitude.strip_prefix("0X"))
     else {
-        // Decimal overflow is numeric, but spellings like inf and NaN are not.
-        if !matches!(magnitude.as_bytes().first(), Some(b'0'..=b'9' | b'.')) {
+        // Only Lua 5.1 and LuaJIT accept inf, infinity and nan as numeric strings.
+        if *version >= LuaVersionNumber::new(5, 2, 0)
+            && !matches!(magnitude.as_bytes().first(), Some(b'0'..=b'9' | b'.'))
+        {
             return None;
         }
         return text.parse().ok().map(Value::Number);
     };
-    let negative = text.starts_with('-');
-    if !hex.contains(['.', 'p', 'P']) {
+    if integers && !hex.contains(['.', 'p', 'P']) {
         let n = hex.chars().try_fold(0i64, |n, c| {
             Some(n.wrapping_mul(16).wrapping_add(c.to_digit(16)? as i64))
         })?;
@@ -81,51 +90,31 @@ fn parse_hex_float(hex: &str) -> Option<f64> {
 
 impl Value<'_> {
     pub(crate) fn number_for(self, version: &LuaVersionNumber) -> Option<f64> {
-        if *version <= LuaVersionNumber::new(5, 1, 0)
-            && let Self::String(text) = self
-        {
-            let text = trim_number(text);
-            // Lua 5.1 and LuaJIT also accept inf, infinity and nan.
-            if let Ok(n) = text.parse() {
-                return Some(n);
-            }
-            // LuaJIT 2.1 accepts signed binary strings, with the sign before 0b.
-            let magnitude = text.strip_prefix(['+', '-']).unwrap_or(text);
-            if *version == LuaVersionNumber::LUA_JIT
-                && let Some(bits) = magnitude
-                    .strip_prefix("0b")
-                    .or_else(|| magnitude.strip_prefix("0B"))
-                && bits.starts_with(['0', '1'])
-            {
-                let n = u64::from_str_radix(bits, 2).ok()? as f64;
-                return Some(if text.starts_with('-') { -n } else { n });
-            }
-        }
-        self.number()
-    }
-
-    pub(crate) fn number(self) -> Option<f64> {
         match self {
             Self::Integer(i) => Some(i as f64),
             Self::Number(n) => Some(n),
-            Self::String(s) => numeric_string(s)?.number(),
+            Self::String(s) => numeric_string(s, version)?.number_for(version),
             _ => None,
         }
     }
 
     // Lua 5.2 truncates before checking the unsigned range, so -0.5 becomes zero.
-    pub(crate) fn unsigned(self) -> Option<u64> {
-        let n = self.number()?.trunc();
+    pub(crate) fn unsigned(self, version: &LuaVersionNumber) -> Option<u64> {
+        let n = self.number_for(version)?.trunc();
         (0.0..u64::MAX as f64).contains(&n).then_some(n as u64)
     }
 
-    pub(crate) fn integer(self) -> Option<i64> {
-        match self {
-            Self::Integer(i) => return Some(i),
-            Self::String(s) => return numeric_string(s)?.integer(),
-            _ => {}
-        }
-        let n = self.number()?;
+    pub(crate) fn integer(self, version: &LuaVersionNumber) -> Option<i64> {
+        let n = if *version < LuaVersionNumber::new(5, 3, 0) {
+            self.number_for(version)?.trunc()
+        } else {
+            match self {
+                Self::Integer(i) => return Some(i),
+                Self::String(s) => return numeric_string(s, version)?.integer(version),
+                Self::Number(n) => n,
+                _ => return None,
+            }
+        };
         // i64::MAX as f64 rounds up to 2^63, so the upper bound is exclusive.
         (n.fract() == 0.0 && ((i64::MIN as f64)..(i64::MAX as f64)).contains(&n))
             .then_some(n as i64)
@@ -134,27 +123,50 @@ impl Value<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::Value::*;
+    use super::{LuaVersionNumber, Value::*};
 
     #[test]
     fn numeric_strings_try_integer_conversion_before_float() {
-        assert_eq!(String("\x0b42\x0b").integer(), Some(42));
-        assert!(String("-0").number().unwrap().is_sign_positive());
-        assert!(String("-0.0").number().unwrap().is_sign_negative());
-        assert_eq!(String("1e309").number(), Some(f64::INFINITY));
-        assert_eq!(String("1e309").integer(), None);
-        assert_eq!(String("inf").number(), None);
-        assert_eq!(String("-NaN").number(), None);
+        let lua54 = LuaVersionNumber::new(5, 4, 0);
+        assert_eq!(String("\x0b42\x0b").integer(&lua54), Some(42));
+        assert!(String("-0").number_for(&lua54).unwrap().is_sign_positive());
+        assert!(
+            String("-0.0")
+                .number_for(&lua54)
+                .unwrap()
+                .is_sign_negative()
+        );
+        assert_eq!(String("1e309").number_for(&lua54), Some(f64::INFINITY));
+        assert_eq!(String("1e309").integer(&lua54), None);
+        assert_eq!(String("inf").number_for(&lua54), None);
+        assert_eq!(String("-NaN").number_for(&lua54), None);
+    }
+
+    #[test]
+    fn hexadecimal_strings_wrap_only_on_integer_runtimes() {
+        let hex = String("0xFFFFFFFFFFFFFFFF");
+        for version in [
+            LuaVersionNumber::new(5, 1, 0),
+            LuaVersionNumber::new(5, 2, 0),
+            LuaVersionNumber::LUA_JIT,
+        ] {
+            assert_eq!(hex.number_for(&version), Some(18446744073709551616.0));
+        }
+        assert_eq!(hex.number_for(&LuaVersionNumber::new(5, 3, 0)), Some(-1.0));
     }
 
     #[test]
     fn numeric_strings_use_lua_hex_syntax() {
-        assert_eq!(String(" 0x12 ").integer(), Some(18));
-        assert_eq!(String("-0x1.fp2").number(), Some(-7.75));
-        assert_eq!(String("-0x1.fp2").integer(), None);
-        assert_eq!(String("0x1p-1074").number(), Some(f64::from_bits(1)));
-        assert_eq!(String("0x").number(), None);
-        assert_eq!(String("0x.").number(), None);
-        assert_eq!(String("0xffp").number(), None);
+        let lua54 = LuaVersionNumber::new(5, 4, 0);
+        assert_eq!(String(" 0x12 ").integer(&lua54), Some(18));
+        assert_eq!(String("-0x1.fp2").number_for(&lua54), Some(-7.75));
+        assert_eq!(String("-0x1.fp2").integer(&lua54), None);
+        assert_eq!(
+            String("0x1p-1074").number_for(&lua54),
+            Some(f64::from_bits(1))
+        );
+        assert_eq!(String("0x").number_for(&lua54), None);
+        assert_eq!(String("0x.").number_for(&lua54), None);
+        assert_eq!(String("0xffp").number_for(&lua54), None);
     }
 }
