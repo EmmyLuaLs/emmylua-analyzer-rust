@@ -1,5 +1,3 @@
-use std::sync::Mutex;
-
 use emmylua_code_analysis::{DeclKind, EmmyLuaAnalysis};
 use lsp_types::{SymbolKind, WorkspaceSymbol, WorkspaceSymbolResponse};
 use tokio_util::sync::CancellationToken;
@@ -18,18 +16,18 @@ pub fn build_workspace_symbols(
     query: String,
     cancel_token: CancellationToken,
 ) -> Option<WorkspaceSymbolResponse> {
-    let symbols = Mutex::new(Vec::new());
-    analysis.db().parallel_for_each_file(|file_id, model| {
+    let mut symbols = Vec::new();
+    for file_id in analysis.db().file_ids() {
         if cancel_token.is_cancelled() {
-            return;
+            break;
         }
+        let model = analysis.semantic_model(file_id);
         let Some(document) = model.document(file_id) else {
-            return;
+            continue;
         };
         let Some(uri) = document.get_uri() else {
-            return;
+            continue;
         };
-        let mut symbols = symbols.lock().expect("workspace symbols lock");
         if let Some(decls) = model.decls() {
             for decl in decls.iter() {
                 if !matches!(decl.kind, DeclKind::Global) {
@@ -75,8 +73,6 @@ pub fn build_workspace_symbols(
                 });
             }
         }
-    });
-    Some(WorkspaceSymbolResponse::Nested(
-        symbols.into_inner().expect("workspace symbols lock"),
-    ))
+    }
+    Some(WorkspaceSymbolResponse::Nested(symbols))
 }

@@ -1,10 +1,10 @@
 //! WP1.2 incremental-vs-fresh differential regressions.
 //!
-//! WP1.2 phase 1 intentionally disables dependency-key selective reference
-//! refresh and falls back to a full derived-cache rebuild whenever a file is
-//! written or removed. These tests compare the incremental database against a
-//! database built from the final texts for the known invalidation gaps and for
-//! a deterministic random operation sequence.
+//! Same-path content edits update the changed file in place and refresh only
+//! dependent reference indexes; structural changes fall back to a full derived
+//! cache rebuild. These tests compare the incremental database against one
+//! built from the final texts for known invalidation gaps and for a
+//! deterministic random operation sequence.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -460,6 +460,52 @@ end
 }
 
 #[test]
+fn exported_member_return_inference_change_refreshes_consumer() {
+    let defs_id = FileId::new(619);
+    let use_id = FileId::new(620);
+    let initial = "\
+---@class MemberReturnFoo
+---@field hit integer
+local MemberReturnFoo = {}
+---@class MemberReturnBar
+---@field shot string
+local MemberReturnBar = {}
+---@class MemberFactory
+local MemberFactory = {}
+function MemberFactory.make()
+    return MemberReturnFoo
+end
+return MemberFactory
+";
+    let updated = initial.replace("return MemberReturnFoo", "return MemberReturnBar");
+    let mut files = BTreeMap::new();
+    files.insert(
+        defs_id,
+        FileState {
+            path: diff_root().join("member_return_type.lua"),
+            text: initial.to_string(),
+        },
+    );
+    files.insert(
+        use_id,
+        FileState {
+            path: diff_root().join("member_return_type_use.lua"),
+            text: "local Factory = require(\"member_return_type\")\nlocal value = Factory.make().hit\nreturn value\n"
+                .to_string(),
+        },
+    );
+    let mut db = build_fresh(&files);
+    db.set_file(defs_id, Some(files[&defs_id].path.clone()), updated.clone());
+    files.get_mut(&defs_id).expect("defs file").text = updated;
+
+    assert_incremental_matches_fresh(
+        &db,
+        &files,
+        "member return inference change refreshes consumer",
+    );
+}
+
+#[test]
 fn type_alias_target_change_refreshes_chained_member_references() {
     let defs_id = FileId::new(609);
     let use_id = FileId::new(610);
@@ -579,6 +625,99 @@ return LeafValue
     db.set_file(leaf_id, Some(files[&leaf_id].path.clone()), updated.clone());
     files.get_mut(&leaf_id).expect("leaf file").text = updated;
     assert_incremental_matches_fresh(&db, &files, "require re-export chain refreshes consumer");
+}
+
+#[test]
+fn require_alias_member_reference_refreshes_after_export_edit() {
+    let lib_id = FileId::new(616);
+    let provider_id = FileId::new(617);
+    let consumer_id = FileId::new(618);
+    let mut files = BTreeMap::new();
+    files.insert(
+        lib_id,
+        FileState {
+            path: diff_root().join("direct_require_lib.lua"),
+            text: "local Lib = {}\nreturn Lib\n".to_string(),
+        },
+    );
+    files.insert(
+        provider_id,
+        FileState {
+            path: diff_root().join("direct_require_provider.lua"),
+            text: "local Lib = require(\"direct_require_lib\")\n".to_string(),
+        },
+    );
+    files.insert(
+        consumer_id,
+        FileState {
+            path: diff_root().join("require_alias_consumer.lua"),
+            text: "local Lib = require(\"direct_require_lib\")\nlocal value = Lib.extra\nreturn value\n"
+                .to_string(),
+        },
+    );
+    let mut db = build_fresh(&files);
+    let provider_path = files[&provider_id].path.clone();
+    let updated = "local Lib = require(\"direct_require_lib\")\nfunction Lib.extra() end\n";
+    db.set_file(provider_id, Some(provider_path), updated.to_string());
+    files.get_mut(&provider_id).expect("provider file").text = updated.to_string();
+
+    assert_incremental_matches_fresh(&db, &files, "direct require member reference");
+    let extra = db
+        .file_facts_of(provider_id)
+        .expect("provider facts")
+        .members
+        .iter()
+        .find(|member| member.key.to_path() == "extra")
+        .expect("provider extra member");
+    assert!(
+        db.member_reference_ranges(&extra.id)
+            .iter()
+            .any(|(file_id, _)| *file_id == consumer_id),
+        "consumer reference must refresh when the provider publishes via a require alias"
+    );
+}
+
+#[test]
+fn comment_only_edit_does_not_refresh_consumers() {
+    let defs_id = FileId::new(621);
+    let use_id = FileId::new(622);
+    let initial = "\
+---@class StableProvider
+---@field hit integer
+local StableProvider = {}
+return StableProvider
+";
+    let mut files = BTreeMap::new();
+    files.insert(
+        defs_id,
+        FileState {
+            path: diff_root().join("stable_provider.lua"),
+            text: initial.to_string(),
+        },
+    );
+    files.insert(
+        use_id,
+        FileState {
+            path: diff_root().join("stable_provider_use.lua"),
+            text: "local Stable = require(\"stable_provider\")\nlocal value = Stable.hit\nreturn value\n"
+                .to_string(),
+        },
+    );
+    let mut db = build_fresh(&files);
+    let consumer_before = Arc::clone(&db.file_cache(use_id).expect("consumer cache").references);
+
+    let updated = format!("{initial}-- comment-only edit\n");
+    db.set_file(defs_id, Some(files[&defs_id].path.clone()), updated.clone());
+    files.get_mut(&defs_id).expect("defs file").text = updated;
+
+    assert_incremental_matches_fresh(&db, &files, "comment-only edit");
+    assert!(
+        Arc::ptr_eq(
+            &consumer_before,
+            &db.file_cache(use_id).expect("consumer cache").references
+        ),
+        "a comment-only edit must not rebuild unchanged consumer references"
+    );
 }
 
 #[test]

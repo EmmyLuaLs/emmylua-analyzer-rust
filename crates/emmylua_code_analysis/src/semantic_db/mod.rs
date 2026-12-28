@@ -24,9 +24,7 @@ use lsp_types::Uri;
 
 use crate::vfs::file_path_to_uri;
 use crate::vfs::{LuaDocument, Vfs};
-use crate::{
-    Emmyrc, FileData, FileId, SemanticModel, WorkspaceFolder, WorkspaceImport, uri_to_file_path,
-};
+use crate::{Emmyrc, FileData, FileId, WorkspaceFolder, WorkspaceImport, uri_to_file_path};
 pub use def::*;
 use inputs::{WorkspaceRoot, language_level_to_version};
 use serde::{Deserialize, Serialize};
@@ -54,8 +52,6 @@ pub struct SemanticDatabase {
     /// new epoch even if its generation values overlap.
     revision_epoch: u64,
     revision_generation: u64,
-    /// Bounded executor for parallel per-file queries.
-    compute: crate::compute::Compute,
     // ── Plain config/data ──
     config: Option<Arc<Emmyrc>>,
     /// Main workspace root (used for require module name fallback).
@@ -96,7 +92,6 @@ impl Default for SemanticDatabase {
         Self {
             revision_epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             revision_generation: 0,
-            compute: crate::compute::Compute::inline(),
             config: None,
             main_root: None,
             workspace_roots: Arc::from(Vec::<WorkspaceRoot>::new()),
@@ -155,10 +150,6 @@ impl SemanticDatabase {
             .revision_generation
             .checked_add(1)
             .expect("semantic revision overflow");
-    }
-
-    pub(crate) fn set_compute(&mut self, compute: crate::compute::Compute) {
-        self.compute = compute;
     }
 
     pub(crate) fn file_data(&self, file_id: FileId) -> Option<&FileData> {
@@ -406,27 +397,6 @@ impl SemanticDatabase {
             .as_ref()
             .map(|config| config.strict.array_index)
             .unwrap_or(true)
-    }
-
-    /// Run `f` for every workspace file on scoped worker threads.
-    ///
-    /// Each worker creates its own `SemanticModel` view over the shared read-only
-    /// `SemanticDatabase`; `f` must be `Sync` because it is invoked concurrently.
-    pub fn parallel_for_each_file<F>(&self, f: F)
-    where
-        F: Fn(FileId, &SemanticModel<'_>) + Sync,
-    {
-        let file_ids: Vec<FileId> = self.file_ids().to_vec();
-        let compute = self.compute.clone();
-        compute.scope(|scope| {
-            for file_id in file_ids {
-                let f = &f;
-                scope.spawn(move || {
-                    let model = SemanticModel::new(self, file_id);
-                    f(file_id, &model);
-                });
-            }
-        });
     }
 
     /// Register the built-in std workspace root.

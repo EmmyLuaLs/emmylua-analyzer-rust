@@ -25,17 +25,18 @@ use crate::Emmyrc;
 /// unbounded editing session would otherwise retain all intermediate trees.
 const NODE_CACHE_PARSE_BUDGET: usize = 64;
 
-/// Largest allowed id gap when inserting an out-of-order id into the dense
-/// file table. Sequential allocation never gaps; this only guards callers
-/// passing an arbitrary raw id from forcing a huge `Vec` reservation.
-const MAX_ALLOCATION_GAP: usize = 65_536;
+/// Number of file-id slots in each dense chunk of the file table.
+const FILE_CHUNK_SHIFT: usize = 12;
+const FILE_CHUNK_SIZE: usize = 1 << FILE_CHUNK_SHIFT;
+const FILE_CHUNK_MASK: usize = FILE_CHUNK_SIZE - 1;
 
 #[derive(Debug)]
 pub struct Vfs {
-    /// Dense file table indexed by `FileId.id`; removed slots become
-    /// `FileId::VIRTUAL` tombstones. This keeps the hot read path an array
-    /// index: language servers edit far more often than they delete files.
-    files: Vec<FileData>,
+    /// Chunked dense file table indexed by `FileId.id`; removed slots become
+    /// `FileId::VIRTUAL` tombstones. Chunking keeps the hot read path a pair
+    /// of array indexes without forcing a large allocation when a fresh
+    /// database starts above a reserved file-id watermark.
+    files: Vec<Vec<FileData>>,
     protected_paths: HashSet<PathBuf>,
     next_file_id: u32,
     uri_map: HashMap<Uri, FileId>,
@@ -74,15 +75,28 @@ impl Vfs {
     }
 
     pub(crate) fn file(&self, file_id: FileId) -> Option<&FileData> {
+        self.file_slot(file_id)
+            .filter(|file| file.file_id != FileId::VIRTUAL)
+    }
+
+    fn file_slot(&self, file_id: FileId) -> Option<&FileData> {
         let index = file_id.id as usize;
         self.files
-            .get(index)
-            .filter(|file| file.file_id != FileId::VIRTUAL)
+            .get(index >> FILE_CHUNK_SHIFT)?
+            .get(index & FILE_CHUNK_MASK)
+    }
+
+    fn file_slot_mut(&mut self, file_id: FileId) -> Option<&mut FileData> {
+        let index = file_id.id as usize;
+        self.files
+            .get_mut(index >> FILE_CHUNK_SHIFT)?
+            .get_mut(index & FILE_CHUNK_MASK)
     }
 
     pub(crate) fn file_ids(&self) -> Vec<FileId> {
         self.files
             .iter()
+            .flat_map(|chunk| chunk.iter())
             .filter(|file| file.file_id != FileId::VIRTUAL)
             .map(|file| file.file_id)
             .collect()
@@ -91,6 +105,7 @@ impl Vfs {
     pub(crate) fn len(&self) -> usize {
         self.files
             .iter()
+            .flat_map(|chunk| chunk.iter())
             .filter(|file| file.file_id != FileId::VIRTUAL)
             .count()
     }
@@ -160,14 +175,17 @@ impl Vfs {
         }
 
         let index = file_id.id as usize;
-        if index > self.files.len() && index - self.files.len() > MAX_ALLOCATION_GAP {
-            return false;
-        }
+        let chunk_index = index >> FILE_CHUNK_SHIFT;
+        let offset = index & FILE_CHUNK_MASK;
         if file_id.id >= self.next_file_id {
             self.next_file_id = file_id.id.saturating_add(1);
         }
 
-        if let Some(old) = self.files.get(index) {
+        if let Some(old) = self
+            .files
+            .get(chunk_index)
+            .and_then(|chunk| chunk.get(offset))
+        {
             if let Some(old_uri) = &old.uri
                 && self.uri_map.get(old_uri) == Some(&file_id)
             {
@@ -187,12 +205,14 @@ impl Vfs {
         let tree = self.parse_with_cache(&text, protected);
 
         let file_data = FileData::new(file_id, uri, path, text, line_index, tree);
-        if index < self.files.len() {
-            self.files[index] = file_data;
-        } else if index == self.files.len() {
-            self.files.push(file_data);
+        if self.files.len() <= chunk_index {
+            self.files.resize_with(chunk_index + 1, Vec::new);
+        }
+        let chunk = &mut self.files[chunk_index];
+        if offset < chunk.len() {
+            chunk[offset] = file_data;
         } else {
-            self.files.resize_with(index, || {
+            chunk.resize_with(offset, || {
                 FileData::new(
                     FileId::VIRTUAL,
                     None,
@@ -202,10 +222,10 @@ impl Vfs {
                     None,
                 )
             });
-            self.files.push(file_data);
+            chunk.push(file_data);
         }
 
-        let file = &self.files[index];
+        let file = &self.files[chunk_index][offset];
         if let Some(uri) = &file.uri {
             self.uri_map.insert(uri.clone(), file_id);
         }
@@ -216,8 +236,7 @@ impl Vfs {
     }
 
     pub(crate) fn remove(&mut self, file_id: FileId) {
-        let index = file_id.id as usize;
-        if let Some(file_data) = self.files.get(index) {
+        if let Some(file_data) = self.file_slot(file_id) {
             let old_uri = file_data.uri.clone();
             let old_path = file_data.path.clone();
             if let Some(uri) = old_uri
@@ -231,7 +250,7 @@ impl Vfs {
                 self.path_map.remove(&path);
             }
         }
-        if let Some(file_data) = self.files.get_mut(index) {
+        if let Some(file_data) = self.file_slot_mut(file_id) {
             file_data.file_id = FileId::VIRTUAL;
             file_data.uri = None;
             file_data.path = None;
@@ -335,17 +354,19 @@ impl Vfs {
     fn reparse_all(&mut self) {
         self.node_cache = NodeCache::default();
         self.node_cache_parses = 0;
-        for index in 0..self.files.len() {
-            if self.files[index].file_id == FileId::VIRTUAL {
-                continue;
+        for chunk_index in 0..self.files.len() {
+            for offset in 0..self.files[chunk_index].len() {
+                if self.files[chunk_index][offset].file_id == FileId::VIRTUAL {
+                    continue;
+                }
+                let text = Arc::clone(&self.files[chunk_index][offset].text);
+                let protected = self.files[chunk_index][offset]
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| self.protected_paths.contains(path));
+                let tree = self.parse_with_cache(&text, protected);
+                self.files[chunk_index][offset].tree = tree;
             }
-            let text = Arc::clone(&self.files[index].text);
-            let protected = self.files[index]
-                .path
-                .as_ref()
-                .is_some_and(|path| self.protected_paths.contains(path));
-            let tree = self.parse_with_cache(&text, protected);
-            self.files[index].tree = tree;
         }
     }
 
@@ -472,5 +493,21 @@ mod tests {
         assert!(vfs.get_file_content(&first_id.unwrap()).is_none());
         assert_eq!(vfs.next_file_id(), 1_000, "allocator ids stay monotonic");
         assert!(last_id.unwrap() > first_id.unwrap());
+    }
+
+    #[test]
+    fn reserved_high_water_mark_accepts_the_first_file() {
+        let mut vfs = Vfs::new();
+        vfs.update_config(Arc::new(Emmyrc::default()));
+        vfs.set_next_file_id(65_537);
+        let uri = Uri::from_str("file:///C:/emmylua-reserved-watermark.lua").unwrap();
+
+        let file_id = vfs.set_file_content(&uri, Some("local x = 1".to_string()));
+
+        assert_eq!(file_id.id, 65_537);
+        assert_eq!(vfs.get_file_id(&uri), Some(file_id));
+        assert_eq!(vfs.get_file_content(&file_id), Some("local x = 1"));
+        assert_eq!(vfs.file_ids(), vec![file_id]);
+        assert_eq!(vfs.next_file_id(), 65_538);
     }
 }

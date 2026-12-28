@@ -1,10 +1,7 @@
 //! WP1.1 database lifecycle, configuration reload and VFS identity tests.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
-use crate::compute::{Compute, DEFAULT_STACK_BYTES};
 use crate::semantic_db::tests::portable_test_root;
 use crate::semantic_db::{BatchChange, FileChange, SemanticDatabase, UpdateSummary};
 use crate::{
@@ -273,34 +270,35 @@ fn semantic_revision_tracks_mutations_and_database_identity() {
 }
 
 #[test]
-fn parallel_for_each_file_uses_bounded_compute_pool() {
+fn reserved_high_water_mark_accepts_new_files() {
     let mut db = setup();
-    let mut ids = Vec::new();
-    for index in 0..16 {
-        let file_id = FileId::new(100 + index);
-        db.set_file(
-            file_id,
-            Some(portable_test_root().join(format!("wp1_parallel_{index}.lua"))),
-            "local value = 1".to_string(),
-        );
-        ids.push(file_id);
-    }
-    db.set_compute(Compute::pool(2, DEFAULT_STACK_BYTES));
-    let active = AtomicUsize::new(0);
-    let max_active = AtomicUsize::new(0);
-    let visited = AtomicUsize::new(0);
-    db.parallel_for_each_file(|_file_id, _model| {
-        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
-        max_active.fetch_max(current, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(5));
-        visited.fetch_add(1, Ordering::SeqCst);
-        active.fetch_sub(1, Ordering::SeqCst);
+    db.reserve_file_ids_from(65_537);
+    let uri = file_path_to_uri(&portable_test_root().join("reserved_watermark.lua"))
+        .expect("absolute test path");
+
+    let summary = db.apply_batch(BatchChange {
+        files: vec![(uri.clone(), Some("local value = 1".to_string()))],
     });
-    assert_eq!(visited.load(Ordering::SeqCst), ids.len());
-    assert!(
-        max_active.load(Ordering::SeqCst) <= 2,
-        "parallel_for_each_file must not create more workers than the compute pool"
-    );
+
+    assert_eq!(summary.updated, 1);
+    assert!(summary.full_rebuild);
+    let file_id = db.lookup_file_id(&uri).expect("new file must be indexed");
+    assert_eq!(file_id.id, 65_537);
+    assert_eq!(db.get_file_text(file_id), Some("local value = 1"));
+
+    db.clear();
+    let after_clear_uri =
+        file_path_to_uri(&portable_test_root().join("reserved_watermark_after_clear.lua"))
+            .expect("absolute test path");
+    let summary = db.apply_batch(BatchChange {
+        files: vec![(after_clear_uri.clone(), Some("local value = 2".to_string()))],
+    });
+    assert_eq!(summary.updated, 1);
+    let after_clear = db
+        .lookup_file_id(&after_clear_uri)
+        .expect("file added after clear must be indexed");
+    assert_eq!(after_clear.id, 65_538);
+    assert_eq!(db.get_file_text(after_clear), Some("local value = 2"));
 }
 
 #[test]

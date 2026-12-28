@@ -604,6 +604,9 @@ fn publish_export_keys(exports: &FileExports, keys: &mut ChangedKeys) {
             keys.insert(DependencyKey::RuntimeMember(path_key.clone()));
         }
     }
+    for alias in &exports.aliases {
+        keys.insert(DependencyKey::Module(alias.module_file));
+    }
     keys.insert(DependencyKey::Module(exports.file_id));
 }
 
@@ -631,6 +634,12 @@ pub(crate) fn refresh_dependent_references(
         if let Some(references) = new_references {
             add_file_dependencies(db, changed_file_id, &references.deps);
         }
+    }
+
+    if let (Some(old), Some(new)) = (old_exports, new_exports)
+        && old.surface_eq(new)
+    {
+        return;
     }
 
     let mut published = ChangedKeys::default();
@@ -872,5 +881,31 @@ impl SemanticDatabase {
     pub fn apply_batch_with_ids(&mut self, batch: BatchChange) -> (UpdateSummary, Vec<FileId>) {
         let (file_ids, summary) = self.set_files(batch.files);
         (summary, file_ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::semantic_db::exports::{FileExportContribution, RequireAliasContribution};
+
+    #[test]
+    fn published_export_keys_include_require_alias_target_modules() {
+        let file_id = FileId::new(1);
+        let alias_target = FileId::new(2);
+        let mut exports = FileExportContribution {
+            file_id,
+            ..FileExportContribution::default()
+        };
+        exports.aliases.push(RequireAliasContribution {
+            file_id,
+            decl: SemanticId::Name(SmolStr::new("Lib")),
+            module_file: alias_target,
+        });
+        let mut keys = ChangedKeys::default();
+
+        publish_export_keys(&exports, &mut keys);
+
+        assert!(keys.contains(&DependencyKey::Module(alias_target)));
     }
 }

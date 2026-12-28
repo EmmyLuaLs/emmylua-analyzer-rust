@@ -9,7 +9,6 @@
 )]
 
 mod check;
-pub mod compute;
 mod config;
 mod locale;
 mod resources;
@@ -91,11 +90,6 @@ impl EmmyLuaAnalysis {
     /// Whether `revision` still describes this exact database state.
     pub fn is_current(&self, revision: &SemanticRevision) -> bool {
         self.db.is_current(revision)
-    }
-
-    /// The one bounded CPU executor used by parallel per-file queries.
-    pub fn set_compute(&mut self, compute: compute::Compute) {
-        self.db.set_compute(compute);
     }
 
     /// Current effective configuration shared by the database and diagnostics.

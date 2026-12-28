@@ -103,7 +103,6 @@ impl ServerContextSnapshot {
         };
 
         let build_origin = origin.clone();
-        let recovery_compute = self.analysis().compute_handle();
         let build_result = tokio::task::spawn_blocking(move || -> Option<EmmyLuaAnalysis> {
             if injected_rebuild_failure(&build_origin) {
                 return None;
@@ -114,7 +113,6 @@ impl ServerContextSnapshot {
                 .map(|file| file.into_tuple())
                 .collect::<Vec<_>>();
             let mut analysis = EmmyLuaAnalysis::new();
-            analysis.set_compute(recovery_compute);
             analysis.update_config(emmyrc.clone());
             analysis.reserve_file_ids_from(file_id_watermark);
             if load_stdlib {
@@ -546,6 +544,35 @@ mod tests {
                 .is_err(),
             "a poisoned analysis must not serve queries"
         );
+
+        cleanup(&ctx).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_accepts_files_after_a_high_file_id_watermark() {
+        install_logger();
+        let workspace = TestWorkspace::new("high-watermark");
+        let file = workspace.write("a.lua", "local from_disk = 1");
+        let ctx = setup(&workspace, &file, "local from_disk = 1").await;
+        ctx.snapshot
+            .analysis()
+            .update(|analysis| analysis.reserve_file_ids_from(65_537))
+            .await;
+
+        ctx.snapshot
+            .recover_after_panic("high file-id watermark test")
+            .await
+            .expect("recovery must accept files above the reserved watermark");
+
+        let names = wait_for_names(&ctx.snapshot, &ctx.uri, &["from_disk"]).await;
+        assert_eq!(names, vec!["from_disk".to_string()]);
+        let file_id = ctx
+            .snapshot
+            .analysis()
+            .with_snapshot(|analysis| analysis.get_file_id(&ctx.uri))
+            .flatten()
+            .expect("rebuilt database must contain the workspace file");
+        assert!(file_id.id >= 65_537);
 
         cleanup(&ctx).await;
     }
