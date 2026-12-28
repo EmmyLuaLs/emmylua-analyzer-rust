@@ -21,7 +21,11 @@ impl Language for LuaLanguage {
     type Kind = LuaKind;
 
     fn kind_from_raw(raw: rowan::SyntaxKind) -> Self::Kind {
-        LuaKind::from_raw(raw.0)
+        // `rowan::Language::kind_from_raw` is infallible. Raw kinds handed to
+        // rowan by this crate come from `kind_to_raw`, so only foreign or
+        // corrupted values can hit the fallback and they must never construct
+        // an invalid enum variant.
+        LuaKind::try_from_raw(raw.0).unwrap_or(LuaKind::Token(LuaTokenKind::None))
     }
 
     fn kind_to_raw(kind: Self::Kind) -> rowan::SyntaxKind {
@@ -45,7 +49,9 @@ impl From<LuaSyntaxKind> for rowan::SyntaxKind {
 
 impl From<rowan::SyntaxKind> for LuaSyntaxKind {
     fn from(kind: rowan::SyntaxKind) -> Self {
-        LuaKind::from_raw(kind.0).into()
+        LuaKind::try_from_raw(kind.0)
+            .map(LuaSyntaxKind::from)
+            .unwrap_or(LuaSyntaxKind::None)
     }
 }
 
@@ -58,7 +64,9 @@ impl From<LuaTokenKind> for rowan::SyntaxKind {
 
 impl From<rowan::SyntaxKind> for LuaTokenKind {
     fn from(kind: rowan::SyntaxKind) -> Self {
-        LuaKind::from_raw(kind.0).into()
+        LuaKind::try_from_raw(kind.0)
+            .map(LuaTokenKind::from)
+            .unwrap_or(LuaTokenKind::None)
     }
 }
 
@@ -205,12 +213,21 @@ impl<'de> Deserialize<'de> for LuaSyntaxId {
                     .map_err(|e| E::custom(format!("invalid kind: {}", e)))?;
                 let range_combined = u64::from_str_radix(parts[1], 16)
                     .map_err(|e| E::custom(format!("invalid range: {}", e)))?;
+                let kind = LuaKind::try_from_raw(kind_raw)
+                    .ok_or_else(|| E::custom(format!("invalid kind: {:04x}", kind_raw)))?;
 
                 let start = TextSize::new(((range_combined >> 32) & 0xFFFFFFFF) as u32);
                 let end = TextSize::new((range_combined & 0xFFFFFFFF) as u32);
+                if start > end {
+                    return Err(E::custom(format!(
+                        "invalid range: start {} is greater than end {}",
+                        u32::from(start),
+                        u32::from(end)
+                    )));
+                }
 
                 Ok(LuaSyntaxId {
-                    kind: LuaKind::from_raw(kind_raw),
+                    kind,
                     range: TextRange::new(start, end),
                 })
             }
@@ -223,7 +240,11 @@ impl<'de> Deserialize<'de> for LuaSyntaxId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LuaAstPtr<T: LuaAstNode> {
     pub syntax_id: LuaSyntaxId,
-    _phantom: PhantomData<T>,
+    // A pointer stores only `syntax_id`, never a `T`. `fn() -> T` keeps the
+    // type relationship and covariance without inheriting `T`'s auto traits
+    // (`SyntaxNode` is deliberately not `Send`/`Sync`), so no unsafe impls are
+    // needed to send a pointer between threads.
+    _phantom: PhantomData<fn() -> T>,
 }
 
 impl<T: LuaAstNode> LuaAstPtr<T> {
@@ -247,6 +268,3 @@ impl<T: LuaAstNode> LuaAstPtr<T> {
         }
     }
 }
-
-unsafe impl<T: LuaAstNode> Send for LuaAstPtr<T> {}
-unsafe impl<T: LuaAstNode> Sync for LuaAstPtr<T> {}

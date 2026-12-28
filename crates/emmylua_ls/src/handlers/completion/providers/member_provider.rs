@@ -617,6 +617,7 @@ fn add_member_completion(
             return None;
         };
         CompletionData {
+            revision: builder.semantic_model.revision(),
             field_id: builder.semantic_model.file_id().id,
             trigger_offset: Some(builder.position_offset.into()),
             typ: CompletionDataType::Member {
@@ -708,6 +709,7 @@ fn add_member_overloads(
                 return None;
             };
             CompletionData {
+                revision: builder.semantic_model.revision(),
                 field_id: builder.semantic_model.file_id().id,
                 trigger_offset: Some(builder.position_offset.into()),
                 typ: CompletionDataType::Member {

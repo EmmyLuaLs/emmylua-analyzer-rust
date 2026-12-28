@@ -193,9 +193,9 @@ mod tests {
         let analysis = &ws.analysis;
         let model = analysis.semantic_model(file_id);
         let root = model.chunk().unwrap();
-        let document = analysis.db.document(file_id).unwrap();
+        let document = analysis.db().document(file_id).unwrap();
         let emmyrc = analysis.get_emmyrc();
-        build_links(&analysis.db, &model, root.syntax(), &document, &emmyrc).unwrap()
+        build_links(analysis.db(), &model, root.syntax(), &document, &emmyrc).unwrap()
     }
 
     fn define_object_kinds(ws: &mut ProviderVirtualWorkspace) {

@@ -1249,7 +1249,7 @@ mod tests {
                 continue;
             };
             let resolved = model.resolve_member(&index_expr).expect("resolved");
-            match name.text() {
+            match name.get_name_text() {
                 "randomseed" => {
                     assert!(resolved.member_id.is_some(), "math.randomseed 应解析到成员");
                     found_randomseed = true;
