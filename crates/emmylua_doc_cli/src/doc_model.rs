@@ -16,8 +16,8 @@ use emmylua_code_analysis::{
 };
 use emmylua_parser::{
     LuaAstNode, LuaCommentOwner, LuaDocDescription, LuaDocDescriptionOwner, LuaDocTagField,
-    LuaDocTagParam, LuaDocTagReturn, LuaDocTagReturnOverload, LuaExpr, LuaStat, LuaSyntaxId,
-    LuaTableExpr, LuaTableField, VisibilityKind,
+    LuaDocTagParam, LuaDocTagRaises, LuaDocTagReturn, LuaDocTagReturnOverload, LuaExpr, LuaStat,
+    LuaSyntaxId, LuaTableExpr, LuaTableField, VisibilityKind,
 };
 use rowan::TextRange;
 
@@ -120,6 +120,13 @@ pub struct DocSignatureReturn {
     pub description: Option<String>,
 }
 
+/// A documented thrown-error type of a function signature.
+#[derive(Debug, Clone)]
+pub struct DocSignatureRaises {
+    pub ty: LuaType,
+    pub description: Option<String>,
+}
+
 /// Additional function info projected from Semantic `Signature`/`SignatureDoc`.
 #[derive(Debug, Clone)]
 pub struct DocSignature {
@@ -131,6 +138,8 @@ pub struct DocSignature {
     pub returns: Vec<DocSignatureReturn>,
     /// Alternative correlated return tuples from `---@return_overload`.
     pub return_overloads: Vec<Vec<DocSignatureReturn>>,
+    /// Explicit `---@raises` rows (thrown-error types).
+    pub raises: Vec<DocSignatureRaises>,
 }
 
 /// A parameter or return-value row for a function's detail table.
@@ -143,13 +152,14 @@ pub struct DocDetailParam {
     pub description: Option<String>,
 }
 
-/// Parameter and return-value rows for a documented function.
+/// Parameter, return-value and raises rows for a documented function.
 #[derive(Debug, Clone, Default)]
 pub struct DocFunctionDetails {
     pub params: Vec<DocDetailParam>,
     pub returns: Vec<DocDetailParam>,
     /// Correlated alternative return tuples from `---@return_overload`.
     pub return_overloads: Vec<Vec<DocDetailParam>>,
+    pub raises: Vec<DocDetailParam>,
 }
 
 /// Directly renderable function view (prefers the type's own `DocFunction`, then fills in signature details).
@@ -165,6 +175,7 @@ pub struct DocFunctionInfo {
     pub is_method: bool,
     pub is_nodiscard: bool,
     pub nodiscard_message: Option<String>,
+    pub raises: Vec<DocSignatureRaises>,
 }
 
 #[derive(Debug, Clone)]
@@ -769,6 +780,7 @@ impl DocModel {
             is_method,
             is_nodiscard: signature.is_some_and(|sig| sig.nodiscard.is_some()),
             nodiscard_message: signature.and_then(|sig| sig.nodiscard.clone()),
+            raises: signature.map(|sig| sig.raises.clone()).unwrap_or_default(),
         })
     }
 
@@ -790,7 +802,7 @@ impl DocModel {
         ty: &LuaType,
         signature: Option<&DocSignature>,
     ) -> Option<DocFunctionDetails> {
-        let (params, returns, return_overloads) = if let Some(signature) = signature {
+        let (params, returns, return_overloads, raises) = if let Some(signature) = signature {
             (
                 signature
                     .params
@@ -823,6 +835,15 @@ impl DocModel {
                             .collect::<Vec<_>>()
                     })
                     .collect::<Vec<_>>(),
+                signature
+                    .raises
+                    .iter()
+                    .map(|raise| DocDetailParam {
+                        name: String::new(),
+                        ty: Some(raise.ty.clone()),
+                        description: raise.description.clone(),
+                    })
+                    .collect::<Vec<_>>(),
             )
         } else if let LuaType::DocFunction(func) = ty {
             (
@@ -843,6 +864,7 @@ impl DocModel {
                     })
                     .collect::<Vec<_>>(),
                 Vec::new(),
+                Vec::new(),
             )
         } else {
             return None;
@@ -857,11 +879,15 @@ impl DocModel {
             || return_overloads.iter().any(|row| {
                 row.iter()
                     .any(|ret| ret.ty.is_some() || ret.description.is_some())
-            });
+            })
+            || raises
+                .iter()
+                .any(|raise| raise.ty.is_some() || raise.description.is_some());
         has_details.then_some(DocFunctionDetails {
             params,
             returns,
             return_overloads,
+            raises,
         })
     }
 
@@ -1306,6 +1332,7 @@ fn project_signature(model: &SemanticModel<'_>, signature: &Signature) -> DocSig
             params: Vec::new(),
             returns: Vec::new(),
             return_overloads: Vec::new(),
+            raises: Vec::new(),
         };
     };
 
@@ -1373,6 +1400,14 @@ fn project_signature(model: &SemanticModel<'_>, signature: &Signature) -> DocSig
         }
         overload_index = end;
     }
+    let raises = docs
+        .raises
+        .iter()
+        .map(|syntax| DocSignatureRaises {
+            ty: model.doc_type_lua_in(file_id, *syntax, &generics),
+            description: doc_tag_description(model, file_id, *syntax),
+        })
+        .collect();
 
     DocSignature {
         overloads: docs
@@ -1384,11 +1419,13 @@ fn project_signature(model: &SemanticModel<'_>, signature: &Signature) -> DocSig
         params,
         returns,
         return_overloads,
+        raises,
     }
 }
 
 /// Reads the description attached to the doc tag that owns a `---@param` /
-/// `---@return` / `---@return_overload` type node (`---@param a number @the value`).
+/// `---@return` / `---@return_overload` / `---@raises` type node (`---@param a number @the value`).
+/// Both `@` and `#` description markers are stripped (`---@raises string # ...`).
 fn doc_tag_description(
     model: &SemanticModel<'_>,
     file_id: FileId,
@@ -1401,8 +1438,10 @@ fn doc_tag_description(
         param.get_description()
     } else if let Some(ret) = LuaDocTagReturn::cast(parent.clone()) {
         ret.get_description()
-    } else if let Some(ret) = LuaDocTagReturnOverload::cast(parent) {
+    } else if let Some(ret) = LuaDocTagReturnOverload::cast(parent.clone()) {
         ret.get_description()
+    } else if let Some(raises) = LuaDocTagRaises::cast(parent) {
+        raises.get_description()
     } else {
         None
     };
@@ -1410,7 +1449,11 @@ fn doc_tag_description(
         .map(|desc| {
             let text = desc.get_description_text();
             let text = text.trim();
-            text.strip_prefix('@').unwrap_or(text).trim().to_string()
+            let text = text
+                .strip_prefix('@')
+                .or_else(|| text.strip_prefix('#'))
+                .unwrap_or(text);
+            text.trim().to_string()
         })
         .filter(|text| !text.is_empty())
 }

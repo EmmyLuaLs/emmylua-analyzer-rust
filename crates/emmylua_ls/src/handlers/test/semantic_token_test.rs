@@ -76,6 +76,17 @@ m.foo()
         Ok(())
     }
     #[gtest]
+    fn test_raises_tag_is_documentation_keyword() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let data = ws.get_semantic_token_data("---@raises string\n")?;
+        let tokens = decode(&data);
+        let keyword = SemanticTokenTypeKind::Keyword.to_u32();
+        let doc = SemanticTokenModifierKind::DOCUMENTATION.to_u32();
+
+        verify_that!(&tokens, contains(eq(&(0, 4, 6, keyword, doc))))?;
+        Ok(())
+    }
+    #[gtest]
     fn test_return_overload_rows_highlight_types() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
         let data = ws.get_semantic_token_data(concat!(

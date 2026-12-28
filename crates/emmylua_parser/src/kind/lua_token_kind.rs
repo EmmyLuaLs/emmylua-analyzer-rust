@@ -132,6 +132,7 @@ pub enum LuaTokenKind {
     TkTagType,           // type
     TkTagParam,          // param
     TkTagReturn,         // return
+    TkTagRaises,         // raises
     TkTagOverload,       // overload
     TkTagGeneric,        // generic
     TkTagSee,            // see

@@ -352,6 +352,7 @@ fn align_key(ctx: &FormatContext, tag: &LuaDocTag) -> Option<String> {
         LuaDocTag::Generic(_) if ctx.config.should_align_emmy_doc_declaration_tags() => "generic",
         LuaDocTag::Param(_) if ctx.config.should_align_emmy_doc_reference_tags() => "param",
         LuaDocTag::Return(_) if ctx.config.should_align_emmy_doc_reference_tags() => "return",
+        LuaDocTag::Raises(_) if ctx.config.should_align_emmy_doc_reference_tags() => "raises",
         _ => return None,
     };
     Some(k.into())
@@ -522,6 +523,17 @@ fn extract_columns(
             }
             (cols, Some("return".into()))
         }
+        LuaDocTag::Raises(t) => {
+            let ty = t
+                .get_type()
+                .map(|ty| format_node_tokens(plan, ty.syntax()))
+                .unwrap_or_default();
+            let mut cols = vec!["raises".into(), ty];
+            if !desc.is_empty() {
+                cols.push(desc);
+            }
+            (cols, Some("raises".into()))
+        }
         LuaDocTag::Class(t) => {
             let name = t
                 .get_name_token()
@@ -657,6 +669,7 @@ fn tag_description(tag: &LuaDocTag) -> String {
         LuaDocTag::Class(t) => t.get_description(),
         LuaDocTag::Param(t) => t.get_description(),
         LuaDocTag::Return(t) => t.get_description(),
+        LuaDocTag::Raises(t) => t.get_description(),
         LuaDocTag::Field(t) => t.get_description(),
         _ => return String::new(),
     };
@@ -751,6 +764,7 @@ fn is_tag_keyword(k: LuaTokenKind) -> bool {
         k,
         LuaTokenKind::TkTagParam
             | LuaTokenKind::TkTagReturn
+            | LuaTokenKind::TkTagRaises
             | LuaTokenKind::TkTagClass
             | LuaTokenKind::TkTagField
             | LuaTokenKind::TkTagType

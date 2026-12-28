@@ -73,6 +73,7 @@ pub enum LuaSyntaxKind {
     DocTagType,
     DocTagParam,
     DocTagReturn,
+    DocTagRaises,
     DocTagReturnOverload,
     DocTagGeneric,
     DocTagSee,

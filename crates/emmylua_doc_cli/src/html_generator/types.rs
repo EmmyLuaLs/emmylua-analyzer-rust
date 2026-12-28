@@ -117,6 +117,7 @@ pub struct HtmlMember {
     pub returns: Vec<HtmlParam>,
     /// Correlated alternative return tuples from `---@return_overload`.
     pub return_overloads: Vec<Vec<HtmlParam>>,
+    pub raises: Vec<HtmlParam>,
     /// Additional rendered signatures from `---@overload` declarations.
     pub overloads: Vec<String>,
 }
@@ -144,6 +145,7 @@ pub struct HtmlDoc {
     pub return_overloads: Vec<Vec<HtmlParam>>,
     /// Additional rendered signatures from `---@overload` declarations.
     pub overloads: Vec<String>,
+    pub raises: Vec<HtmlParam>,
     pub fields: Vec<HtmlMember>,
     pub methods: Vec<HtmlMember>,
     pub nav: NavModel,
@@ -211,6 +213,7 @@ impl HtmlMember {
             params: Vec::new(),
             returns: Vec::new(),
             return_overloads: Vec::new(),
+            raises: Vec::new(),
             overloads: Vec::new(),
         }
     }

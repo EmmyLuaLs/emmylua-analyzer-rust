@@ -54,6 +54,19 @@
       </dl>
     </div>
     {% endif %}
+    {% if m.raises %}
+    <div class="member-detail">
+      <div class="detail-title">Raises</div>
+      <dl class="param-list">
+        {% for r in m.raises %}
+        <div class="param-row">
+          <dt>{% if r.type_html %}<span class="param-type">{{ r.type_html | safe }}</span>{% endif %}</dt>
+          <dd>{% if r.description %}{{ r.description }}{% endif %}</dd>
+        </div>
+        {% endfor %}
+      </dl>
+    </div>
+    {% endif %}
     {% if m.deprecated %}<div class="deprecated">{{ m.deprecated }}</div>{% endif %}
     {% if m.see %}<div class="see">See: {{ m.see }}</div>{% endif %}
     {% if m.other %}<div class="other">{{ m.other }}</div>{% endif %}

@@ -191,6 +191,7 @@ fn build_tokens_semantic_token(
         | LuaTokenKind::TkTagType
         | LuaTokenKind::TkTagParam
         | LuaTokenKind::TkTagReturn
+        | LuaTokenKind::TkTagRaises
         | LuaTokenKind::TkTagOverload
         | LuaTokenKind::TkTagGeneric
         | LuaTokenKind::TkTagSee

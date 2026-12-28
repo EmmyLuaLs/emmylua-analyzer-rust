@@ -21,6 +21,7 @@ pub enum LuaDocTag {
     Type(LuaDocTagType),
     Param(LuaDocTagParam),
     Return(LuaDocTagReturn),
+    Raises(LuaDocTagRaises),
     ReturnOverload(LuaDocTagReturnOverload),
     Overload(LuaDocTagOverload),
     Field(LuaDocTagField),
@@ -56,6 +57,7 @@ impl LuaAstNode for LuaDocTag {
             LuaDocTag::Type(it) => it.syntax(),
             LuaDocTag::Param(it) => it.syntax(),
             LuaDocTag::Return(it) => it.syntax(),
+            LuaDocTag::Raises(it) => it.syntax(),
             LuaDocTag::ReturnOverload(it) => it.syntax(),
             LuaDocTag::Overload(it) => it.syntax(),
             LuaDocTag::Field(it) => it.syntax(),
@@ -94,6 +96,7 @@ impl LuaAstNode for LuaDocTag {
             || kind == LuaSyntaxKind::DocTagType
             || kind == LuaSyntaxKind::DocTagParam
             || kind == LuaSyntaxKind::DocTagReturn
+            || kind == LuaSyntaxKind::DocTagRaises
             || kind == LuaSyntaxKind::DocTagReturnOverload
             || kind == LuaSyntaxKind::DocTagOverload
             || kind == LuaSyntaxKind::DocTagField
@@ -146,6 +149,9 @@ impl LuaAstNode for LuaDocTag {
             }
             LuaSyntaxKind::DocTagReturn => {
                 Some(LuaDocTag::Return(LuaDocTagReturn::cast(syntax).unwrap()))
+            }
+            LuaSyntaxKind::DocTagRaises => {
+                Some(LuaDocTag::Raises(LuaDocTagRaises::cast(syntax).unwrap()))
             }
             LuaSyntaxKind::DocTagReturnOverload => Some(LuaDocTag::ReturnOverload(
                 LuaDocTagReturnOverload::cast(syntax).unwrap(),
@@ -594,6 +600,43 @@ fn doc_return_info_list(syntax: &LuaSyntaxNode) -> Vec<(LuaDocType, Option<LuaNa
     }
 
     result
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LuaDocTagRaises {
+    syntax: LuaSyntaxNode,
+}
+
+impl LuaAstNode for LuaDocTagRaises {
+    fn syntax(&self) -> &LuaSyntaxNode {
+        &self.syntax
+    }
+
+    fn can_cast(kind: LuaSyntaxKind) -> bool
+    where
+        Self: Sized,
+    {
+        kind == LuaSyntaxKind::DocTagRaises
+    }
+
+    fn cast(syntax: LuaSyntaxNode) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        if Self::can_cast(syntax.kind().into()) {
+            Some(Self { syntax })
+        } else {
+            None
+        }
+    }
+}
+
+impl LuaDocDescriptionOwner for LuaDocTagRaises {}
+
+impl LuaDocTagRaises {
+    pub fn get_type(&self) -> Option<LuaDocType> {
+        self.child()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

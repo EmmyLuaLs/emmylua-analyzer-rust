@@ -2180,6 +2180,33 @@ fn test_signature_doc_return_overload_named() {
 }
 
 #[test]
+fn test_signature_doc_raises() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "a.lua",
+        "---@class ParseError\n\
+         ---@raises string # empty input\n\
+         ---@raises ParseError\n\
+         function f()\n\
+         end",
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let sig = facts.signatures.first().expect("signature");
+    let docs = sig.docs.as_ref().expect("doc");
+    assert!(!docs.is_empty(), "only @raises must still count as docs");
+    assert_eq!(docs.raises.len(), 2, "@raises rows");
+    let model = SemanticModel::new(&db, fid);
+    assert_eq!(model.doc_type_lua(docs.raises[0]), LuaType::String);
+    assert!(
+        !matches!(model.doc_type_lua(docs.raises[1]), LuaType::Unknown),
+        "@raises class type must resolve"
+    );
+}
+
+#[test]
 fn test_class_field_inheritance() {
     let mut db = setup();
     let fid = set_test_file(

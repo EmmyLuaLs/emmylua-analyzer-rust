@@ -18,6 +18,19 @@
 </header>
 
 {% if doc.display %}<div class="display">{{ doc.display | safe }}</div>{% endif %}
+{% if doc.raises %}
+<div class="member-detail">
+  <div class="detail-title">Raises</div>
+  <dl class="param-list">
+    {% for r in doc.raises %}
+    <div class="param-row">
+      <dt>{% if r.type_html %}<span class="param-type">{{ r.type_html | safe }}</span>{% endif %}</dt>
+      <dd>{% if r.description %}{{ r.description }}{% endif %}</dd>
+    </div>
+    {% endfor %}
+  </dl>
+</div>
+{% endif %}
 {% if doc.deprecated %}<div class="deprecated"><span class="deprecated-badge">Deprecated</span>{{ doc.deprecated }}
 </div>{% endif %}
 {% if doc.description %}<div class="docblock doc-lead">{{ doc.description }}</div>{% endif %}

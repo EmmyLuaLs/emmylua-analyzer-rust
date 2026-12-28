@@ -1032,6 +1032,28 @@ mod tests {
 
     // M3 batch 2 retirement: function signature rendering stack (old HoverBuilder/overload matching/generic substitution); see migration notes §M3.
     #[gtest]
+    fn test_raises_tag_hover() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"
+                ---@param a number 参数a
+                ---@return number a 返回值a
+                ---@raises string # empty input
+                local function delete(a)
+                end
+
+                local delete2 = delete
+                local <??>delete3 = delete2
+            "#,
+            VirtualHoverResult {
+                value: "```lua\nlocal function delete(a: number)\n  -> a: number\n\n```\n\n---\n\n@*param* `a` — 参数a\n\n\n\n@*return* `a`  — 返回值a\n\n@*raises* `string` — empty input".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    // M3 batch 2 retirement: function signature rendering stack (old HoverBuilder/overload matching/generic substitution); see migration notes §M3.
+    #[gtest]
     fn test_function_candidate_checks_all_origin_decls() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
         ws.def(
