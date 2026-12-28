@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::semantic_db::tests::portable_test_root;
 use crate::semantic_db::{BatchChange, FileChange, SemanticDatabase, UpdateSummary};
+use crate::vfs;
 use crate::{
     EmmyLuaAnalysis, Emmyrc, EmmyrcLuaVersion, FileId, SemanticModel, Vfs, file_path_to_uri,
 };
@@ -377,20 +378,20 @@ fn apply_file_change_rejects_conflicting_file_id_without_corrupting_mappings() {
     let error = db
         .apply_file_change(FileChange::Remove { file_id: unknown })
         .expect_err("unknown id must be rejected");
-    assert_eq!(error.reason, crate::vfs::InvalidFileIdReason::NotInDatabase);
+    assert_eq!(error.reason, vfs::InvalidFileIdReason::NotInDatabase);
     let error = db
         .apply_file_change(FileChange::Remove {
             file_id: FileId::VIRTUAL,
         })
         .expect_err("virtual id must be rejected");
-    assert_eq!(error.reason, crate::vfs::InvalidFileIdReason::Virtual);
+    assert_eq!(error.reason, vfs::InvalidFileIdReason::Virtual);
     let out_of_range = FileId::new(FileId::MAX_ID + 1);
     let error = db
         .apply_file_change(FileChange::Remove {
             file_id: out_of_range,
         })
         .expect_err("out of range id must be rejected");
-    assert_eq!(error.reason, crate::vfs::InvalidFileIdReason::OutOfRange);
+    assert_eq!(error.reason, vfs::InvalidFileIdReason::OutOfRange);
     assert!(FileId::try_new(FileId::MAX_ID + 1).is_err());
 }
 

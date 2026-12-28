@@ -14,6 +14,7 @@ use lsp_types::{
 use tokio::sync::mpsc;
 
 use crate::handlers;
+use crate::util;
 
 use super::snapshot::{ServerContextInner, ServerContextSnapshot};
 
@@ -73,12 +74,11 @@ pub fn spawn_update_queue(
         while let Some(event) = rx.recv().await {
             let description = event.description();
             let snapshot = ServerContextSnapshot::new(inner.clone());
-            let handled =
-                crate::util::catch_unwind(handle_update_event(snapshot.clone(), event)).await;
+            let handled = util::catch_unwind(handle_update_event(snapshot.clone(), event)).await;
             let shutdown = match handled {
                 Ok(shutdown) => shutdown,
                 Err(payload) => {
-                    let detail = crate::util::describe_panic(payload.as_ref());
+                    let detail = util::describe_panic(payload.as_ref());
                     log::error!("update worker panicked while handling {description}: {detail}");
                     match snapshot
                         .recover_after_panic(&format!("update worker ({description})"))

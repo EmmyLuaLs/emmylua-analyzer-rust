@@ -4,6 +4,7 @@ use tokio::sync::oneshot;
 
 use crate::context;
 
+use super::ExitError;
 use super::connection::AsyncConnection;
 use super::message_processor::ServerMessageProcessor;
 
@@ -37,7 +38,7 @@ impl LspServer {
         self.wait_for_initialization().await?;
         if let Some(error) = self.server_context.fatal_error() {
             self.server_context.close().await;
-            return Err(Box::new(super::ExitError(error)));
+            return Err(Box::new(ExitError(error)));
         }
 
         // Process all pending messages after initialization
@@ -79,7 +80,7 @@ impl LspServer {
 
         self.server_context.close().await;
         if let Some(error) = self.server_context.fatal_error() {
-            return Err(Box::new(super::ExitError(error)));
+            return Err(Box::new(ExitError(error)));
         }
         Ok(())
     }
@@ -88,7 +89,7 @@ impl LspServer {
     async fn wait_for_initialization(&mut self) -> Result<(), Box<dyn Error + Sync + Send>> {
         loop {
             if let Some(error) = self.server_context.fatal_error() {
-                return Err(Box::new(super::ExitError(error)));
+                return Err(Box::new(ExitError(error)));
             }
             // Check if initialization is complete
             if self.processor.check_initialization_complete()? {

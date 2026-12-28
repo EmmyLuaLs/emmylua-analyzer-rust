@@ -5,6 +5,8 @@ use lsp_types::{
 };
 use std::sync::Arc;
 
+#[cfg(test)]
+use crate::context;
 use crate::context::{ServerContextSnapshot, UpdateEvent, WorkspaceDiagnosticLevel};
 
 pub async fn on_did_open_text_document(
@@ -152,7 +154,7 @@ pub async fn process_did_change_text_document(
     }
 
     #[cfg(test)]
-    crate::context::test_hooks::maybe_panic_update(&uri);
+    context::test_hooks::maybe_panic_update(&uri);
 
     // Update file and get settings
     let (file_id, interval) = context

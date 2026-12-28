@@ -4,6 +4,7 @@ use tokio::sync::oneshot;
 
 use crate::cmd_args::CmdArgs;
 use crate::handlers::initialized_handler;
+use crate::util;
 
 use super::connection::AsyncConnection;
 use super::lsp_server::LspServer;
@@ -23,14 +24,14 @@ pub(super) async fn main_loop(
     let server_context_snapshot = server.server_context.snapshot();
     let recovery = server_context_snapshot.clone();
     tokio::spawn(async move {
-        if let Err(payload) = crate::util::catch_unwind(initialized_handler(
+        if let Err(payload) = util::catch_unwind(initialized_handler(
             server_context_snapshot,
             params,
             cmd_args,
         ))
         .await
         {
-            let detail = crate::util::describe_panic(payload.as_ref());
+            let detail = util::describe_panic(payload.as_ref());
             log::error!("initialization handler panicked: {detail}");
             recovery.analysis().mark_poisoned();
             recovery.report_fatal(format!("initialization handler panicked: {detail}"));

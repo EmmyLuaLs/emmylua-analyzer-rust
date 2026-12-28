@@ -19,6 +19,7 @@ use emmylua_code_analysis::{EmmyLuaAnalysis, build_workspace_folders, collect_wo
 use lsp_types::Uri;
 
 use super::snapshot::ServerContextSnapshot;
+use crate::util;
 
 /// Arguments captured during initialization that the supervisor needs to
 /// recreate the standard library part of the database.
@@ -33,11 +34,11 @@ impl ServerContextSnapshot {
     /// in the recovery path itself still turns into an explicit error instead
     /// of silently killing the supervising task.
     pub(crate) async fn recover_after_panic(&self, origin: &str) -> Result<(), String> {
-        match crate::util::catch_unwind(self.recover_from_panic(origin)).await {
+        match util::catch_unwind(self.recover_from_panic(origin)).await {
             Ok(result) => result,
             Err(payload) => Err(format!(
                 "recovery supervisor panicked: {}",
-                crate::util::describe_panic(payload.as_ref())
+                util::describe_panic(payload.as_ref())
             )),
         }
     }
@@ -145,7 +146,7 @@ impl ServerContextSnapshot {
             Err(error) => {
                 drop(gate);
                 let detail = if error.is_panic() {
-                    crate::util::describe_panic(error.into_panic().as_ref())
+                    util::describe_panic(error.into_panic().as_ref())
                 } else {
                     "analysis rebuild task was cancelled".to_string()
                 };
@@ -167,7 +168,9 @@ impl ServerContextSnapshot {
 
 #[cfg(test)]
 fn injected_rebuild_failure(origin: &str) -> bool {
-    crate::context::test_hooks::take_rebuild_failure(origin)
+    use crate::context::test_hooks;
+
+    test_hooks::take_rebuild_failure(origin)
 }
 
 #[cfg(not(test))]

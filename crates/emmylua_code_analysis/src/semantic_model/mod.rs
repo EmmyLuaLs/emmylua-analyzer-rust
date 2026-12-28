@@ -27,7 +27,7 @@ use emmylua_parser::{LuaSyntaxId, VisibilityKind};
 use smol_str::SmolStr;
 
 use crate::semantic_db::def::{AccessPath, LuaMemberKey, SemanticId};
-use crate::semantic_db::{AnalysisView, FileView, SemanticDatabase};
+use crate::semantic_db::{AnalysisView, FileView, SemanticDatabase, SemanticRevision};
 use crate::{FileId, LuaFunctionType, LuaType};
 
 /// Lazily allocated query cache shared by a model and its file views.
@@ -148,7 +148,7 @@ impl<'db> SemanticModel<'db> {
     }
 
     /// Revision of the database this model was created from.
-    pub fn revision(&self) -> crate::semantic_db::SemanticRevision {
+    pub fn revision(&self) -> SemanticRevision {
         self.view.db().revision()
     }
     pub(crate) fn analysis(&self) -> AnalysisView<'db> {
