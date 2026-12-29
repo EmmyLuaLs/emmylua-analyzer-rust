@@ -46,7 +46,13 @@ fn find_attached_comment(node: &LuaSyntaxNode) -> Option<LuaSyntaxNode> {
                 }
                 meet_end_of_line = true;
             }
-            LuaKind::Syntax(LuaSyntaxKind::Comment) => return sibling.into_node(),
+            LuaKind::Syntax(LuaSyntaxKind::Comment) => {
+                let comment = sibling.into_node()?;
+                // A comment that follows code on the previous line is an inline
+                // comment for that code, not a leading comment for this node.
+                // Only comments that start their own line attach forward.
+                return is_line_starting_comment(&comment).then_some(comment);
+            }
             _ => {
                 return None;
             }
@@ -55,6 +61,20 @@ fn find_attached_comment(node: &LuaSyntaxNode) -> Option<LuaSyntaxNode> {
     }
 
     None
+}
+
+fn is_line_starting_comment(comment: &LuaSyntaxNode) -> bool {
+    let mut prev = comment.prev_sibling_or_token();
+    while let Some(sibling) = prev {
+        match sibling.kind() {
+            LuaKind::Token(LuaTokenKind::TkWhitespace) => {
+                prev = sibling.prev_sibling_or_token();
+            }
+            LuaKind::Token(LuaTokenKind::TkEndOfLine) => return true,
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn find_inline_comment(node: &LuaSyntaxNode) -> Option<LuaSyntaxNode> {

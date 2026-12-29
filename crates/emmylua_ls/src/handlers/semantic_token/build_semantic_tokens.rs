@@ -469,38 +469,44 @@ fn build_node_semantic_token(
         }
         LuaAst::LuaForRangeStat(for_range_stat) => {
             for name in for_range_stat.get_var_name_list() {
+                let modifiers = declaration_modifiers(
+                    model,
+                    name.syntax(),
+                    SemanticTokenModifierKind::DECLARATION,
+                );
                 builder.push_with_modifier(
                     name.syntax(),
                     SemanticTokenTypeKind::Variable,
-                    SemanticTokenModifierKind::DECLARATION,
+                    modifiers,
                 );
             }
         }
         LuaAst::LuaForStat(for_stat) => {
             let name = for_stat.get_var_name()?;
-            builder.push_with_modifier(
-                name.syntax(),
-                SemanticTokenTypeKind::Variable,
-                SemanticTokenModifierKind::DECLARATION,
-            );
+            let modifiers =
+                declaration_modifiers(model, name.syntax(), SemanticTokenModifierKind::DECLARATION);
+            builder.push_with_modifier(name.syntax(), SemanticTokenTypeKind::Variable, modifiers);
         }
         LuaAst::LuaLocalFuncStat(local_func_stat) => {
             let name = local_func_stat.get_local_name()?.get_name_token()?;
-            builder.push_with_modifier(
-                name.syntax(),
-                SemanticTokenTypeKind::Function,
-                SemanticTokenModifierKind::DECLARATION,
-            );
+            let modifiers =
+                declaration_modifiers(model, name.syntax(), SemanticTokenModifierKind::DECLARATION);
+            builder.push_with_modifier(name.syntax(), SemanticTokenTypeKind::Function, modifiers);
         }
         LuaAst::LuaFuncStat(func_stat) => {
             let func_name = func_stat.get_func_name()?;
             match func_name {
                 LuaVarExpr::NameExpr(name_expr) => {
                     let name = name_expr.get_name_token()?;
+                    let modifiers = declaration_modifiers(
+                        model,
+                        name.syntax(),
+                        SemanticTokenModifierKind::DECLARATION,
+                    );
                     builder.push_with_modifier(
                         name.syntax(),
                         SemanticTokenTypeKind::Function,
-                        SemanticTokenModifierKind::DECLARATION,
+                        modifiers,
                     );
                 }
                 LuaVarExpr::IndexExpr(index_expr) => {
@@ -514,7 +520,11 @@ fn build_node_semantic_token(
             }
         }
         LuaAst::LuaTableField(table_field) => {
-            if let Some(emmylua_parser::LuaIndexKey::Name(key)) = table_field.get_field_key() {
+            // `get_field_key()` computes an array index for value fields by scanning
+            // the whole parent table, so only assign fields need the key lookup.
+            if table_field.is_assign_field()
+                && let Some(emmylua_parser::LuaIndexKey::Name(key)) = table_field.get_field_key()
+            {
                 let token_type = table_field
                     .syntax()
                     .parent()
@@ -608,8 +618,8 @@ fn handle_name_node(
         return Some(());
     }
 
-    // Member access on a require module: `m.foo`'s `foo` is rendered as a method.
     if let Some(index_expr) = LuaIndexExpr::cast(node.clone()) {
+        // Member access on a require module: `m.foo`'s `foo` is rendered as a method.
         if let Some(prefix) = index_expr.get_prefix_expr()
             && let LuaExpr::NameExpr(prefix_name) = prefix
             && let Some(prefix_token) = prefix_name.get_name_token()
@@ -618,24 +628,15 @@ fn handle_name_node(
             builder.push(name_token, SemanticTokenTypeKind::Method);
             return Some(());
         }
-    }
-
-    // require alias: `local m = require("mod")` is treated as a module namespace.
-    if is_require_alias_name(model, name_token) {
-        if LuaIndexExpr::cast(node.clone()).is_some() {
-            // Member name of `m.foo`: require module members are rendered as methods.
-            builder.push(name_token, SemanticTokenTypeKind::Method);
-            return Some(());
-        }
+    } else if is_require_alias_name(model, name_token) {
+        // require alias: `local m = require("mod")` is treated as a module namespace.
         let is_index_prefix = node.parent().and_then(LuaIndexExpr::cast).is_some();
         if is_index_prefix {
             builder.push(name_token, SemanticTokenTypeKind::Namespace);
         } else {
-            builder.push_with_modifier(
-                name_token,
-                SemanticTokenTypeKind::Class,
-                SemanticTokenModifierKind::READONLY,
-            );
+            let modifiers =
+                declaration_modifiers(model, name_token, SemanticTokenModifierKind::empty());
+            builder.push_with_modifier(name_token, SemanticTokenTypeKind::Class, modifiers);
         }
         return Some(());
     }
@@ -651,6 +652,12 @@ fn handle_name_node(
     }
 
     if let Some(info) = model.semantic_info(NodeOrToken::Token(name_token.clone())) {
+        if matches!(info.typ, LuaType::Unknown | LuaType::Any)
+            && let Some(token_type) = unresolved_call_callee_token_type(&node)
+        {
+            builder.push(name_token, token_type);
+            return Some(());
+        }
         if matches!(info.typ, LuaType::ModuleRef(_)) {
             // A require alias's module prefix is shown as namespace in member access (`m.foo`);
             // when it appears alone, it is shown as class/readonly.
@@ -658,11 +665,9 @@ fn handle_name_node(
             if is_index_prefix {
                 builder.push(name_token, SemanticTokenTypeKind::Namespace);
             } else {
-                builder.push_with_modifier(
-                    name_token,
-                    SemanticTokenTypeKind::Class,
-                    SemanticTokenModifierKind::READONLY,
-                );
+                let modifiers =
+                    declaration_modifiers(model, name_token, SemanticTokenModifierKind::empty());
+                builder.push_with_modifier(name_token, SemanticTokenTypeKind::Class, modifiers);
             }
             return Some(());
         }
@@ -671,8 +676,51 @@ fn handle_name_node(
         return Some(());
     }
 
+    if let Some(token_type) = unresolved_call_callee_token_type(&node) {
+        builder.push(name_token, token_type);
+        return Some(());
+    }
+
     builder.push(name_token, default_identifier_token_type(name_text));
     Some(())
+}
+
+/// A call's callee is a function even when its type cannot be inferred:
+/// `foo()` -> function, `obj:method()` / `obj.method()` -> method.
+fn unresolved_call_callee_token_type(node: &LuaSyntaxNode) -> Option<SemanticTokenTypeKind> {
+    let call = LuaCallExpr::cast(node.parent()?)?;
+    let prefix = call.get_prefix_expr()?;
+    if prefix.syntax() != node {
+        return None;
+    }
+    Some(match prefix {
+        LuaExpr::NameExpr(_) => SemanticTokenTypeKind::Function,
+        LuaExpr::IndexExpr(_) => SemanticTokenTypeKind::Method,
+        _ => return None,
+    })
+}
+
+/// Returns `base` plus `READONLY` when the declaration behind `token` is effectively read-only.
+fn declaration_modifiers(
+    model: &SemanticModel<'_>,
+    token: &LuaSyntaxToken,
+    base: SemanticTokenModifierKind,
+) -> SemanticTokenModifierKind {
+    let Some(decl_id) = model.find_decl(NodeOrToken::Token(token.clone())) else {
+        return base;
+    };
+    let SemanticId::Decl(key) = &decl_id else {
+        return base;
+    };
+    let is_readonly = model
+        .file_facts_of(key.file_id)
+        .and_then(|facts| facts.decl_by_id(&decl_id))
+        .is_some_and(|decl| decl.is_readonly());
+    if is_readonly {
+        base | SemanticTokenModifierKind::READONLY
+    } else {
+        base
+    }
 }
 
 fn classify_semantic_info(
@@ -694,7 +742,7 @@ fn classify_semantic_info(
             if decl.name_range == name_token.text_range() {
                 modifiers |= SemanticTokenModifierKind::DECLARATION;
             }
-            if decl.readonly {
+            if decl.is_readonly() {
                 modifiers |= SemanticTokenModifierKind::READONLY;
             }
             if decl.deprecated {
@@ -825,41 +873,27 @@ fn is_builtin_global(name_text: &str) -> bool {
     )
 }
 
+fn declared_value_expr(model: &SemanticModel<'_>, decl: &SemanticId) -> Option<LuaExpr> {
+    let SemanticId::Decl(key) = decl else {
+        return None;
+    };
+    let facts = model.file_facts_of(key.file_id)?;
+    let value_syntax = facts.decl_by_id(decl)?.value_expr_syntax?;
+    let tree = model.syntax_tree_of(key.file_id)?;
+    let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+    LuaExpr::cast(node)
+}
+
+/// Whether `name_token` resolves to a declaration initialized by a `require(...)` call.
+/// Semantic highlighting uses this to render require aliases as module namespaces.
 fn is_require_alias_name(model: &SemanticModel<'_>, name_token: &LuaSyntaxToken) -> bool {
-    let decl = model
-        .resolve_name(name_token.text_range().start())
-        .or_else(|| model.decl_by_offset(name_token.text_range().start()));
-    let Some(decl) = decl else {
+    let Some(decl) = model.find_decl(NodeOrToken::Token(name_token.clone())) else {
         return false;
     };
-    let SemanticId::Decl(ref key) = decl else {
-        return false;
-    };
-    let Some(facts) = model.file_facts_of(key.file_id) else {
-        return false;
-    };
-    let Some(decl_info) = facts.decl_by_id(&decl) else {
-        return false;
-    };
-    let Some(syntax) = decl_info.value_expr_syntax else {
-        return false;
-    };
-    let Some(tree) = model.syntax_tree_of(key.file_id) else {
-        return false;
-    };
-    let Some(node) = syntax.to_node_from_root(&tree.get_red_root()) else {
-        return false;
-    };
-    let Some(call) = LuaCallExpr::cast(node) else {
-        return false;
-    };
-    let Some(prefix) = call.get_prefix_expr() else {
-        return false;
-    };
-    let LuaExpr::NameExpr(name) = prefix else {
-        return false;
-    };
-    name.get_name_text().as_deref() == Some("require")
+    matches!(
+        declared_value_expr(model, &decl),
+        Some(LuaExpr::CallExpr(call)) if call.is_require()
+    )
 }
 
 fn is_primitive_type_name(name: &str) -> bool {

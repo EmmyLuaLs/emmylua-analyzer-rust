@@ -308,7 +308,7 @@ fn valid_named_member(
     {
         // Only the enum's runtime table exposes constructor keys. An enum-typed
         // value resolves to None and remains invalid, including in conditions.
-        return enum_runtime_decl(semantic_model, prefix)
+        return enum_runtime_decl(semantic_model, prefix, &def)
             .is_some_and(|decl| enum_table_access(semantic_model, decl, &def, index_key));
     }
 
@@ -345,7 +345,7 @@ fn valid_named_member(
 fn enum_table_access(
     semantic_model: &SemanticModel<'_>,
     decl: &Decl,
-    _def: &TypeDef,
+    def: &TypeDef,
     index_key: &LuaIndexKey,
 ) -> bool {
     // Preserve permissive handling of expression keys before static lookup;
@@ -354,12 +354,13 @@ fn enum_table_access(
         return true;
     }
     // Constructor members are owned by the table syntax, not by its variable
-    // declaration. Query that runtime surface in the declaration's source file.
-    if let Some(value) = decl.value_expr_syntax
+    // declaration. Resolve the enum's runtime table (which may be an argument
+    // to a constructor such as `local value = constructor { ... }`) and query it there.
+    if let Some(SemanticId::Member(table_key)) = semantic_model.enum_table_owner(def)
         && let Some(key) = static_member_key(semantic_model, index_key)
         && semantic_model
             .member_info(
-                &LuaType::TableConst(InFiled::new(decl.file_id, value.get_range())),
+                &LuaType::TableConst(InFiled::new(table_key.file_id, table_key.key_range)),
                 &key,
             )
             .is_some()
@@ -564,6 +565,7 @@ fn is_mapped_alias(semantic_model: &SemanticModel<'_>, def: &TypeDef) -> bool {
 fn enum_runtime_decl<'db>(
     semantic_model: &SemanticModel<'db>,
     prefix: &LuaExpr,
+    def: &TypeDef,
 ) -> Option<&'db Decl> {
     let LuaExpr::NameExpr(name_expr) = prefix else {
         return None;
@@ -581,10 +583,11 @@ fn enum_runtime_decl<'db>(
     {
         return None;
     }
-    let syntax = decl.value_expr_syntax?;
-    let tree = semantic_model.syntax_tree_of(decl.file_id)?;
-    let node = syntax.to_node_from_root(&tree.get_red_root())?;
-    matches!(LuaExpr::cast(node), Some(LuaExpr::TableExpr(_))).then_some(decl)
+    let owner_syntax = def.owner_syntax?;
+    facts
+        .decls_by_owner_syntax(owner_syntax)
+        .any(|associated| associated.id == decl_id)
+        .then_some(decl)
 }
 
 /// Generic parameter projection fallback (`Ref("T")`): replace with the constraint type declared in the signature doc.

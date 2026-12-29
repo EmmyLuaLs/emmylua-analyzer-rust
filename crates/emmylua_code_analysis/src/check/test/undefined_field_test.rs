@@ -1423,3 +1423,79 @@ fn enum_runtime_cross_file_dynamic_and_conditional_keys() {
         eq(false)
     );
 }
+
+#[test]
+fn enum_table_defined_by_generic_constructor_in_other_file() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def_file(
+        "helper.lua",
+        r#"---@generic T
+---@param input T
+---@return T
+function identity(input)
+end
+"#,
+    );
+    assert!(
+        ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            r#"---@enum Kind
+local Kind = identity {
+    first = 123,
+}
+local value = Kind.first
+"#
+        ),
+        "enum fields declared in another file must be resolvable"
+    );
+}
+
+#[test]
+fn enum_table_defined_by_generic_constructor_in_same_file() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    assert!(
+        ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            r#"---@generic T
+---@param input T
+---@return T
+function identity(input)
+end
+---@enum Kind
+local Kind = identity {
+    first = 123,
+}
+local value = Kind.first
+"#
+        ),
+        "enum fields declared in the same file must be resolvable"
+    );
+}
+
+#[test]
+fn global_enum_table_defined_by_generic_constructor_in_other_file() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def_file(
+        "constants.lua",
+        r#"---@generic T
+---@param input T
+---@return T
+function identity(input)
+end
+---@enum Kind
+Kind = identity {
+    first = 1,
+}
+"#,
+    );
+    assert!(
+        ws.has_no_diagnostic(DiagnosticCode::UndefinedField, "local value = Kind.first\n"),
+        "global enum fields declared in another file must be resolvable"
+    );
+}

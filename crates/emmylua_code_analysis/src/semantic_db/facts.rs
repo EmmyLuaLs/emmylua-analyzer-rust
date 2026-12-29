@@ -711,6 +711,8 @@ pub struct FactsBuilder {
     annotation_errors: Vec<AnnotationError>,
     /// `setmetatable(table, meta)` calls in declaration or member initializers.
     setmetatable_calls: Vec<(TextRange, LuaSyntaxId, LuaSyntaxId)>,
+    /// Declarations that receive a write reference in this file.
+    written_decl_ids: HashSet<SemanticId>,
 }
 
 /// Module return flow (collects only the first reachable `return expr`, for module export).
@@ -1078,6 +1080,7 @@ impl FactsBuilder {
             module_version_conds: Vec::new(),
             annotation_errors: Vec::new(),
             setmetatable_calls: Vec::new(),
+            written_decl_ids: HashSet::new(),
         }
     }
 
@@ -1099,6 +1102,11 @@ impl FactsBuilder {
 
         // Post-processing 2: attach ---@type to declarations by owner.
         self.assign_doc_types();
+
+        // A declaration's effective mutability depends on all write references in the file.
+        for decl in &mut self.decls {
+            decl.has_write = self.written_decl_ids.contains(&decl.id);
+        }
 
         // Post-processing 2.5: apply delayed-definition attributes to declarations.
         for decl in &mut self.decls {
@@ -2017,6 +2025,7 @@ impl FactsBuilder {
                         DeclKind::Local {
                             is_const: true,
                             is_iter: true,
+                            is_close: false,
                         },
                         var.get_range(),
                     );
@@ -2035,6 +2044,7 @@ impl FactsBuilder {
                         DeclKind::Local {
                             is_const: true,
                             is_iter: true,
+                            is_close: false,
                         },
                         var.get_range(),
                     );
@@ -2061,6 +2071,7 @@ impl FactsBuilder {
                             DeclKind::Local {
                                 is_const: false,
                                 is_iter: false,
+                                is_close: false,
                             },
                             name.get_range(),
                             Some(closure.get_syntax_id()),
@@ -2161,7 +2172,9 @@ impl FactsBuilder {
             let Some(name_token) = local_name.get_name_token() else {
                 continue;
             };
-            let is_const = local_name.get_attrib().is_some_and(|a| a.is_const());
+            let attrib = local_name.get_attrib();
+            let is_const = attrib.as_ref().is_some_and(|a| a.is_const());
+            let is_close = attrib.as_ref().is_some_and(|a| a.is_close());
             // Only record when the name directly corresponds to a value expression (in `local a, b = f()`, b points to the 2nd slot of the whole f()).
             let (value_expr_syntax, multi_return_index) =
                 Self::assignment_value_slot(&value_exprs, index);
@@ -2170,6 +2183,7 @@ impl FactsBuilder {
                 DeclKind::Local {
                     is_const,
                     is_iter: false,
+                    is_close,
                 },
                 name_token.get_range(),
                 value_expr_syntax,
@@ -2197,11 +2211,14 @@ impl FactsBuilder {
                         continue;
                     };
                     let name = name_token.get_name_text();
-                    if name != "_"
-                        && self
-                            .find_visible_decl_before_offset(name, name_expr.get_position())
-                            .is_none()
+                    let existing = self
+                        .find_visible_decl_before_offset(name, name_expr.get_position())
+                        .map(|decl| decl.id.clone());
+                    if let Some(decl_id) = existing
+                        && name != "_"
                     {
+                        self.written_decl_ids.insert(decl_id);
+                    } else if name != "_" {
                         let (value_expr_syntax, multi_return_index) =
                             Self::assignment_value_slot(&value_exprs, idx);
                         let _decl_id = self.add_decl_with_value(
@@ -2236,10 +2253,12 @@ impl FactsBuilder {
             LuaVarExpr::NameExpr(name_expr) => {
                 if let Some(name_token) = name_expr.get_name_token() {
                     let name = name_token.get_name_text();
-                    if self
+                    let existing = self
                         .find_visible_decl_before_offset(name, name_expr.get_position())
-                        .is_none()
-                    {
+                        .map(|decl| decl.id.clone());
+                    if let Some(decl_id) = existing {
+                        self.written_decl_ids.insert(decl_id);
+                    } else {
                         self.add_decl_with_value(
                             name.into(),
                             DeclKind::Global,

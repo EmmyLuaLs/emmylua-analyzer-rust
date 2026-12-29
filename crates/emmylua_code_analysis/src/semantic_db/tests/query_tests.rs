@@ -3090,3 +3090,63 @@ local e, f = forward()
         "an unknown final return is not a missing (nil) slot"
     );
 }
+
+#[test]
+fn test_decl_readonly_reflects_writes_in_file() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "readonly.lua",
+        r#"local written = 1
+written = 2
+local untouched = 1
+local upvalue = 1
+local function change_upvalue()
+    upvalue = upvalue + 1
+end
+local function untouched_fn() end
+local function reassigned_fn() end
+reassigned_fn = function() end
+---@readonly
+local annotated = 1
+annotated = 2
+local constant <const> = 1
+constant = 2
+local close_value <close> = nil
+close_value = nil
+local function params(p_untouched, p_written)
+    p_written = p_written + 1
+    return p_untouched + p_written
+end
+for i = 1, 1 do
+    i = 2
+end
+global_untouched = 1
+"#,
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let is_readonly = |name: &str| {
+        facts
+            .decls
+            .iter()
+            .find(|decl| decl.name == name)
+            .map(|decl| decl.is_readonly())
+            .unwrap_or_else(|| panic!("decl `{name}` not found"))
+    };
+
+    assert!(!is_readonly("written"));
+    assert!(is_readonly("untouched"));
+    assert!(!is_readonly("upvalue"));
+    assert!(is_readonly("change_upvalue"));
+    assert!(is_readonly("untouched_fn"));
+    assert!(!is_readonly("reassigned_fn"));
+    assert!(is_readonly("annotated"));
+    assert!(is_readonly("constant"));
+    assert!(is_readonly("close_value"));
+    assert!(is_readonly("i"));
+    assert!(is_readonly("p_untouched"));
+    assert!(!is_readonly("p_written"));
+    assert!(!is_readonly("global_untouched"));
+}

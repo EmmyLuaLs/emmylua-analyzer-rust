@@ -1430,28 +1430,27 @@ impl<'db> SemanticModel<'db> {
     /// Whether member access targets the runtime table bound to an enum, rather than
     /// a value of the enum type (enum values are scalars and own no runtime fields).
     fn enum_table_receiver_matches(&self, def: &TypeDef, member_use: &MemberUse) -> bool {
-        let Some(SemanticId::Member(table_key)) = self.enum_table_owner(def) else {
-            return false;
-        };
         let Some(receiver) = member_use.receiver.as_ref() else {
             return false;
         };
         if !receiver.keys.is_empty() {
             return false;
         }
-        let Some(facts) = self.file_facts_of(table_key.file_id) else {
+        let Some(owner_syntax) = def.owner_syntax else {
             return false;
         };
-        let Some(table_decl) = facts.decl_by_value_range(table_key.key_range) else {
+        let Some(facts) = self.file_facts_of(def.file_id) else {
             return false;
         };
-        match &receiver.root {
-            root if root == &table_decl.id => true,
-            SemanticId::Name(name) => {
-                matches!(table_decl.kind, DeclKind::Global) && &table_decl.name == name
-            }
-            _ => false,
-        }
+        facts
+            .decls_by_owner_syntax(owner_syntax)
+            .any(|decl| match &receiver.root {
+                root if root == &decl.id => true,
+                SemanticId::Name(name) => {
+                    matches!(decl.kind, DeclKind::Global) && &decl.name == name
+                }
+                _ => false,
+            })
     }
 
     /// `local M = require("mod")` / `require("mod")` -> module export declaration owner.

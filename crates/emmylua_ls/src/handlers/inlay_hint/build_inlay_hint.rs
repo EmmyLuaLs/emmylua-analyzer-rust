@@ -156,7 +156,9 @@ fn push_end_hint(
     };
     result.push(InlayHint {
         position,
-        label: InlayHintLabel::String(label),
+        // Render the trailing block hint as a comment-like annotation instead of
+        // looking like a continuation of the Lua statement.
+        label: InlayHintLabel::String(format!("-- {label}")),
         kind: None,
         text_edits: None,
         tooltip: None,

@@ -436,13 +436,13 @@ mod tests {
 end"#,
             vec![
                 VirtualInlayHint {
-                    label: "local function demo".to_string(),
+                    label: "-- local function demo".to_string(),
                     line: 4,
                     pos: 3,
                     ref_file: None,
                 },
                 VirtualInlayHint {
-                    label: "if a".to_string(),
+                    label: "-- if a".to_string(),
                     line: 3,
                     pos: 7,
                     ref_file: None,

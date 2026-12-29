@@ -1026,10 +1026,30 @@ impl<'db> SemanticModel<'db> {
     }
     /// 枚举声明绑定的运行时表.
     pub(crate) fn enum_table_owner(&self, def: &TypeDef) -> Option<SemanticId> {
+        if self.file_id() != def.file_id {
+            return self.model_for(def.file_id).enum_table_owner(def);
+        }
+        let facts = self.file_facts()?;
+        let owner_syntax = def.owner_syntax?;
         let tree = self.syntax_tree_of(def.file_id)?;
-        let owner = def.owner_syntax?.to_node_from_root(&tree.get_red_root())?;
-        let table = owner.children().find_map(LuaTableExpr::cast)?;
-        Some(SemanticId::member(def.file_id, table.get_range()))
+        let owner = owner_syntax.to_node_from_root(&tree.get_red_root())?;
+        if let Some(table) = owner.children().find_map(LuaTableExpr::cast) {
+            return Some(SemanticId::member(def.file_id, table.get_range()));
+        }
+        // The runtime table can also be produced by an expression, for example
+        // `local value = wrap { ... }` where `wrap` is generic and returns its
+        // table argument. Resolve the declaration initializer to find the
+        // actual table literal instead of requiring a direct child of the
+        // annotated statement.
+        for decl in facts.decls_by_owner_syntax(owner_syntax) {
+            let Some(value_syntax) = decl.value_expr_syntax else {
+                continue;
+            };
+            if let LuaType::TableConst(table) = self.type_of_expr(value_syntax) {
+                return Some(SemanticId::member(table.file_id, table.value));
+            }
+        }
+        None
     }
 
     pub fn table_enum_def(
@@ -1044,14 +1064,13 @@ impl<'db> SemanticModel<'db> {
             // Assignments to a predeclared name or dotted path have no new
             // declaration. Confirm the exact table via the annotation owner below.
             let def = facts.nearest_type_def_before(table_range.start())?;
-            if !def.flags.enum_flags || !def.owner_syntax?.get_range().contains_range(table_range) {
+            if !def.owner_syntax?.get_range().contains_range(table_range) {
                 return None;
             }
             def
         };
         if def.kind != TypeDefKind::Enum
-            || (def.flags.enum_flags
-                && self.enum_table_owner(def)?.member_key_range()? != table_range)
+            || self.enum_table_owner(def)?.member_key_range()? != table_range
         {
             return None;
         }

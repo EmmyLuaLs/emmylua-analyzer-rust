@@ -1180,4 +1180,112 @@ mod tests {
         }
         Ok(())
     }
+
+    #[gtest]
+    fn enum_constructor_in_other_file_resolves_member_hover() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "helper.lua",
+            r#"---@generic T
+---@param input T
+---@return T
+function identity(input)
+end
+"#,
+        );
+        check!(ws.check_hover(
+            r#"---@enum Kind
+local Kind = identity {
+    first = 123,
+}
+local value = Kind.<??>first
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(enum member) first: Kind = 123\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn ordinary_table_hover_keeps_definition_order_and_is_vertical() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(
+            ws.check_hover(
+                r#"local record = {
+    first<??>Field = {
+        alpha = "alpha",
+        beta = "beta",
+    },
+}
+"#,
+                VirtualHoverResult {
+                    value: concat!(
+                        "```lua\n(field) firstField: {\n",
+                        "    alpha: \"alpha\",\n",
+                        "    beta: \"beta\",\n",
+                        "}\n```"
+                    )
+                    .to_string(),
+                },
+            )
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn trailing_table_field_comments_do_not_attach_to_next_field() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        for (field, description) in [("aaa", "hihi"), ("bbb", "ddd")] {
+            let value = if field == "aaa" { 123 } else { 456 };
+            check!(ws.check_hover(
+                &format!(
+                    r#"local x = {{
+    aaa = 123, --hihi
+    bbb = 456, --ddd
+}}
+local value = x.<??>{field}
+"#
+                ),
+                VirtualHoverResult {
+                    value: format!(
+                        "```lua\n(field) {field}: integer = {value}\n```\n\n---\n\n{description}"
+                    )
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn trailing_statement_comment_does_not_attach_to_next_declaration() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local a = 1 -- first
+local <??>b = 2
+"#,
+            VirtualHoverResult {
+                value: "```lua\nlocal b: integer\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn leading_table_field_comment_survives_previous_trailing_comment() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local x = {
+    aaa = 123, --hihi
+    --bbb doc
+    bbb = 456, --ddd
+}
+local value = x.<??>bbb
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) bbb: integer = 456\n```\n\n---\n\nbbb doc".to_string(),
+            },
+        ));
+        Ok(())
+    }
 }
