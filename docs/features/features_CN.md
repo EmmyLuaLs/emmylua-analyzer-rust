@@ -467,6 +467,7 @@ local const_value = 42    -- 常量：普通显示
 | **📊 变量类型** | 显示变量的推断类型 | `local count: number` |
 | **🔄 重写标记** | 标记重写的父类方法 | `override function()` |
 | **⚡ 异步调用** | 标记 await 异步调用 | `await coroutine()` |
+| **🔚 代码块结束标记** | 在较长代码块的 `end` 后提示所属结构 | `end -- if ready` |
 
 #### ⚙️ **配置控制**
 
@@ -477,7 +478,9 @@ local const_value = 42    -- 常量：普通显示
     "paramHint": true,
     "indexHint": true,
     "localHint": false,
-    "overrideHint": true
+    "overrideHint": true,
+    "endHint": true,
+    "endHintMinLines": 25
   }
 }
 ```

@@ -54,6 +54,20 @@ impl ServerContextSnapshot {
         &self.inner.update_tx
     }
 
+    /// Wait until every document update queued before this call has been applied.
+    ///
+    /// Returns `false` when the caller is cancelled or the update worker is gone.
+    pub(crate) async fn flush_updates(&self, cancel_token: &CancellationToken) -> bool {
+        let (done, ready) = tokio::sync::oneshot::channel();
+        if self.update_tx().send(UpdateEvent::Flush(done)).is_err() {
+            return false;
+        }
+        tokio::select! {
+            _ = cancel_token.cancelled() => false,
+            result = ready => result.is_ok(),
+        }
+    }
+
     /// Records the arguments needed to reload the standard library when the
     /// analysis has to be rebuilt from disk after a panic.
     pub(crate) fn set_recovery_settings(&self, resources_path: Option<String>, load_stdlib: bool) {

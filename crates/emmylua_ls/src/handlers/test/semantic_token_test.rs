@@ -61,6 +61,34 @@ m.foo()
 
         Ok(())
     }
+
+    #[gtest]
+    fn enum_table_members_use_enum_member_tokens() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let data = ws.get_semantic_token_data(
+            r#"---@enum MyEnum
+MyEnum = {
+    AAA = 1,
+    BBB = 2,
+}
+local x = MyEnum.AAA
+"#,
+        )?;
+        let tokens = decode(&data);
+        let enum_member = SemanticTokenTypeKind::EnumMember.to_u32();
+        let declaration = SemanticTokenModifierKind::DECLARATION.to_u32();
+
+        verify_that!(
+            &tokens,
+            all![
+                contains(eq(&(2, 4, 3, enum_member, declaration))),
+                contains(eq(&(3, 4, 3, enum_member, declaration))),
+                contains(eq(&(5, 17, 3, enum_member, 0))),
+            ]
+        )?;
+        Ok(())
+    }
+
     #[gtest]
     fn test_return_overload_tag_is_documentation_keyword() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();

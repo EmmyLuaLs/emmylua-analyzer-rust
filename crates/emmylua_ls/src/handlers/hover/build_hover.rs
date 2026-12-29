@@ -15,7 +15,7 @@ use rowan::TextRange;
 
 use crate::handlers::common::{resolve_alias_origin, semantic_id_file};
 use crate::handlers::completion::providers::callable_candidates;
-use crate::handlers::flags::{render as render_flags, value_hover};
+use crate::handlers::emmy_flags::{render_flags, value_hover};
 use crate::handlers::hover::desc::HoverDescription;
 
 use super::desc::{
@@ -1012,6 +1012,14 @@ fn build_decl_hover(
         DeclKind::Global => "(global) ",
     };
 
+    if let Some(enum_def) = model.enum_def_for_decl(decl) {
+        let description = decl_description(model, decl);
+        return (
+            format!("{prefix}{name}: {}", enum_def.full_name),
+            Some(description),
+        );
+    }
+
     let token = site
         .filter(|(file, _)| file.file_id() == model.file_id())
         .map(|(_, token)| token);
@@ -1595,6 +1603,30 @@ fn build_member_hover(
         }
     }
 
+    let enum_member_def = model.enum_member_def(&runtime_member.id);
+    if let Some(enum_def) = enum_member_def
+        && !enum_def.flags.enum_flags
+    {
+        let member_name = runtime_member.key.to_path();
+        let value = runtime_member.value_syntax.and_then(|syntax| {
+            let ty = model.type_of_expr(syntax);
+            if matches!(ty, LuaType::Unknown) {
+                None
+            } else {
+                Some(humanize(model, &ty))
+            }
+        });
+        let code = match value {
+            Some(value) => format!(
+                "(enum member) {}: {} = {}",
+                member_name, enum_def.full_name, value
+            ),
+            None => format!("(enum member) {}: {}", member_name, enum_def.full_name),
+        };
+        return (code, Some(member_description(model, &runtime_member.id)));
+    }
+    let is_enum_member = enum_member_def.is_some();
+
     // Context projection (table field initializer / value alias): prefer the type-surface member as the display subject.
     let mut typed_member: Option<Member> = None;
     let mut effective_typ_override: Option<LuaType> = None;
@@ -1791,7 +1823,12 @@ fn build_member_hover(
         access,
         &mut description,
     ) {
-        return (format!("(field) {member_name}: {code}"), Some(description));
+        let prefix = if is_enum_member {
+            "(enum member) "
+        } else {
+            "(field) "
+        };
+        return (format!("{prefix}{member_name}: {code}"), Some(description));
     }
     let runtime_literal_ty = runtime_member.value_syntax.and_then(|syntax| {
         let ty = model.type_of_expr(syntax);
@@ -2003,7 +2040,12 @@ fn build_member_hover(
         rendered_typ.push_str(" = ");
         rendered_typ.push_str(&humanize(model, &literal_ty));
     }
-    let code = format!("(field) {}: {}", member_name, rendered_typ);
+    let prefix = if is_enum_member {
+        "(enum member) "
+    } else {
+        "(field) "
+    };
+    let code = format!("{prefix}{member_name}: {rendered_typ}");
     (code, Some(description))
 }
 

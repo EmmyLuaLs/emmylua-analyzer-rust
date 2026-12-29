@@ -11,7 +11,7 @@ use emmylua_parser::{
     LuaAst, LuaAstNode, LuaAstToken, LuaCallArgList, LuaCallExpr, LuaComment, LuaDocFieldKey,
     LuaDocGenericDecl, LuaDocGenericDeclList, LuaDocMappedKey, LuaDocType, LuaExpr,
     LuaGeneralToken, LuaIndexExpr, LuaLiteralToken, LuaNameToken, LuaSyntaxKind, LuaSyntaxNode,
-    LuaSyntaxToken, LuaTokenKind, LuaVarExpr,
+    LuaSyntaxToken, LuaTableExpr, LuaTokenKind, LuaVarExpr,
 };
 use lsp_types::SemanticToken;
 use rowan::{NodeOrToken, TextRange, TextSize};
@@ -515,9 +515,16 @@ fn build_node_semantic_token(
         }
         LuaAst::LuaTableField(table_field) => {
             if let Some(emmylua_parser::LuaIndexKey::Name(key)) = table_field.get_field_key() {
+                let token_type = table_field
+                    .syntax()
+                    .parent()
+                    .and_then(LuaTableExpr::cast)
+                    .and_then(|table| model.table_enum_def(model.file_id(), table.get_range()))
+                    .map(|_| SemanticTokenTypeKind::EnumMember)
+                    .unwrap_or(SemanticTokenTypeKind::Property);
                 builder.push_with_modifier(
                     key.syntax(),
-                    SemanticTokenTypeKind::Property,
+                    token_type,
                     SemanticTokenModifierKind::DECLARATION,
                 );
             }
@@ -716,10 +723,13 @@ fn classify_semantic_info(
             }
         }
         Some(SemanticId::Member(key)) => {
+            let Some(member_id) = info.decl.as_ref() else {
+                return (SemanticTokenTypeKind::Property, modifiers);
+            };
             let Some(facts) = model.file_facts_of(key.file_id) else {
                 return (SemanticTokenTypeKind::Property, modifiers);
             };
-            let Some(member) = facts.member_by_id(&info.decl.clone().unwrap()) else {
+            let Some(member) = facts.member_by_id(member_id) else {
                 return (SemanticTokenTypeKind::Property, modifiers);
             };
 
@@ -735,7 +745,9 @@ fn classify_semantic_info(
 
             // Standard library function members like `table.insert` / `string.rep` are defined with a dot,
             // so `is_method` is false, but the semantic token should still be colored as function/method.
-            if member.is_method || info.typ.is_function() {
+            if model.enum_member_def(member_id).is_some() {
+                SemanticTokenTypeKind::EnumMember
+            } else if member.is_method || info.typ.is_function() {
                 SemanticTokenTypeKind::Method
             } else {
                 SemanticTokenTypeKind::Property

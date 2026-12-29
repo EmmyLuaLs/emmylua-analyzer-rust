@@ -1221,6 +1221,22 @@ impl<'db> SemanticModel<'db> {
                         }
                     }
                 }
+                // Runtime enum tables (`---@enum Name` + `Name = { A = 1 }`) keep their
+                // fields on the table member rather than on the enum type definition.
+                if def.kind == TypeDefKind::Enum
+                    && self.enum_table_receiver_matches(&def, member_use)
+                    && let Some(table_owner) = self.enum_table_owner(&def)
+                    && let Some(member_ref) = self
+                        .members_of_owner_key(&table_owner, &member_use.key)
+                        .first()
+                {
+                    return Some(self.resolved_member(
+                        Some(member_ref.id.clone()),
+                        Some(member_ref.file_id),
+                        owner,
+                        member_use,
+                    ));
+                }
                 // Alias types have no `@field` surface of their own. Resolve through the alias
                 // target so `---@type SomeAlias` values can still find class/table members.
                 if def.kind == TypeDefKind::Alias
@@ -1410,6 +1426,34 @@ impl<'db> SemanticModel<'db> {
 
         Some(self.resolved_member(None, None, owner, member_use))
     }
+
+    /// Whether member access targets the runtime table bound to an enum, rather than
+    /// a value of the enum type (enum values are scalars and own no runtime fields).
+    fn enum_table_receiver_matches(&self, def: &TypeDef, member_use: &MemberUse) -> bool {
+        let Some(SemanticId::Member(table_key)) = self.enum_table_owner(def) else {
+            return false;
+        };
+        let Some(receiver) = member_use.receiver.as_ref() else {
+            return false;
+        };
+        if !receiver.keys.is_empty() {
+            return false;
+        }
+        let Some(facts) = self.file_facts_of(table_key.file_id) else {
+            return false;
+        };
+        let Some(table_decl) = facts.decl_by_value_range(table_key.key_range) else {
+            return false;
+        };
+        match &receiver.root {
+            root if root == &table_decl.id => true,
+            SemanticId::Name(name) => {
+                matches!(table_decl.kind, DeclKind::Global) && &table_decl.name == name
+            }
+            _ => false,
+        }
+    }
+
     /// `local M = require("mod")` / `require("mod")` -> module export declaration owner.
     ///
     /// Also follows simple local alias chains (`local N = M`) and parentheses so

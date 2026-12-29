@@ -1,5 +1,5 @@
-//! The editor and the numeric hover must agree on both the enum and the
-//! literal it describes. Keep the edit range restricted to one signed integer.
+mod emmy_flags_request;
+
 use std::{fmt::Write, rc::Rc};
 
 use emmylua_code_analysis::{EmmyLuaAnalysis, FileId, FlagEnum, LuaDocument, SemanticModel};
@@ -8,59 +8,20 @@ use emmylua_parser::{
 };
 use lsp_types::{
     Hover, HoverContents, MarkupContent, MarkupKind, Position, Range, TextDocumentPositionParams,
-    request::Request,
 };
 use rowan::{TextRange, TextSize};
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::context::{
-    CancelSource, RequestOutcome, ServerContextSnapshot, UpdateEvent, snapshot_query,
-};
+use crate::context::{RequestOutcome, ServerContextSnapshot, snapshot_query};
 use crate::handlers::hover::desc::member_description;
+pub use emmy_flags_request::{FlagInfo, FlagItem, FlagsRequest};
 
-/// Return the flag members and the editable integer range at a document position.
-/// Clients can replace just that range after toggling a bit.
-pub enum FlagsRequest {}
-
-impl Request for FlagsRequest {
-    type Params = TextDocumentPositionParams;
-    type Result = Option<FlagInfo>;
-    const METHOD: &'static str = "emmy/flags";
-}
-
-// Decimal strings preserve all 64 bits across JSON and JavaScript.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct FlagInfo {
-    range: Range,
-    name: String,
-    value: String,
-    flags: Vec<FlagItem>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct FlagItem {
-    name: String,
-    value: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-}
-
-pub async fn on_flags(
+pub async fn on_emmy_flags(
     context: ServerContextSnapshot,
     params: TextDocumentPositionParams,
     cancel_token: CancellationToken,
 ) -> RequestOutcome<FlagInfo> {
-    // didChange is queued asynchronously. An older literal can have the same
-    // value and a longer range, which would overwrite text after the number.
-    let (done, ready) = tokio::sync::oneshot::channel();
-    if context.update_tx().send(UpdateEvent::Flush(done)).is_err() {
-        return RequestOutcome::Missing;
-    }
-    tokio::select! {
-        _ = cancel_token.cancelled() => return RequestOutcome::Cancelled(CancelSource::Client),
-        result = ready => if result.is_err() { return RequestOutcome::Missing; },
-    }
+    // Request dispatch already waits for queued document updates before entering any handler.
     snapshot_query(context.analysis(), cancel_token, move |analysis| {
         let file = analysis.get_file_id(&params.text_document.uri)?;
         flag_info(analysis, file, params.position)
@@ -68,7 +29,7 @@ pub async fn on_flags(
     .await
 }
 
-fn flag_info(analysis: &EmmyLuaAnalysis, file: FileId, position: Position) -> Option<FlagInfo> {
+pub fn flag_info(analysis: &EmmyLuaAnalysis, file: FileId, position: Position) -> Option<FlagInfo> {
     let model = analysis.semantic_model(file);
     let document = analysis.db().document(file)?;
     let (literal, range) = literal_at(&model, &document, position)?;
@@ -206,7 +167,7 @@ pub(super) fn value_hover(
     offset: TextSize,
     range: Range,
 ) -> Hover {
-    let (code, table) = render(model, flags, value, offset);
+    let (code, table) = render_flags(model, flags, value, offset);
     Hover {
         range: Some(range),
         contents: HoverContents::Markup(MarkupContent {
@@ -216,7 +177,7 @@ pub(super) fn value_hover(
     }
 }
 
-pub(super) fn render(
+pub(super) fn render_flags(
     model: &SemanticModel,
     flags: &FlagEnum,
     value: i64,
@@ -260,6 +221,3 @@ pub(super) fn render(
     }
     (code, table)
 }
-
-#[cfg(test)]
-mod tests;

@@ -1121,4 +1121,63 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[gtest]
+    fn enum_table_hover_shows_enum_type() -> Result<()> {
+        for annotation in ["---@enum MyEnum", "---@enum (flags) MyEnum"] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            check!(ws.check_hover(
+                &format!(
+                    "{annotation}\nMyEnum = {{\n    AAA = 1,\n    BBB = 2,\n    CCC = 4,\n    DDD = 8\n}}\nlocal x = My<??>Enum.CCC"
+                ),
+                VirtualHoverResult {
+                    value: "```lua\n(global) MyEnum: MyEnum\n```".to_string(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn enum_member_hover_uses_enum_member_kind() -> Result<()> {
+        for source in [
+            "---@enum MyEnum\nMyEnum = {\n    AAA = 1,\n    BBB = 2,\n    CCC = 4,\n    DDD = 8\n}\nlocal x = MyEnum.<??>CCC",
+            "---@enum MyEnum\nMyEnum = {\n    AAA = 1,\n    C<??>CC = 4,\n    DDD = 8\n}",
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            check!(ws.check_hover(
+                source,
+                VirtualHoverResult {
+                    value: "```lua\n(enum member) CCC: MyEnum = 4\n```".to_string(),
+                },
+            ));
+        }
+        // Flag enums keep their value decomposition table alongside the member label.
+        for source in [
+            "---@enum (flags) MyEnum\nMyEnum = {\n    AAA = 1,\n    BBB = 2,\n    CCC = 4,\n    DDD = 8\n}\nlocal x = MyEnum.<??>CCC",
+            "---@enum (flags) MyEnum\nMyEnum = {\n    AAA = 1,\n    C<??>CC = 4,\n    DDD = 8\n}",
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            let (content, position) =
+                ProviderVirtualWorkspace::handle_file_content(source).unwrap();
+            let file_id = ws.def(&content);
+            let result = hover(&ws.analysis, file_id, position).expect("enum member hover");
+            let HoverContents::Markup(content) = result.contents else {
+                panic!("expected markup hover");
+            };
+            assert!(
+                content
+                    .value
+                    .starts_with("```lua\n(enum member) CCC: MyEnum = 4"),
+                "{}",
+                content.value
+            );
+            assert!(
+                content.value.contains("| `CCC` | 4 | **true** |"),
+                "{}",
+                content.value
+            );
+        }
+        Ok(())
+    }
 }

@@ -21,6 +21,7 @@ pub async fn process_did_open_text_document(
     context: ServerContextSnapshot,
     params: DidOpenTextDocumentParams,
 ) -> Option<()> {
+    let version = params.text_document.version;
     let uri = params.text_document.uri;
     let text = params.text_document.text;
 
@@ -70,7 +71,7 @@ pub async fn process_did_open_text_document(
         if let Some(file_id) = file_id {
             context
                 .file_diagnostic()
-                .add_diagnostic_task(file_id, interval)
+                .add_diagnostic_task(file_id, Some(version), interval)
                 .await;
         }
     }
@@ -124,6 +125,7 @@ pub async fn process_did_change_text_document(
     context: ServerContextSnapshot,
     params: DidChangeTextDocumentParams,
 ) -> Option<()> {
+    let version = params.text_document.version;
     let uri = params.text_document.uri;
     let text = params.content_changes.first()?.text.clone();
 
@@ -175,7 +177,7 @@ pub async fn process_did_change_text_document(
         if let Some(file_id) = file_id {
             context
                 .file_diagnostic()
-                .add_diagnostic_task(file_id, interval)
+                .add_diagnostic_task(file_id, Some(version), interval)
                 .await;
         }
     }

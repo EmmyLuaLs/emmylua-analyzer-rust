@@ -466,6 +466,7 @@ Display useful type and status information in code without mouse hovering
 | **📊 Variable Types** | Show inferred variable types | `local count: number` |
 | **🔄 Override Markers** | Mark overridden parent class methods | `override function()` |
 | **⚡ Async Calls** | Mark await async calls | `await coroutine()` |
+| **🔚 Block End Markers** | Identify the construct closed by a long block's `end` | `end -- if ready` |
 
 #### ⚙️ **Configuration Control**
 
@@ -476,7 +477,9 @@ Display useful type and status information in code without mouse hovering
     "paramHint": true,
     "indexHint": true,
     "localHint": false,
-    "overrideHint": true
+    "overrideHint": true,
+    "endHint": true,
+    "endHintMinLines": 25
   }
 }
 ```

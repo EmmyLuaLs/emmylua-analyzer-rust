@@ -596,10 +596,11 @@ impl FileFacts {
 /// other declarations (including `local function`, registered in the outer scope) are visible from their name position.
 fn visible_from(scopes: &[Scope], decl: &Decl) -> TextSize {
     let scope = &scopes[decl.scope_id as usize];
-    if matches!(scope.kind, ScopeKind::LocalStat) {
-        scope.end
-    } else {
-        decl.name_offset()
+    match scope.kind {
+        ScopeKind::LocalStat => scope.end,
+        // For-loop control variables are only in scope inside the loop body.
+        ScopeKind::ForStat | ScopeKind::ForRangeStat => scope.start,
+        _ => decl.name_offset(),
     }
 }
 
@@ -613,6 +614,8 @@ fn visibility_end(scopes: &[Scope], scope_id: u32) -> TextSize {
             scope.kind,
             ScopeKind::Block
                 | ScopeKind::Chunk
+                | ScopeKind::ForStat
+                | ScopeKind::ForRangeStat
                 | ScopeKind::FuncStat
                 | ScopeKind::Closure
                 | ScopeKind::Repeat
@@ -2002,7 +2005,11 @@ impl FactsBuilder {
                 self.current_comment_deprecated_message = None;
             }
             LuaAst::LuaForStat(stat) => {
-                self.push_scope(stat.get_range(), ScopeKind::ForStat);
+                let scope_range = stat
+                    .get_block()
+                    .map(|block| block.get_range())
+                    .unwrap_or_else(|| stat.get_range());
+                self.push_scope(scope_range, ScopeKind::ForStat);
                 self.current_owner_syntax = Some(stat.get_syntax_id());
                 if let Some(var) = stat.get_var_name() {
                     self.add_decl(
@@ -2016,7 +2023,11 @@ impl FactsBuilder {
                 }
             }
             LuaAst::LuaForRangeStat(stat) => {
-                self.push_scope(stat.get_range(), ScopeKind::ForRangeStat);
+                let scope_range = stat
+                    .get_block()
+                    .map(|block| block.get_range())
+                    .unwrap_or_else(|| stat.get_range());
+                self.push_scope(scope_range, ScopeKind::ForRangeStat);
                 self.current_owner_syntax = Some(stat.get_syntax_id());
                 for var in stat.get_var_name_list() {
                     self.add_decl(

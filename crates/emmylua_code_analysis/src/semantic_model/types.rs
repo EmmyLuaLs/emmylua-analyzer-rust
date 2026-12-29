@@ -1032,7 +1032,7 @@ impl<'db> SemanticModel<'db> {
         Some(SemanticId::member(def.file_id, table.get_range()))
     }
 
-    pub(crate) fn table_enum_def(
+    pub fn table_enum_def(
         &self,
         member_file: FileId,
         table_range: rowan::TextRange,
@@ -1056,6 +1056,52 @@ impl<'db> SemanticModel<'db> {
             return None;
         }
         Some(def)
+    }
+
+    /// Resolve the enum definition that owns a table-literal member.
+    pub fn enum_member_def(&self, member: &SemanticId) -> Option<&'db TypeDef> {
+        let file_id = match member {
+            SemanticId::Member(key) => key.file_id,
+            _ => return None,
+        };
+        let facts = self.file_facts_of(file_id)?;
+        let member_def = facts.member_by_id(member)?;
+        if let SemanticId::TypeDef(_) = &member_def.owner
+            && let Some(def) = facts.type_def_by_id(&member_def.owner)
+            && def.kind == TypeDefKind::Enum
+        {
+            return Some(def);
+        }
+        if let SemanticId::Member(table_key) = &member_def.owner
+            && let Some(def) = self.table_enum_def(file_id, table_key.key_range)
+        {
+            return Some(def);
+        }
+        let value_syntax = member_def.value_syntax?;
+        let tree = self.syntax_tree_of(file_id)?;
+        let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+        let table = node.ancestors().find_map(LuaTableExpr::cast)?;
+        self.table_enum_def(file_id, table.get_range())
+    }
+
+    /// Resolve an enum definition when the declaration is bound to an enum table.
+    pub fn enum_def_for_decl(&self, decl: &SemanticId) -> Option<&'db TypeDef> {
+        let SemanticId::Decl(key) = decl else {
+            return None;
+        };
+        let facts = self.file_facts_of(key.file_id)?;
+        let decl_info = facts.decl_by_id(decl)?;
+        if let Some(owner_syntax) = decl_info.owner_syntax
+            && let Some(def) = facts.type_def_by_owner_syntax(owner_syntax)
+            && def.kind == TypeDefKind::Enum
+        {
+            return Some(def);
+        }
+        let value_syntax = decl_info.value_expr_syntax?;
+        let tree = self.syntax_tree_of(key.file_id)?;
+        let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+        let table = LuaTableExpr::cast(node)?;
+        self.table_enum_def(key.file_id, table.get_range())
     }
 
     /// If the member belongs to an `---@enum` table and its value is an integer literal, return the corresponding IntegerConst.

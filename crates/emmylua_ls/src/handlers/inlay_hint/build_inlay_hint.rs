@@ -1,11 +1,14 @@
 use emmylua_code_analysis::{
-    AsyncState, LuaType, SemanticDatabase, SemanticId, SemanticModel, TypeDefKind,
+    AsyncState, EmmyrcInlayHint, LuaType, SemanticDatabase, SemanticId, SemanticModel, TypeDefKind,
 };
 use emmylua_parser::{
-    LuaAst, LuaAstNode, LuaAstToken, LuaCallExpr, LuaCommentOwner, LuaDocTag, LuaExpr, LuaFuncStat,
-    LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalName, LuaTableField, LuaVarExpr,
+    LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaCommentOwner,
+    LuaDoStat, LuaDocTag, LuaExpr, LuaForRangeStat, LuaForStat, LuaFuncStat, LuaIfStat,
+    LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaLocalFuncStat, LuaLocalName, LuaLocalStat,
+    LuaSyntaxNode, LuaTableField, LuaTokenKind, LuaVarExpr, LuaWhileStat,
 };
 use lsp_types::{InlayHint, InlayHintKind, InlayHintLabel, InlayHintLabelPart, Location, Range};
+use rowan::TextRange;
 
 use crate::context::ClientId;
 use crate::handlers::hover::render::humanize;
@@ -14,7 +17,7 @@ pub fn build_inlay_hints(
     model: &SemanticModel<'_>,
     db: &SemanticDatabase,
     client_id: ClientId,
-    enum_param_hint: bool,
+    hint_config: &EmmyrcInlayHint,
 ) -> Option<Vec<InlayHint>> {
     let mut result = Vec::new();
     let _ = client_id;
@@ -23,32 +26,347 @@ pub fn build_inlay_hints(
     for node in root.descendants::<LuaAst>() {
         match node {
             LuaAst::LuaClosureExpr(closure) => {
-                build_closure_param_hints(model, db, &document, &mut result, closure);
+                if hint_config.param_hint {
+                    build_closure_param_hints(model, db, &document, &mut result, closure.clone());
+                }
+                if hint_config.end_hint {
+                    build_closure_end_hint(
+                        &document,
+                        &mut result,
+                        &closure,
+                        hint_config.end_hint_min_lines,
+                    );
+                }
             }
             LuaAst::LuaLocalName(local_name) => {
-                build_local_name_hint(model, &document, &mut result, local_name);
+                if hint_config.local_hint {
+                    build_local_name_hint(model, &document, &mut result, local_name);
+                }
             }
             LuaAst::LuaFuncStat(func_stat) => {
-                build_func_stat_override_hint(model, &document, &mut result, &func_stat);
+                if hint_config.override_hint {
+                    build_func_stat_override_hint(model, &document, &mut result, &func_stat);
+                }
             }
             LuaAst::LuaIndexExpr(index_expr) => {
-                build_index_expr_hint(model, &document, &mut result, &index_expr);
+                if hint_config.index_hint {
+                    build_index_expr_hint(model, &document, &mut result, &index_expr);
+                }
             }
             LuaAst::LuaCallExpr(call_expr) => {
                 build_call_expr_await_hint(model, &document, &mut result, &call_expr);
-                build_call_expr_param_hint(
-                    model,
+                if hint_config.param_hint || hint_config.enum_param_hint {
+                    build_call_expr_param_hint(
+                        model,
+                        &document,
+                        &mut result,
+                        call_expr.clone(),
+                        hint_config.param_hint,
+                        hint_config.enum_param_hint,
+                    );
+                }
+                if hint_config.meta_call_hint {
+                    build_meta_call_hint(model, &document, &mut result, &call_expr);
+                }
+            }
+            LuaAst::LuaIfStat(if_stat) if hint_config.end_hint => {
+                build_if_end_hint(
                     &document,
                     &mut result,
-                    call_expr.clone(),
-                    enum_param_hint,
+                    &if_stat,
+                    hint_config.end_hint_min_lines,
                 );
-                build_meta_call_hint(model, &document, &mut result, &call_expr);
+            }
+            LuaAst::LuaForStat(for_stat) if hint_config.end_hint => {
+                build_for_end_hint(
+                    &document,
+                    &mut result,
+                    &for_stat,
+                    hint_config.end_hint_min_lines,
+                );
+            }
+            LuaAst::LuaForRangeStat(for_range_stat) if hint_config.end_hint => {
+                build_for_range_end_hint(
+                    &document,
+                    &mut result,
+                    &for_range_stat,
+                    hint_config.end_hint_min_lines,
+                );
+            }
+            LuaAst::LuaWhileStat(while_stat) if hint_config.end_hint => {
+                build_while_end_hint(
+                    &document,
+                    &mut result,
+                    &while_stat,
+                    hint_config.end_hint_min_lines,
+                );
+            }
+            LuaAst::LuaDoStat(do_stat) if hint_config.end_hint => {
+                build_do_end_hint(
+                    &document,
+                    &mut result,
+                    &do_stat,
+                    hint_config.end_hint_min_lines,
+                );
             }
             _ => {}
         }
     }
     Some(result)
+}
+
+fn push_end_hint(
+    document: &emmylua_code_analysis::LuaDocument,
+    result: &mut Vec<InlayHint>,
+    node_range: TextRange,
+    node: &LuaSyntaxNode,
+    label: String,
+    min_lines: usize,
+) {
+    let Some(end_token) = node.last_token() else {
+        return;
+    };
+    let end_kind: LuaTokenKind = end_token.kind().into();
+    if end_kind != LuaTokenKind::TkEnd {
+        return;
+    }
+    // Keep the hint only when `end` is the final token on its line.
+    if let Some(next) = end_token.next_token() {
+        let next_kind: LuaTokenKind = next.kind().into();
+        if !matches!(
+            next_kind,
+            LuaTokenKind::TkWhitespace | LuaTokenKind::TkEndOfLine
+        ) || !next.text().contains('\n')
+        {
+            return;
+        }
+    }
+    let Some(start_pos) = document.to_lsp_position(node_range.start()) else {
+        return;
+    };
+    let Some(end_pos) = document.to_lsp_position(node_range.end()) else {
+        return;
+    };
+    let lines = end_pos.line.saturating_sub(start_pos.line) as usize + 1;
+    if lines < min_lines {
+        return;
+    }
+    let Some(position) = document.to_lsp_position(end_token.text_range().end()) else {
+        return;
+    };
+    result.push(InlayHint {
+        position,
+        label: InlayHintLabel::String(label),
+        kind: None,
+        text_edits: None,
+        tooltip: None,
+        padding_left: Some(true),
+        padding_right: None,
+        data: None,
+    });
+}
+
+fn hint_snippet(text: &str) -> String {
+    let text = text.trim();
+    if text.contains('\n') {
+        return "…".to_string();
+    }
+    let max_chars = 60;
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut snippet = text.chars().take(max_chars).collect::<String>();
+        snippet.push('…');
+        snippet
+    }
+}
+
+fn expr_hint_snippet(expr: &LuaExpr) -> String {
+    hint_snippet(&expr.syntax().text().to_string())
+}
+
+fn closure_end_label(closure: &LuaClosureExpr) -> String {
+    if let Some(func_stat) = closure.get_parent::<LuaFuncStat>() {
+        if let Some(name) = func_stat.get_func_name() {
+            return format!("function {}", name.syntax().text().to_string().trim());
+        }
+    }
+    if let Some(local_func) = closure.get_parent::<LuaLocalFuncStat>() {
+        if let Some(name) = local_func
+            .get_local_name()
+            .and_then(|name| name.get_name_token())
+        {
+            return format!("local function {}", name.get_name_text());
+        }
+    }
+    if let Some(field) = closure.get_parent::<LuaTableField>() {
+        if let Some(key) = field.get_field_key() {
+            return format!("function {}", key.get_path_part());
+        }
+    }
+    if let Some(local_stat) = closure.get_parent::<LuaLocalStat>() {
+        let exprs = local_stat.get_value_exprs().collect::<Vec<_>>();
+        if let Some(index) = exprs
+            .iter()
+            .position(|expr| expr.syntax() == closure.syntax())
+        {
+            if let Some(name) = local_stat
+                .get_local_name_list()
+                .nth(index)
+                .and_then(|name| name.get_name_token())
+            {
+                return format!("local function {}", name.get_name_text());
+            }
+        }
+    }
+    if let Some(assign_stat) = closure.get_parent::<LuaAssignStat>() {
+        let (vars, exprs) = assign_stat.get_var_and_expr_list();
+        if let Some(index) = exprs
+            .iter()
+            .position(|expr| expr.syntax() == closure.syntax())
+        {
+            if let Some(name) = vars.get(index).map(|var| var.syntax().text().to_string()) {
+                let name = name.trim();
+                if !name.is_empty() {
+                    return format!("function {name}");
+                }
+            }
+        }
+    }
+    "function".to_string()
+}
+
+fn build_closure_end_hint(
+    document: &emmylua_code_analysis::LuaDocument,
+    result: &mut Vec<InlayHint>,
+    closure: &LuaClosureExpr,
+    min_lines: usize,
+) {
+    push_end_hint(
+        document,
+        result,
+        closure.get_range(),
+        closure.syntax(),
+        closure_end_label(closure),
+        min_lines,
+    );
+}
+
+fn build_if_end_hint(
+    document: &emmylua_code_analysis::LuaDocument,
+    result: &mut Vec<InlayHint>,
+    if_stat: &LuaIfStat,
+    min_lines: usize,
+) {
+    let label = match if_stat.get_condition_expr() {
+        Some(condition) => format!("if {}", expr_hint_snippet(&condition)),
+        None => "if".to_string(),
+    };
+    push_end_hint(
+        document,
+        result,
+        if_stat.get_range(),
+        if_stat.syntax(),
+        label,
+        min_lines,
+    );
+}
+
+fn build_for_end_hint(
+    document: &emmylua_code_analysis::LuaDocument,
+    result: &mut Vec<InlayHint>,
+    for_stat: &LuaForStat,
+    min_lines: usize,
+) {
+    let name = for_stat
+        .get_var_name()
+        .map(|name| name.get_name_text().to_string())
+        .unwrap_or_default();
+    let iter_exprs = for_stat
+        .get_iter_expr()
+        .map(|expr| expr_hint_snippet(&expr))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let label = if iter_exprs.is_empty() {
+        format!("for {name}")
+    } else {
+        format!("for {name} = {iter_exprs}")
+    };
+    push_end_hint(
+        document,
+        result,
+        for_stat.get_range(),
+        for_stat.syntax(),
+        label,
+        min_lines,
+    );
+}
+
+fn build_for_range_end_hint(
+    document: &emmylua_code_analysis::LuaDocument,
+    result: &mut Vec<InlayHint>,
+    for_range_stat: &LuaForRangeStat,
+    min_lines: usize,
+) {
+    let names = for_range_stat
+        .get_var_name_list()
+        .map(|name| name.get_name_text().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let iter_exprs = for_range_stat
+        .get_expr_list()
+        .map(|expr| expr_hint_snippet(&expr))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let label = if iter_exprs.is_empty() {
+        format!("for {names} in")
+    } else {
+        format!("for {names} in {iter_exprs}")
+    };
+    push_end_hint(
+        document,
+        result,
+        for_range_stat.get_range(),
+        for_range_stat.syntax(),
+        label,
+        min_lines,
+    );
+}
+
+fn build_while_end_hint(
+    document: &emmylua_code_analysis::LuaDocument,
+    result: &mut Vec<InlayHint>,
+    while_stat: &LuaWhileStat,
+    min_lines: usize,
+) {
+    let label = match while_stat.get_condition_expr() {
+        Some(condition) => format!("while {}", expr_hint_snippet(&condition)),
+        None => "while".to_string(),
+    };
+    push_end_hint(
+        document,
+        result,
+        while_stat.get_range(),
+        while_stat.syntax(),
+        label,
+        min_lines,
+    );
+}
+
+fn build_do_end_hint(
+    document: &emmylua_code_analysis::LuaDocument,
+    result: &mut Vec<InlayHint>,
+    do_stat: &LuaDoStat,
+    min_lines: usize,
+) {
+    push_end_hint(
+        document,
+        result,
+        do_stat.get_range(),
+        do_stat.syntax(),
+        "do".to_string(),
+        min_lines,
+    );
 }
 
 /// Closure parameter hint: `---@param` annotated type → `: T` after the parameter name.
@@ -57,7 +375,7 @@ fn build_closure_param_hints(
     db: &SemanticDatabase,
     document: &emmylua_code_analysis::LuaDocument,
     result: &mut Vec<InlayHint>,
-    closure: emmylua_parser::LuaClosureExpr,
+    closure: LuaClosureExpr,
 ) -> Option<()> {
     // When overriding a parent method, do not repeat the parameter type hint (the override hint already conveys inheritance).
     if is_override_func_stat(model, &closure) {
@@ -115,10 +433,7 @@ fn build_closure_param_hints(
 }
 
 /// Whether the closure belongs to `function X:method(...)` / `function X.method(...)` and overrides a parent member.
-fn is_override_func_stat(
-    model: &SemanticModel<'_>,
-    closure: &emmylua_parser::LuaClosureExpr,
-) -> bool {
+fn is_override_func_stat(model: &SemanticModel<'_>, closure: &LuaClosureExpr) -> bool {
     let Some(func_stat) = closure.get_parent::<LuaFuncStat>() else {
         return false;
     };
@@ -428,6 +743,7 @@ fn build_call_expr_param_hint(
     document: &emmylua_code_analysis::LuaDocument,
     result: &mut Vec<InlayHint>,
     call_expr: LuaCallExpr,
+    param_name_hint: bool,
     enum_param_hint: bool,
 ) -> Option<()> {
     let prefix = call_expr.get_prefix_expr()?;
@@ -498,48 +814,48 @@ fn build_call_expr_param_hint(
         let Some((name, param_ty)) = param else {
             break;
         };
-        if name.is_empty() {
+        if param_name_hint && name.is_empty() {
             continue;
         }
         // Omit the parameter label when the argument name matches the parameter name (`test(a)` with argument `a`).
-        if name != "..."
+        if param_name_hint
+            && name != "..."
             && let LuaExpr::NameExpr(arg_name) = arg
             && arg_name.get_name_text().as_deref() == Some(name.as_str())
         {
             continue;
         }
-        let Some(pos) = document.to_lsp_position(arg.get_position()) else {
-            continue;
-        };
-        let location = if is_class_call {
-            None
-        } else {
-            document.get_uri().map(|uri| Location {
-                uri,
-                range: Range::new(pos, pos),
-            })
-        };
-        // Extra arguments for variadic `...` are shown as `var0:` / `var1:`.
-        let label_text = if name == "..." {
-            let var_index = param_index.saturating_sub(params.len().saturating_sub(1));
-            format!("var{}:", var_index)
-        } else {
-            format!("{}:", name)
-        };
-        result.push(InlayHint {
-            position: pos,
-            label: InlayHintLabel::LabelParts(vec![InlayHintLabelPart {
-                value: label_text,
-                location,
-                ..Default::default()
-            }]),
-            kind: Some(InlayHintKind::PARAMETER),
-            text_edits: None,
-            tooltip: None,
-            padding_left: Some(false),
-            padding_right: Some(true),
-            data: None,
-        });
+        if param_name_hint && let Some(pos) = document.to_lsp_position(arg.get_position()) {
+            let location = if is_class_call {
+                None
+            } else {
+                document.get_uri().map(|uri| Location {
+                    uri,
+                    range: Range::new(pos, pos),
+                })
+            };
+            // Extra arguments for variadic `...` are shown as `var0:` / `var1:`.
+            let label_text = if name == "..." {
+                let var_index = param_index.saturating_sub(params.len().saturating_sub(1));
+                format!("var{}:", var_index)
+            } else {
+                format!("{}:", name)
+            };
+            result.push(InlayHint {
+                position: pos,
+                label: InlayHintLabel::LabelParts(vec![InlayHintLabelPart {
+                    value: label_text,
+                    location,
+                    ..Default::default()
+                }]),
+                kind: Some(InlayHintKind::PARAMETER),
+                text_edits: None,
+                tooltip: None,
+                padding_left: Some(false),
+                padding_right: Some(true),
+                data: None,
+            });
+        }
 
         // Enum argument: hint a valid enum value after the literal (`test(1)` → `Status.Done`).
         if enum_param_hint

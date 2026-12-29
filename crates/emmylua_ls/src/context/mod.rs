@@ -105,6 +105,8 @@ impl ServerContext {
         let client = self.inner.client.clone();
         let cancellations = self.inner.cancellations.clone();
         let snapshot = self.snapshot();
+        let request_snapshot = snapshot.clone();
+        let request_token = cancel_token.clone();
 
         tokio::spawn(async move {
             // Catch panics so every request still gets a response.
@@ -113,7 +115,14 @@ impl ServerContext {
                 if test_hooks::take_request_panic(&req_id) {
                     panic!("injected request handler panic");
                 }
-                exec(cancel_token.clone()).await
+                if !request_snapshot.flush_updates(&request_token).await {
+                    return if request_token.is_cancelled() {
+                        RequestOutcome::Cancelled(CancelSource::Client)
+                    } else {
+                        RequestOutcome::Missing
+                    };
+                }
+                exec(request_token).await
             })
             .await;
 
@@ -201,6 +210,75 @@ pub(crate) mod test_hooks {
     static REQUEST_PANIC: Mutex<Option<RequestId>> = Mutex::new(None);
     static UPDATE_PANIC: Mutex<Option<Uri>> = Mutex::new(None);
     static REBUILD_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+    static DIAGNOSTIC_GATE: Mutex<Option<DiagnosticGate>> = Mutex::new(None);
+
+    struct DiagnosticGate {
+        uri: Uri,
+        version: Option<i32>,
+        reached: Option<tokio::sync::oneshot::Sender<()>>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    pub(crate) struct DiagnosticGateHandle {
+        reached: tokio::sync::oneshot::Receiver<()>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    impl DiagnosticGateHandle {
+        pub(crate) async fn wait_reached(&mut self) {
+            let _ = (&mut self.reached).await;
+        }
+
+        pub(crate) fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    impl Drop for DiagnosticGateHandle {
+        fn drop(&mut self) {
+            self.release.notify_one();
+        }
+    }
+
+    /// Hold a diagnostic task after its analysis finished and before it publishes.
+    pub(crate) fn arm_diagnostic_gate(uri: &Uri, version: Option<i32>) -> DiagnosticGateHandle {
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        *DIAGNOSTIC_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(DiagnosticGate {
+            uri: uri.clone(),
+            version,
+            reached: Some(reached),
+            release: release.clone(),
+        });
+        DiagnosticGateHandle {
+            reached: reached_rx,
+            release,
+        }
+    }
+
+    pub(crate) async fn maybe_wait_diagnostic(uri: &Uri, version: Option<i32>) {
+        let gate = {
+            let mut slot = DIAGNOSTIC_GATE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|gate| gate.uri == *uri && gate.version == version)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut gate) = gate {
+            if let Some(reached) = gate.reached.take() {
+                let _ = reached.send(());
+            }
+            gate.release.notified().await;
+        }
+    }
 
     pub(crate) fn arm_request_panic(id: &RequestId) {
         *REQUEST_PANIC
