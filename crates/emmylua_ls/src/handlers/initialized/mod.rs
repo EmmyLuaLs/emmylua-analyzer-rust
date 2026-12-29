@@ -126,25 +126,8 @@ pub async fn init_analysis(
         Some(String::from("Collecting files")),
     );
 
-    // Filesystem walking + reading is synchronous and can take seconds on a
-    // large workspace; keep it off the async worker so other LSP messages
-    // continue to be served while the scan runs.
-    let files = {
-        let scan_folders = workspace_folders.clone();
-        let scan_emmyrc = emmyrc.clone();
-        match tokio::task::spawn_blocking(move || {
-            collect_workspace_files(&scan_folders, &scan_emmyrc, None, None)
-        })
-        .await
-        {
-            Ok(files) => files,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => {
-                log::error!("workspace scan task failed: {error}");
-                Vec::new()
-            }
-        }
-    };
+    // Initialization runs in its own task; collect workspace files synchronously.
+    let files = collect_workspace_files(&workspace_folders, &emmyrc, None, None);
     let files: Vec<(PathBuf, Option<String>)> =
         files.into_iter().map(|file| file.into_tuple()).collect();
     let file_count = files.len();

@@ -5,6 +5,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+use crate::context;
 use emmylua_code_analysis::FileId;
 use log::{debug, info};
 use lsp_types::{Diagnostic, PublishDiagnosticsParams, Uri};
@@ -89,7 +91,7 @@ impl DiagnosticService {
                     .await;
                     #[cfg(test)]
                     if let Some((uri, _)) = &result {
-                        crate::context::test_hooks::maybe_wait_diagnostic(uri, version).await;
+                        context::test_hooks::maybe_wait_diagnostic(uri, version).await;
                     }
                     let mut tasks = diagnostic_tasks.lock().await;
                     let is_current = tasks
@@ -317,89 +319,41 @@ async fn run_workspace_batch(
             .await;
     }
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<(Uri, Vec<Diagnostic>)>>(100);
     let mut result = Vec::new();
-
-    let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
-        file_ids,
-    )));
-    let worker_count = AnalysisState::analysis_parallelism().max(1);
-    for _ in 0..worker_count {
-        let analysis = analysis.clone();
-        let token = cancel_token.clone();
-        let client = client.clone();
-        let tx = tx.clone();
-        let queue = queue.clone();
-        tokio::spawn(async move {
-            loop {
-                let file_id = {
-                    let mut queue = queue
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    queue.pop_front()
-                };
-                let Some(file_id) = file_id else {
-                    break;
-                };
-                if token.is_cancelled() {
-                    break;
-                }
-                let file_token = token.clone();
-                let result = analysis
-                    .run_blocking(move |analysis| {
-                        let diagnostics = analysis.diagnose_file(file_id, file_token)?;
-                        let uri = analysis.get_uri(file_id)?;
-                        Some((uri, diagnostics))
-                    })
-                    .await;
-                let Some((uri, diagnostics)) = result else {
-                    let _ = tx.send(None).await;
-                    continue;
-                };
-                if publish {
-                    client.publish_diagnostics(PublishDiagnosticsParams {
-                        uri: uri.clone(),
-                        diagnostics: diagnostics.clone(),
-                        version: None,
-                    });
-                }
-                let _ = tx.send(Some((uri, diagnostics))).await;
-            }
-        });
-    }
-    drop(tx);
-
     let mut count = 0;
-    if valid_file_count != 0 {
-        if progress {
-            let mut last_percentage = 0;
-            while let Some(item) = rx.recv().await {
-                if cancel_token.is_cancelled() {
-                    break;
-                }
-                if let Some((uri, diagnostics)) = item {
-                    result.push((uri, diagnostics));
-                }
-                count += 1;
-                let percentage_done = ((count as f32 / valid_file_count as f32) * 100.0) as u32;
-                if last_percentage != percentage_done {
-                    last_percentage = percentage_done;
-                    status_bar.update_progress_task(
-                        ProgressTask::DiagnoseWorkspace,
-                        Some(percentage_done),
-                        Some(format!("diagnostic {}%", percentage_done)),
-                    );
-                }
-                if count == valid_file_count {
-                    break;
-                }
+    let mut last_percentage = 0;
+    for file_id in file_ids {
+        if cancel_token.is_cancelled() {
+            break;
+        }
+        let file_token = cancel_token.clone();
+        let item = analysis
+            .run_blocking(move |analysis| {
+                let diagnostics = analysis.diagnose_file(file_id, file_token)?;
+                let uri = analysis.get_uri(file_id)?;
+                Some((uri, diagnostics))
+            })
+            .await;
+        if let Some((uri, diagnostics)) = item {
+            if publish {
+                client.publish_diagnostics(PublishDiagnosticsParams {
+                    uri: uri.clone(),
+                    diagnostics: diagnostics.clone(),
+                    version: None,
+                });
             }
-        } else {
-            while rx.recv().await.is_some() {
-                count += 1;
-                if count == valid_file_count {
-                    break;
-                }
+            result.push((uri, diagnostics));
+        }
+        count += 1;
+        if progress {
+            let percentage_done = ((count as f32 / valid_file_count as f32) * 100.0) as u32;
+            if last_percentage != percentage_done {
+                last_percentage = percentage_done;
+                status_bar.update_progress_task(
+                    ProgressTask::DiagnoseWorkspace,
+                    Some(percentage_done),
+                    Some(format!("diagnostic {}%", percentage_done)),
+                );
             }
         }
     }

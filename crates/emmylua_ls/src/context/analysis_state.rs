@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, Semaphore, watch};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, watch};
 
 use emmylua_code_analysis::EmmyLuaAnalysis;
 
@@ -14,7 +14,6 @@ use crate::context::RequestOutcome;
 
 pub struct AnalysisState {
     inner: Arc<RwLock<EmmyLuaAnalysis>>,
-    blocking_permits: Arc<Semaphore>,
     gate: Arc<tokio::sync::RwLock<()>>,
     /// Set after a caught panic and cleared only once a rebuilt analysis has
     /// been installed. New readers/updaters wait while this is set.
@@ -32,11 +31,6 @@ impl AnalysisState {
             poisoned: Arc::new(AtomicBool::new(false)),
             healthy,
             _healthy_keepalive: healthy_keepalive,
-            blocking_permits: Arc::new(Semaphore::new(
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4),
-            )),
         }
     }
 
@@ -124,44 +118,19 @@ impl AnalysisState {
         self.mark_healthy();
     }
 
-    /// Logical parallelism used by the analysis blocking pool.
-    pub fn analysis_parallelism() -> usize {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-    }
-
     pub async fn run_blocking<R, F>(&self, f: F) -> Option<R>
     where
-        R: Send + 'static,
-        F: FnOnce(&EmmyLuaAnalysis) -> Option<R> + Send + 'static,
+        F: FnOnce(&EmmyLuaAnalysis) -> Option<R>,
     {
-        let _permit = self.blocking_permits.clone().acquire_owned().await.ok()?;
-        let inner = self.inner.clone();
         let gate = self.acquire_read_gate().await?;
-        let result = tokio::task::spawn_blocking(move || {
-            let analysis = inner
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            drop(gate);
-            f(&analysis)
-        })
-        .await;
-        match result {
-            Ok(value) => value,
-            Err(err) => {
-                if err.is_panic() {
-                    std::panic::resume_unwind(err.into_panic());
-                }
-                None
-            }
-        }
+        let analysis = self.read();
+        drop(gate);
+        f(&analysis)
     }
 
     pub async fn query_blocking<R, F>(&self, f: F) -> RequestOutcome<R>
     where
-        R: Send + 'static,
-        F: FnOnce(&EmmyLuaAnalysis) -> Option<R> + Send + 'static,
+        F: FnOnce(&EmmyLuaAnalysis) -> Option<R>,
     {
         match self.run_blocking(f).await {
             Some(value) => RequestOutcome::Ready(value),

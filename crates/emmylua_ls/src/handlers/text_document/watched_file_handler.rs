@@ -76,35 +76,22 @@ pub async fn process_did_change_watched_files(
         }
     }
 
-    // Reading changed files is blocking I/O. Do it off the async worker and
-    // after releasing the workspace lock, so requests can still consult the
-    // workspace while disk reads are in flight.
+    // Read changed files after releasing the workspace lock.
     let watched_lua_files: Vec<(Uri, Option<String>)> = if pending_read_uris.is_empty() {
         Vec::new()
     } else {
-        match tokio::task::spawn_blocking(move || {
-            let mut files = Vec::with_capacity(pending_read_uris.len());
-            for uri in pending_read_uris {
-                let Some(path) = uri_to_file_path(&uri) else {
-                    continue;
-                };
-                if let Some(text) = read_file_with_encoding(&path, &encoding) {
-                    files.push((uri, Some(text)));
-                } else {
-                    log::warn!("failed to read watched file: {}", path.display());
-                }
-            }
-            files
-        })
-        .await
-        {
-            Ok(files) => files,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => {
-                log::error!("watched-file read task failed: {error}");
-                Vec::new()
+        let mut files = Vec::with_capacity(pending_read_uris.len());
+        for uri in pending_read_uris {
+            let Some(path) = uri_to_file_path(&uri) else {
+                continue;
+            };
+            if let Some(text) = read_file_with_encoding(&path, &encoding) {
+                files.push((uri, Some(text)));
+            } else {
+                log::warn!("failed to read watched file: {}", path.display());
             }
         }
+        files
     };
 
     // Config updates must happen after releasing the workspace lock, as they re-acquire it internally.

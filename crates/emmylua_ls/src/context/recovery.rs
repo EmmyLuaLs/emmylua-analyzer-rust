@@ -104,7 +104,7 @@ impl ServerContextSnapshot {
         };
 
         let build_origin = origin.clone();
-        let build_result = tokio::task::spawn_blocking(move || -> Option<EmmyLuaAnalysis> {
+        let build_result = (move || -> Option<EmmyLuaAnalysis> {
             if injected_rebuild_failure(&build_origin) {
                 return None;
             }
@@ -128,29 +128,19 @@ impl ServerContextSnapshot {
             }
             analysis.reload_workspace_files(files, open_files);
             Some(analysis)
-        })
-        .await;
+        })();
 
         match build_result {
-            Ok(Some(analysis)) => {
+            Some(analysis) => {
                 self.analysis().install_recovered(analysis);
                 drop(gate);
                 log::info!("panic supervisor: analysis rebuilt after panic in {origin}");
                 self.refresh_diagnostics_after_recovery().await;
                 Ok(())
             }
-            Ok(None) => {
+            None => {
                 drop(gate);
                 Err("analysis rebuild returned no state".to_string())
-            }
-            Err(error) => {
-                drop(gate);
-                let detail = if error.is_panic() {
-                    util::describe_panic(error.into_panic().as_ref())
-                } else {
-                    "analysis rebuild task was cancelled".to_string()
-                };
-                Err(format!("analysis rebuild task failed: {detail}"))
             }
         }
     }
