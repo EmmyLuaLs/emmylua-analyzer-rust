@@ -292,4 +292,174 @@ mod test {
             "{diagnostics:?}"
         );
     }
+
+    #[test]
+    fn test_branch_exclusive_assignments_are_not_duplicates() {
+        let diagnostics = check_source(
+            r#"
+                local t = {}
+                if os.getenv('X') then
+                    t.f = function() end
+                else
+                    t.f = function() end
+                end
+                return t
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateSetField),
+            0,
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_elseif_branch_assignments_are_not_duplicates() {
+        let diagnostics = check_source(
+            r#"
+                local t = {}
+                local mode = os.getenv('MODE')
+                if mode == 'a' then
+                    t.f = function() end
+                elseif mode == 'b' then
+                    t.f = function() end
+                else
+                    t.f = function() end
+                end
+                return t
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateSetField),
+            0,
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_same_branch_assignments_are_still_duplicates() {
+        let diagnostics = check_source(
+            r#"
+                local t = {}
+                if os.getenv('X') then
+                    t.f = function() end
+                    t.f = function() end
+                end
+                return t
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateSetField),
+            2,
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_self_wrapping_assignment_is_not_duplicate() {
+        let diagnostics = check_source(
+            r#"
+                local t = {}
+                t.f = function() end
+                t.f = t.f
+                return t
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateSetField),
+            0,
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_wrapping_call_assignment_is_not_duplicate() {
+        let diagnostics = check_source(
+            r#"
+                local t = {}
+
+                ---@param f fun()
+                ---@return fun()
+                local function wrap(f)
+                    return f
+                end
+
+                t.f = function() end
+                t.f = wrap(t.f)
+                return t
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateSetField),
+            0,
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_nested_wrapping_call_assignment_is_not_duplicate() {
+        let diagnostics = check_source(
+            r#"
+                local t = { backup = {} }
+
+                ---@param f fun()
+                ---@return fun()
+                local function wrap(f)
+                    return f
+                end
+
+                t.backup.info = function() end
+                t.backup.info = wrap(t.backup.info)
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateSetField),
+            0,
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_closure_reading_field_is_not_self_wrapping() {
+        let diagnostics = check_source(
+            r#"
+                local t = {}
+                t.f = function() end
+                t.f = function() return t.f end
+                return t
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateSetField),
+            2,
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_cross_file_self_wrapping_assignment_is_not_duplicate() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "1.lua",
+            r#"
+                ---@class D31.A
+                local A = {}
+
+                ---@param ... any
+                ---@return any
+                function A:execute(...)
+                end
+
+                return A
+            "#,
+        );
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::DuplicateSetField,
+            r#"
+                local A = require("1")
+
+                A.execute = A.execute
+            "#
+        ));
+    }
 }
