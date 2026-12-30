@@ -101,8 +101,10 @@ fn complete_provider(builder: &mut CompletionBuilder) -> Option<()> {
     };
     let _ = prefix_expr;
 
-    // Enums are value sets, so do not offer member-access completion (old `enum_variable_is_param` semantics).
-    if let LuaType::Ref(type_id) | LuaType::Def(type_id) = &prefix_type
+    // Enum *references* are value sets, so do not offer member-access completion
+    // (old `enum_variable_is_param` semantics). The enum definition table itself
+    // (`Def`) is a runtime table and offers its members.
+    if let LuaType::Ref(type_id) = &prefix_type
         && builder
             .semantic_model
             .type_def_of(type_id)

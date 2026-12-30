@@ -1424,4 +1424,18 @@ local value = sample.<??>second
         ));
         Ok(())
     }
+
+    #[gtest]
+    fn array_field_value_name_hover_shows_variable() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local payload = {}
+handle { "first", <??>payload }
+"#,
+            VirtualHoverResult {
+                value: "```lua\nlocal payload: table\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
 }

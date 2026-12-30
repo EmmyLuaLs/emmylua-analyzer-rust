@@ -1588,3 +1588,31 @@ value.extra = 2
         "returning a class definition table through a function produces a reference"
     );
 }
+
+#[test]
+fn enum_definition_table_members_resolve_across_files() {
+    use crate::{LuaType, VirtualWorkspace};
+
+    for (helper, definition) in [
+        ("", "---@enum Choice\nchoice = { first = 13 }\n"),
+        (
+            "---@generic T\n---@param entries T\n---@return T\nfunction makeEnum(entries) end\n",
+            "---@enum Choice\nchoice = makeEnum { first = 13 }\n",
+        ),
+        (
+            "function makeEnum(entries) end\n",
+            "---@enum Choice\nchoice = makeEnum { first = 13 }\n",
+        ),
+    ] {
+        let mut ws = VirtualWorkspace::new();
+        if !helper.is_empty() {
+            ws.def_file("helper.lua", helper);
+        }
+        ws.def_file("defs.lua", definition);
+        let ty = ws.expr_ty("choice.first");
+        assert!(
+            matches!(ty, LuaType::IntegerConst(13)),
+            "enum definition table member must resolve across files: {definition}: {ty:?}"
+        );
+    }
+}

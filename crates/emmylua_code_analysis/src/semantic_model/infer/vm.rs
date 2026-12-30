@@ -1053,28 +1053,6 @@ impl<'a> InferVm<'a> {
         Value::plain(self.table_missing_index_type(table))
     }
 
-    /// Whether an anonymous table literal already has a known member shape.
-    /// An empty `{}` with no fields/runtime members is treated as "unknown shape"; missing
-    /// keys return Unknown instead of a definite Nil so not-yet-initialized members are not
-    /// treated as missing (issue 600).
-    fn table_literal_has_members(model: &SemanticModel<'_>, ty: &LuaType) -> bool {
-        let LuaType::TableConst(table) = ty else {
-            return true;
-        };
-        let table_owner = SemanticId::member(table.file_id, table.value);
-        if !model.members_of_owner(&table_owner).is_empty() {
-            return true;
-        }
-        if let Some(decl) = model
-            .file_facts_of(table.file_id)
-            .and_then(|facts| facts.decl_by_value_range(table.value))
-            && !model.members_of_owner(&decl.id).is_empty()
-        {
-            return true;
-        }
-        false
-    }
-
     /// Find a generic param's constraint type by name in the current file's signatures
     /// (`---@generic T: Base` -> `Base`).
     fn generic_constraint_by_name(&self, name: &str) -> Option<LuaType> {
@@ -1417,18 +1395,11 @@ impl<'a> InferVm<'a> {
                 receiver: receiver_ty,
             };
         }
-        // Named table literals / declared class instances return nil for missing keys (Lua
-        // member-index semantics), not Unknown; `t.missing` / `other.extra` should not
-        // degrade to "cannot infer". For empty table literals with no known member shape,
-        // still return Unknown because whether such fields are missing cannot be decided
-        // from the type side, and nil would treat not-yet-initialized members as definitely
-        // missing (issue 600).
-        let missing_is_known = match &owner.ty {
-            LuaType::TableConst(_) => Self::table_literal_has_members(self.model, &owner.ty),
-            LuaType::Ref(_) | LuaType::Def(_) | LuaType::Object(_) => true,
-            _ => false,
-        };
-        if missing_is_known {
+        // Only named types have a closed member surface where a missing key is
+        // definitely `nil`. Table literals and structural table types are open:
+        // their fields may be added later or the inferred shape may be incomplete,
+        // so a missing key is `Unknown`, not the worst-case `nil`.
+        if self.model.has_closed_member_surface(&owner.ty) {
             return Value::plain(LuaType::Nil);
         }
         Value::plain(LuaType::Unknown)

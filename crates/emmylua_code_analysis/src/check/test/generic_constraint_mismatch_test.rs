@@ -976,9 +976,9 @@ mod test {
     }
 
     #[test]
-    fn test_missing_member_on_non_named_type_still_reports_constraint_mismatch() {
+    fn test_missing_member_on_table_literal_is_unknown_not_constraint_mismatch() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
-        assert!(!ws.has_no_diagnostic(
+        assert!(ws.has_no_diagnostic(
             DiagnosticCode::GenericConstraintMismatch,
             r#"
             local t = { a = 1 }

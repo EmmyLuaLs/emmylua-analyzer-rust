@@ -779,16 +779,10 @@ impl<'db> SemanticModel<'db> {
             if self.member_type(component, &key).is_some() {
                 return false;
             }
-            // Module exports carry both the runtime table and a name identity
-            // (`TableConst | Ref(name)`). An unresolved name placeholder has no
-            // member surface of its own; it must not make a real table member
-            // look missing from the union.
-            if let LuaType::Ref(id) | LuaType::Def(id) = component
-                && self.type_def_of(id).is_none()
-            {
-                return false;
-            }
-            true
+            // Only closed named types have a definite missing member (`nil`).
+            // Table literals / structural table types are open and infer `Unknown`;
+            // an unresolved name placeholder also has no member surface.
+            self.has_closed_member_surface(component)
         })
     }
     /// Resolves member references in index expressions (single member resolution entry point):

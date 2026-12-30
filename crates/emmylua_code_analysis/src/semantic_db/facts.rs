@@ -3004,6 +3004,12 @@ fn member_key_range(index_expr: &LuaIndexExpr) -> TextRange {
 
 /// Table-field key token range, falling back to the whole field range.
 fn field_key_range(field: &LuaTableField) -> TextRange {
+    // Array-style value fields (`{ "a", value }`) have no source key token. Give
+    // them an empty identity at the value start instead of the whole field range,
+    // so tokens inside the value expression do not resolve as the field's key.
+    if field.is_value_field() {
+        return TextRange::empty(field.get_range().start());
+    }
     field
         .get_field_key()
         .and_then(|key| key.get_range())

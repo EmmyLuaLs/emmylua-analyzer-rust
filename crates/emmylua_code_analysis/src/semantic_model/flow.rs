@@ -6282,8 +6282,18 @@ fn filter_type_by_member_truthiness(
                 continue;
             }
         }
-        // Missing member is equivalent to nil: `obj.missing` is false.
-        let member_ty = model.member_type(&component, key).unwrap_or(LuaType::Nil);
+        let member_ty = match model.member_type(&component, key) {
+            Some(member_ty) => member_ty,
+            None if !model.has_closed_member_surface(&component) => {
+                // Open table types may gain the field at runtime; their truthiness
+                // is unknown, so keep the component on both narrowing branches.
+                kept.push(component);
+                continue;
+            }
+            // Missing member on a closed named type is equivalent to nil:
+            // `obj.missing` is false.
+            None => LuaType::Nil,
+        };
         let truthy = type_is_truthy(&member_ty);
         if truthy == keep_matching {
             kept.push(component);

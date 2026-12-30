@@ -70,6 +70,33 @@ impl<'db> SemanticModel<'db> {
         LuaType::Def(def.type_decl_id())
     }
 
+    /// Whether the type has a closed member surface (`---@type` / `@class` /
+    /// `@enum`, including aliases that resolve to them). A missing key on a
+    /// closed named type is definitely `nil`. Table literals, structural table
+    /// types and aliases that resolve to tables stay open and infer `Unknown`.
+    pub(crate) fn has_closed_member_surface(&self, ty: &LuaType) -> bool {
+        let expanded = match ty {
+            LuaType::Ref(_) | LuaType::Def(_) => {
+                let Some(expanded) = type_eval::expand_alias_head(self, ty) else {
+                    return false;
+                };
+                expanded
+            }
+            LuaType::Generic(_) => ty.clone(),
+            _ => return false,
+        };
+        match &expanded {
+            LuaType::Ref(id) | LuaType::Def(id) => self
+                .type_def_of(id)
+                .is_some_and(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum)),
+            LuaType::Generic(generic) => self
+                .type_def_of(generic.get_base_type_id_ref())
+                .is_some_and(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum)),
+            LuaType::Instance(instance) => self.has_closed_member_surface(instance.get_base()),
+            _ => false,
+        }
+    }
+
     /// All definition locations of a named type (used by duplicate-type checks).
     pub fn type_def_locations(&self, name: &str) -> Vec<TypeDef> {
         self.analysis()

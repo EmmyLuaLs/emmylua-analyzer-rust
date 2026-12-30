@@ -4973,4 +4973,22 @@ _ = a[2]
         let ty = ws.expr_ty("B");
         assert_eq!(ws.humanize_type(ty), "string");
     }
+
+    #[test]
+    fn test_table_literal_union_missing_member_keeps_components_on_truthy_guard() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@param flag boolean
+            local function pick(flag)
+                local value = flag and { a = 1 } or { b = 2 }
+                both = value
+                if value.a then
+                    kept = value
+                end
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("kept"), ws.expr_ty("both"));
+    }
 }

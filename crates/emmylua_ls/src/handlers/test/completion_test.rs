@@ -3775,4 +3775,33 @@ function g_config.get() end
         }
         Ok(())
     }
+
+    #[gtest]
+    fn cross_file_enum_definition_members_complete() -> Result<()> {
+        for (helper, definition) in [
+            ("", "---@enum Choice\nchoice = { first = 13 }\n"),
+            (
+                "---@generic T\n---@param entries T\n---@return T\nfunction makeEnum(entries) end\n",
+                "---@enum Choice\nchoice = makeEnum { first = 13 }\n",
+            ),
+            (
+                "function makeEnum(entries) end\n",
+                "---@enum Choice\nchoice = makeEnum { first = 13 }\n",
+            ),
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            if !helper.is_empty() {
+                ws.def_file("helper.lua", helper);
+            }
+            ws.def_file("defs.lua", definition);
+            let items =
+                get_completion_items(&mut ws, "choice.<??>", CompletionTriggerKind::INVOKED)?;
+            let item = items
+                .iter()
+                .find(|item| item.label == "first")
+                .unwrap_or_else(|| panic!("{definition}: {items:?}"));
+            assert_eq!(item.kind, Some(CompletionItemKind::CONSTANT));
+        }
+        Ok(())
+    }
 }

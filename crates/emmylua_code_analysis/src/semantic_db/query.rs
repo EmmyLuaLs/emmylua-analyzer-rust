@@ -1773,35 +1773,37 @@ fn push_type_associated_owner_ids(
         }
         for &(file_id, ref bare_name) in locations {
             if let Some(decl_id) = index.runtime_value_in(file_id, bare_name) {
+                let decl_info = match &decl_id {
+                    SemanticId::Decl(key) => db
+                        .file_facts_of(key.file_id)
+                        .and_then(|facts| facts.decl_by_id(&decl_id)),
+                    _ => None,
+                };
                 // `---@type Foo` + `Foo = {}` is a *reference* to Foo, not Foo's
                 // definition table; it must not contribute its runtime members
                 // to the class surface.
-                let is_reference = match &decl_id {
-                    SemanticId::Decl(key) => db
-                        .file_facts_of(key.file_id)
-                        .and_then(|facts| facts.decl_by_id(&decl_id))
-                        .is_some_and(|decl| decl.doc_type_syntax.is_some()),
-                    _ => false,
-                };
+                let is_reference = decl_info.is_some_and(|decl| decl.doc_type_syntax.is_some());
                 if !is_reference {
                     if let Some(decl_owner) = canonical_owner_id(db, &decl_id) {
                         push_unique_owner_id(out, decl_owner);
                     }
-                    // Main-workspace `---@meta` API files use a global runtime table
-                    // as the type surface, while its methods are declared under
-                    // `Name("...")`. Include that owner so `@class` + dotted methods
-                    // resolve.
-                    if let SemanticId::Decl(key) = &decl_id
-                        && let Some(decl_facts) = db.file_facts_of(key.file_id)
-                        && let Some(decl) = decl_facts.decl_by_id(&decl_id)
-                        && matches!(decl.kind, DeclKind::Global)
-                        && decl_facts.is_meta
-                        && file_workspace_id(db, key.file_id).is_some_and(|ws| ws.is_main())
-                    {
-                        push_unique_owner_id(
-                            out,
-                            OwnerId::Concrete(SemanticId::name(decl.name.clone())),
-                        );
+                    if let Some(decl) = decl_info {
+                        push_definition_table_fields_owner(db, decl, out);
+                        // Main-workspace `---@meta` API files use a global runtime table
+                        // as the type surface, while its methods are declared under
+                        // `Name("...")`. Include that owner so `@class` + dotted methods
+                        // resolve.
+                        if matches!(decl.kind, DeclKind::Global)
+                            && db
+                                .file_facts_of(decl.file_id)
+                                .is_some_and(|facts| facts.is_meta)
+                            && file_workspace_id(db, decl.file_id).is_some_and(|ws| ws.is_main())
+                        {
+                            push_unique_owner_id(
+                                out,
+                                OwnerId::Concrete(SemanticId::name(decl.name.clone())),
+                            );
+                        }
                     }
                 }
             }
@@ -1817,11 +1819,59 @@ fn push_type_associated_owner_ids(
                         if let Some(decl_owner) = canonical_owner_id(db, &decl.id) {
                             push_unique_owner_id(out, decl_owner);
                         }
+                        push_definition_table_fields_owner(db, decl, out);
                     }
                 }
             }
         }
         break;
+    }
+}
+
+/// A `---@class` / `---@enum` definition whose runtime value is a table literal
+/// (`choice = { first = 13 }`) stores that literal's fields under a synthetic table
+/// owner. Associate it with the type so `Def`/`Ref` member lookup and completion
+/// see the definition table's own fields, including from other files.
+fn push_definition_table_fields_owner(db: &SemanticDatabase, decl: &Decl, out: &mut Vec<OwnerId>) {
+    let Some(value_syntax) = decl.value_expr_syntax else {
+        return;
+    };
+    let Some(tree) = db.syntax_tree_of(decl.file_id) else {
+        return;
+    };
+    let Some(node) = value_syntax.to_node_from_root(&tree.get_red_root()) else {
+        return;
+    };
+    let Some(expr) = LuaExpr::cast(node) else {
+        return;
+    };
+    push_definition_table_expr_owners(decl.file_id, &expr, out);
+}
+
+/// `---@enum Choice` + `choice = makeEnum { first = 13 }`: the enum constructor receives
+/// its members as a direct table-literal argument. That table's synthetic owner
+/// is the runtime surface of the enum definition as well.
+fn push_definition_table_expr_owners(file_id: FileId, expr: &LuaExpr, out: &mut Vec<OwnerId>) {
+    match expr {
+        LuaExpr::TableExpr(table) => {
+            push_unique_owner_id(out, OwnerId::Table(file_id, table.get_range()));
+        }
+        LuaExpr::CallExpr(call) => {
+            let Some(args) = call.get_args_list() else {
+                return;
+            };
+            for arg in args.get_args() {
+                if let LuaExpr::TableExpr(table) = &arg {
+                    push_unique_owner_id(out, OwnerId::Table(file_id, table.get_range()));
+                }
+            }
+        }
+        LuaExpr::ParenExpr(paren) => {
+            if let Some(inner) = paren.get_expr() {
+                push_definition_table_expr_owners(file_id, &inner, out);
+            }
+        }
+        _ => {}
     }
 }
 
