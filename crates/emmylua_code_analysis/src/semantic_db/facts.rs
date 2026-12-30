@@ -2431,6 +2431,25 @@ impl FactsBuilder {
                         path.keys.extend(keys);
                         return Some((path, root_syntax));
                     }
+                    // Dot-defined table functions often use `self` as the owning table
+                    // as well. They have no implicit `self` declaration, so resolve
+                    // `self` to the member owner that the VM already uses for them.
+                    if decl.is_none()
+                        && name == "self"
+                        && let Some(closure) = name_expr.ancestors::<LuaClosureExpr>().next()
+                        && let Some(member) = self
+                            .members
+                            .iter()
+                            .find(|member| member.value_syntax == Some(closure.get_syntax_id()))
+                    {
+                        return Some((
+                            AccessPath {
+                                root: member.owner.clone(),
+                                keys,
+                            },
+                            name_expr.get_syntax_id(),
+                        ));
+                    }
                     let root = decl
                         .map(|decl| decl.id.clone())
                         .unwrap_or_else(|| SemanticId::name(SmolStr::new(name)));

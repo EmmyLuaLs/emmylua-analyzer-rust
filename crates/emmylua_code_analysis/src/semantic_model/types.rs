@@ -63,6 +63,13 @@ impl<'db> SemanticModel<'db> {
         LuaType::Ref(def.type_decl_id())
     }
 
+    /// A class/enum definition table is the runtime value that *defines* the type,
+    /// not a reference to an instance. This distinction allows fields to be added
+    /// to the definition table (including from other files) while references stay closed.
+    pub fn type_def_def(&self, def: &TypeDef) -> LuaType {
+        LuaType::Def(def.type_decl_id())
+    }
+
     /// All definition locations of a named type (used by duplicate-type checks).
     pub fn type_def_locations(&self, name: &str) -> Vec<TypeDef> {
         self.analysis()
@@ -260,7 +267,7 @@ impl<'db> SemanticModel<'db> {
                 // from its initializer to keep the table distinct from a mask.
                 && !def.flags.enum_flags
             {
-                return Some(self.type_def_ref(def));
+                return Some(self.type_def_def(def));
             }
             // Parameter declarations: without `---@param`, try inferring closure parameter types from call sites
             // (in `f(function(msg) end)`, msg is determined by `fun(msg: string)`).
@@ -970,6 +977,15 @@ impl<'db> SemanticModel<'db> {
                 return Some(ty);
             }
         }
+        // `---@class X` / `---@enum X` directly attached to a runtime member
+        // statement makes that member the definition table of X.
+        if let Some(member_def) = self
+            .file_facts_of(member_file)
+            .and_then(|facts| facts.member_by_id(member))
+            && let Some(def) = self.member_definition_type(member_file, member_def)
+        {
+            return Some(self.type_def_def(&def));
+        }
         // Runtime member assignments prefer VM projection: the TypeShell path does not perform higher-order generic call inference,
         // and would keep `E.foo_wrapped = wrap(function(a) ... end)` as `fun(...: T...)`.
         // Cycles/reentry are handled by `CacheEntry::InProgress` in the shared cache.
@@ -1018,6 +1034,30 @@ impl<'db> SemanticModel<'db> {
             ty
         };
         Some(ty)
+    }
+
+    /// A `---@class` / `---@enum` annotation directly attached to the statement
+    /// that defines this runtime member or table field binds the member to that
+    /// type definition.
+    fn member_definition_type(&self, member_file: FileId, member_def: &Member) -> Option<TypeDef> {
+        let facts = self.file_facts_of(member_file)?;
+        let value_syntax = member_def.value_syntax?;
+        let tree = self.syntax_tree_of(member_file)?;
+        let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+        let owner_syntax = match member_def.source {
+            MemberSource::Runtime { .. } => node
+                .ancestors()
+                .find_map(LuaAssignStat::cast)?
+                .get_syntax_id(),
+            MemberSource::TableField { .. } => node
+                .ancestors()
+                .find_map(LuaTableField::cast)?
+                .get_syntax_id(),
+            MemberSource::DocField => return None,
+        };
+        let def = facts.type_def_by_owner_syntax(owner_syntax)?;
+        (matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum) && !def.flags.enum_flags)
+            .then(|| def.clone())
     }
     /// 表构造字段的来源由 facts 记录, 无需查找表节点或声明初始化表达式.
     pub(crate) fn is_initializer_table_field(&self, member_def: &Member) -> bool {

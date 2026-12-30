@@ -78,6 +78,20 @@ mod tests {
     }
 
     #[test]
+    fn test_cast_nil_to_any_type() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def("---@class Widget");
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::CastTypeMismatch,
+            r#"
+            local value
+
+            ---@cast value Widget
+            "#,
+        ));
+    }
+
+    #[test]
     fn test_cast_same_type() {
         let mut ws = VirtualWorkspace::new();
         assert!(ws.has_no_diagnostic(

@@ -1499,3 +1499,92 @@ Kind = identity {
         "global enum fields declared in another file must be resolvable"
     );
 }
+
+#[test]
+fn required_table_field_keeps_value_type_in_call_argument() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def_file(
+        "module.lua",
+        r#"local data = {
+    first = 1,
+    second = 2,
+}
+return data
+"#,
+    );
+    assert!(
+        ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"local data = require("module")
+---@param a integer
+---@param b integer
+local function take(a, b)
+end
+take(data.first, data.second)
+"#
+        ),
+        "module table fields must keep their integer type as call arguments"
+    );
+}
+
+#[test]
+fn class_definition_table_allows_cross_file_field_definition() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def_file(
+        "defs.lua",
+        r#"---@class Sample
+sample = {}
+sample.first = 1
+"#,
+    );
+    assert!(
+        ws.has_no_diagnostic(DiagnosticCode::InjectField, "sample.second = 2\n"),
+        "a class definition table may gain fields from another file"
+    );
+}
+
+#[test]
+fn function_returned_class_reference_rejects_new_field() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    assert!(
+        !ws.has_no_diagnostic(
+            DiagnosticCode::InjectField,
+            r#"---@class Sample
+---@return Sample
+local function make()
+end
+local value = make()
+value.extra = 1
+"#
+        ),
+        "a function-returned class reference must not gain new fields"
+    );
+}
+
+#[test]
+fn inferred_function_return_of_class_table_is_a_reference() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    assert!(
+        !ws.has_no_diagnostic(
+            DiagnosticCode::InjectField,
+            r#"---@class Sample
+local sample = {}
+sample.first = 1
+local function make()
+    return sample
+end
+local value = make()
+value.extra = 2
+"#
+        ),
+        "returning a class definition table through a function produces a reference"
+    );
+}

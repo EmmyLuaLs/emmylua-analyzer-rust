@@ -1288,4 +1288,140 @@ local value = x.<??>bbb
         ));
         Ok(())
     }
+
+    #[gtest]
+    fn dot_function_self_fields_join_owner_table_hover() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let self_hover = r#"local holder = {}
+function holder.first()
+    self.item = {
+        value = 123,
+    }
+end
+function holder.second()
+    local result = <??>self.item[1]
+end
+"#;
+        check!(
+            ws.check_hover(
+                self_hover,
+                VirtualHoverResult {
+                    value: concat!(
+                        "```lua\n{\n",
+                        "    first: function,\n",
+                        "    item: { value: 123 },\n",
+                        "    second: function,\n",
+                        "}\n```"
+                    )
+                    .to_string(),
+                },
+            )
+        );
+        let item_hover = r#"local holder = {}
+function holder.first()
+    self.item = {
+        value = 123,
+    }
+end
+function holder.second()
+    local result = self.<??>item[1]
+end
+"#;
+        check!(ws.check_hover(
+            item_hover,
+            VirtualHoverResult {
+                value: "```lua\n(field) item: {\n    value: 123,\n}\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn class_definition_on_call_initialized_field_attaches_type() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local registry = {}
+---@class registry.Entry
+---@field name string
+---@field count integer
+registry.Entry = buildEntry()
+local <??>entry = registry.Entry
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) Entry: registry.Entry\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn optional_table_hover_is_vertical() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(
+            ws.check_hover(
+                r#"local function pick(flag)
+    if flag then
+        return {
+            first = 1,
+            second = 2,
+        }
+    end
+    return nil
+end
+local <??>value = pick(true)
+"#,
+                VirtualHoverResult {
+                    value: concat!(
+                        "```lua\nlocal value: {\n",
+                        "    first: 1,\n",
+                        "    second: 2,\n",
+                        "}?\n```"
+                    )
+                    .to_string(),
+                },
+            )
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn class_definition_table_cross_file_field_hover() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "defs.lua",
+            r#"---@class Sample
+sample = {}
+sample.first = 1
+"#,
+        );
+        check!(ws.check_hover(
+            r#"local value = sample.<??>first
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) first: integer = 1\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn class_definition_table_cross_file_new_field_hover() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "defs.lua",
+            r#"---@class Sample
+sample = {}
+sample.first = 1
+"#,
+        );
+        check!(ws.check_hover(
+            r#"sample.second = 2
+local value = sample.<??>second
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) second: integer = 2\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
 }

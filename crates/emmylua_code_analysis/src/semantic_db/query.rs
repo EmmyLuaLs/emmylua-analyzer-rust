@@ -1773,24 +1773,36 @@ fn push_type_associated_owner_ids(
         }
         for &(file_id, ref bare_name) in locations {
             if let Some(decl_id) = index.runtime_value_in(file_id, bare_name) {
-                if let Some(decl_owner) = canonical_owner_id(db, &decl_id) {
-                    push_unique_owner_id(out, decl_owner);
-                }
-                // Main-workspace `---@meta` API files use a global runtime table
-                // (`_KLuaPlayer = {}`) as the type surface, while its methods are
-                // declared under `Name("_KLuaPlayer")`. Include that owner so
-                // `@class _KLuaPlayer` + `function _KLuaPlayer.Msg` resolves.
-                if let SemanticId::Decl(key) = &decl_id
-                    && let Some(decl_facts) = db.file_facts_of(key.file_id)
-                    && let Some(decl) = decl_facts.decl_by_id(&decl_id)
-                    && matches!(decl.kind, DeclKind::Global)
-                    && decl_facts.is_meta
-                    && file_workspace_id(db, key.file_id).is_some_and(|ws| ws.is_main())
-                {
-                    push_unique_owner_id(
-                        out,
-                        OwnerId::Concrete(SemanticId::name(decl.name.clone())),
-                    );
+                // `---@type Foo` + `Foo = {}` is a *reference* to Foo, not Foo's
+                // definition table; it must not contribute its runtime members
+                // to the class surface.
+                let is_reference = match &decl_id {
+                    SemanticId::Decl(key) => db
+                        .file_facts_of(key.file_id)
+                        .and_then(|facts| facts.decl_by_id(&decl_id))
+                        .is_some_and(|decl| decl.doc_type_syntax.is_some()),
+                    _ => false,
+                };
+                if !is_reference {
+                    if let Some(decl_owner) = canonical_owner_id(db, &decl_id) {
+                        push_unique_owner_id(out, decl_owner);
+                    }
+                    // Main-workspace `---@meta` API files use a global runtime table
+                    // as the type surface, while its methods are declared under
+                    // `Name("...")`. Include that owner so `@class` + dotted methods
+                    // resolve.
+                    if let SemanticId::Decl(key) = &decl_id
+                        && let Some(decl_facts) = db.file_facts_of(key.file_id)
+                        && let Some(decl) = decl_facts.decl_by_id(&decl_id)
+                        && matches!(decl.kind, DeclKind::Global)
+                        && decl_facts.is_meta
+                        && file_workspace_id(db, key.file_id).is_some_and(|ws| ws.is_main())
+                    {
+                        push_unique_owner_id(
+                            out,
+                            OwnerId::Concrete(SemanticId::name(decl.name.clone())),
+                        );
+                    }
                 }
             }
             if let Some(facts) = db.file_facts_of(file_id) {
@@ -1799,6 +1811,9 @@ fn push_type_associated_owner_ids(
                         continue;
                     };
                     for decl in facts.decls_by_owner_syntax(owner_syntax) {
+                        if decl.doc_type_syntax.is_some() {
+                            continue;
+                        }
                         if let Some(decl_owner) = canonical_owner_id(db, &decl.id) {
                             push_unique_owner_id(out, decl_owner);
                         }
@@ -1951,6 +1966,16 @@ pub(crate) fn decl_type(
         && let Some(module_file_id) = module_file_from(db, config, &module_path, file_id)
     {
         return TypeShell::ModuleRef(module_file_id);
+    }
+
+    // `---@class Foo` / `---@enum Foo` directly before a runtime declaration:
+    // the declaration names Foo's definition table rather than a reference.
+    if let Some(owner_syntax) = decl.owner_syntax
+        && let Some(def) = facts.type_def_by_owner_syntax(owner_syntax)
+        && matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum)
+        && !def.flags.enum_flags
+    {
+        return TypeShell::Named(def.full_name.clone());
     }
 
     // Parameter declaration: `---@param` annotation (belongs to the closure signature, matched by name).

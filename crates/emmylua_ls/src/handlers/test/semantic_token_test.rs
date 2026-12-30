@@ -217,6 +217,38 @@ end
     }
 
     #[gtest]
+    fn required_module_field_keeps_its_value_token_type() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "module.lua",
+            r#"local data = {
+    first = 1,
+}
+return data
+"#,
+        );
+        let data = ws.get_semantic_token_data(
+            r#"local data = require("module")
+local value = data.first
+"#,
+        )?;
+        let tokens = decode(&data);
+        let namespace = SemanticTokenTypeKind::Namespace.to_u32();
+        let property = SemanticTokenTypeKind::Property.to_u32();
+        let method = SemanticTokenTypeKind::Method.to_u32();
+
+        verify_that!(
+            &tokens,
+            all![
+                contains(eq(&(1, 14, 4, namespace, 0))),
+                contains(eq(&(1, 19, 5, property, 0))),
+                not(contains(eq(&(1, 19, 5, method, 0)))),
+            ]
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
     fn table_value_fields_do_not_emit_property_declarations() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
         let data = ws.get_semantic_token_data(

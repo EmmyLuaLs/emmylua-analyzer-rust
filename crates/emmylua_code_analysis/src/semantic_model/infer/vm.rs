@@ -2228,9 +2228,9 @@ impl<'a> InferVm<'a> {
         if types.is_empty() {
             LuaType::Unknown
         } else if types.len() == 1 {
-            types.pop().expect("len checked")
+            super::return_value_type(types.pop().expect("len checked"))
         } else {
-            LuaType::from_vec(types)
+            super::return_value_type(LuaType::from_vec(types))
         }
     }
 

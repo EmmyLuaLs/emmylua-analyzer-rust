@@ -87,6 +87,10 @@ fn check_cast_tag(
         {
             continue;
         }
+        // A nil value may be narrowed to any target type with `---@cast`.
+        if matches!(check_origin, LuaType::Nil) {
+            continue;
+        }
         if semantic_model.type_check_subtype(&check_origin, &check_target)
             || semantic_model.type_check_subtype(&check_target, &check_origin)
             || cast_broad_compatible(&check_origin, &check_target)

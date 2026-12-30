@@ -618,17 +618,7 @@ fn handle_name_node(
         return Some(());
     }
 
-    if let Some(index_expr) = LuaIndexExpr::cast(node.clone()) {
-        // Member access on a require module: `m.foo`'s `foo` is rendered as a method.
-        if let Some(prefix) = index_expr.get_prefix_expr()
-            && let LuaExpr::NameExpr(prefix_name) = prefix
-            && let Some(prefix_token) = prefix_name.get_name_token()
-            && is_require_alias_name(model, prefix_token.syntax())
-        {
-            builder.push(name_token, SemanticTokenTypeKind::Method);
-            return Some(());
-        }
-    } else if is_require_alias_name(model, name_token) {
+    if LuaIndexExpr::cast(node.clone()).is_none() && is_require_alias_name(model, name_token) {
         // require alias: `local m = require("mod")` is treated as a module namespace.
         let is_index_prefix = node.parent().and_then(LuaIndexExpr::cast).is_some();
         if is_index_prefix {

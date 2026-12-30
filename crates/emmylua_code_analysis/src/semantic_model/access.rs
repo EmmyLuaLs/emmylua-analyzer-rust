@@ -775,10 +775,21 @@ impl<'db> SemanticModel<'db> {
             return false;
         };
         let key = LuaMemberKey::Name(SmolStr::new(index_key.get_path_part()));
-        union
-            .into_vec()
-            .iter()
-            .any(|component| self.member_type(component, &key).is_none())
+        union.into_vec().iter().any(|component| {
+            if self.member_type(component, &key).is_some() {
+                return false;
+            }
+            // Module exports carry both the runtime table and a name identity
+            // (`TableConst | Ref(name)`). An unresolved name placeholder has no
+            // member surface of its own; it must not make a real table member
+            // look missing from the union.
+            if let LuaType::Ref(id) | LuaType::Def(id) = component
+                && self.type_def_of(id).is_none()
+            {
+                return false;
+            }
+            true
+        })
     }
     /// Resolves member references in index expressions (single member resolution entry point):
     /// same-file member -> same-file class `@field` -> cross-file runtime member (resolve owner -> merge members).
