@@ -306,7 +306,11 @@ fn evaluate_builtin(model: &SemanticModel, ty: &LuaType) -> Option<LuaType> {
             let id = generic.get_base_type_id();
             let params = generic.get_params();
             if matches!(id.get_name(), "std.RawGet" | "RawGet") && params.len() == 2 {
-                return eval_index_access(model, &params[0], &params[1]);
+                return eval_index_access(model, &params[0], &params[1]).or_else(|| {
+                    // A bare `table` has no member surface to read, so the marker cannot
+                    // reduce; the value read out of it is unknown, not the marker itself.
+                    matches!(params[0], LuaType::Table).then_some(LuaType::Unknown)
+                });
             }
             if id.get_name() == "Merge" && params.len() >= 2 {
                 return eval_merge_call(
