@@ -194,14 +194,13 @@ This template is a good starting point for most Lua projects:
     "typeCall": false,
     "arrayIndex": true,
     "metaOverrideFileDefine": true,
-    "docBaseConstMatchBaseType": true,
-    "requireExportGlobal": false
+    "docBaseConstMatchBaseType": true
   },
   "workspace": {
     "ignoreDir": [],
     "ignoreGlobs": [],
     "library": [],
-    "packageDirs": [],
+    "packages": [],
     "workspaceRoots": [],
     "preloadFileSize": 0,
     "encoding": "utf-8",
@@ -223,7 +222,7 @@ This template is a good starting point for most Lua projects:
 | `doc` | Documentation parsing and rendering | `syntax`, `knownTags`, `privateName` |
 | `runtime` | Lua version, extra syntax, require behavior | `version`, `extensions`, `requirePattern` |
 | `workspace` | Roots, libraries, ignore rules | `library`, `workspaceRoots`, `ignoreGlobs` |
-| `strict` | Stricter typing and visibility rules | `arrayIndex`, `requireExportGlobal` |
+| `strict` | Stricter typing and visibility rules | `arrayIndex`, `requirePath` |
 | `format` | External formatter integration | `externalTool`, `externalToolRangeFormat` |
 | `hint` | Inlay hints | `paramHint`, `localHint`, `enumParamHint`, `endHint` |
 | `hover` | Hover information | `enable`, `customDetail` |
@@ -468,7 +467,6 @@ file's type/visibility metadata and disappear when the file is removed.
 | `arrayIndex` | `boolean` | `true` | Apply stricter array index checks |
 | `metaOverrideFileDefine` | `boolean` | `true` | Meta definitions override file-local definitions |
 | `docBaseConstMatchBaseType` | `boolean` | `true` | Allow base constant doc types to match base scalar types |
-| `requireExportGlobal` | `boolean` | `false` | Third-party libraries must use `---@export global` before they become importable |
 
 ### format
 
@@ -521,6 +519,5 @@ External tool object:
 - When migrating from LuaLS, keep `.luarc.json` first and move to `.emmyrc.json` gradually
 - Configure `workspace.library` and `workspace.workspaceRoots` early, otherwise navigation, completion, and diagnostics will be less precise
 - If your team uses custom doc tags, remember to add them to `doc.knownTags`
-- If you want stricter third-party library visibility, consider enabling `strict.requireExportGlobal`
 
 [Back to top](#emmylua-configuration-guide)

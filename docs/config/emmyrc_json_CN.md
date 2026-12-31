@@ -194,14 +194,13 @@ EmmyLua Analyzer Rust 推荐把配置写在项目根目录的 `.emmyrc.json` 中
     "typeCall": false,
     "arrayIndex": true,
     "metaOverrideFileDefine": true,
-    "docBaseConstMatchBaseType": true,
-    "requireExportGlobal": false
+    "docBaseConstMatchBaseType": true
   },
   "workspace": {
     "ignoreDir": [],
     "ignoreGlobs": [],
     "library": [],
-    "packageDirs": [],
+    "packages": [],
     "workspaceRoots": [],
     "preloadFileSize": 0,
     "encoding": "utf-8",
@@ -223,7 +222,7 @@ EmmyLua Analyzer Rust 推荐把配置写在项目根目录的 `.emmyrc.json` 中
 | `doc` | 文档注释解析与渲染 | `syntax`、`knownTags`、`privateName` |
 | `runtime` | Lua 版本、扩展语法与 require 规则 | `version`、`extensions`、`requirePattern` |
 | `workspace` | 工作区目录、库目录、忽略规则 | `library`、`workspaceRoots`、`ignoreGlobs` |
-| `strict` | 更严格的类型和可见性约束 | `arrayIndex`、`requireExportGlobal` |
+| `strict` | 更严格的类型和可见性约束 | `arrayIndex`、`requirePath` |
 | `format` | 外部格式化工具对接 | `externalTool`、`externalToolRangeFormat` |
 | `hint` | 内联提示 | `paramHint`、`localHint`、`enumParamHint`、`endHint` |
 | `hover` | 悬浮说明 | `enable`、`customDetail` |
@@ -447,7 +446,6 @@ EmmyLua Analyzer Rust 推荐把配置写在项目根目录的 `.emmyrc.json` 中
 | `arrayIndex` | `boolean` | `true` | 更严格地检查数组索引 |
 | `metaOverrideFileDefine` | `boolean` | `true` | 元定义覆盖文件内定义 |
 | `docBaseConstMatchBaseType` | `boolean` | `true` | 允许文档中的基础常量类型与基础类型匹配 |
-| `requireExportGlobal` | `boolean` | `false` | 第三方库必须显式使用 `---@export global` 才可导入 |
 
 ### format
 
@@ -499,6 +497,5 @@ EmmyLua Analyzer Rust 推荐把配置写在项目根目录的 `.emmyrc.json` 中
 - 新项目优先使用 `.emmyrc.json`
 - 有现成 LuaLS 项目时，可先沿用 `.luarc.json`
 - `workspace.library` 与 `workspace.workspaceRoots` 建议尽早配置，否则跳转、补全和诊断的结果会比较分散
-- 若项目依赖第三方库可见性约束，可考虑启用 `strict.requireExportGlobal`
 
 [返回顶部](#emmylua-配置指南)

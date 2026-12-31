@@ -19,7 +19,7 @@
 - **🔧 Highly Customizable**:
     - Override the default templates with `--override-template` to match your project's branding.
     - Inject custom content into the main page using the `--mixin` option to add guides, tutorials, or other static pages.
-- **📦 Multiple Output Formats**: Generate documentation in **Markdown** or **JSON** for maximum flexibility.
+- **📦 Multiple Output Formats**: Generate documentation in **HTML**, **Markdown** or **JSON** for maximum flexibility.
 - **🤝 CI/CD Ready**: Automate your documentation publishing workflow with seamless integration into services like GitHub Actions.
 
 ---
@@ -38,7 +38,7 @@ Alternatively, you can grab pre-built binaries from the [**GitHub Releases**](ht
 
 ### Basic Usage
 
-Generate documentation for all Lua files in the `src` directory and output to the default `./docs` folder:
+Generate documentation for all Lua files in the `src` directory and output to the `./docs` folder:
 ```shell
 emmylua_doc_cli ./src -o ./docs
 ```
@@ -113,7 +113,7 @@ Options:
       --include <INCLUDE>                      Comma separated list of include patterns. Patterns must follow glob syntax. It will override the default include patterns.
       --ignore <EXCLUDE>                       Comma separated list of exclude patterns. Patterns must follow glob syntax(deprecated, use --exclude instead)
       --exclude <EXCLUDE>                      Comma separated list of exclude patterns. Patterns must follow glob syntax. Exclude patterns take precedence over include patterns
-  -f, --output-format <OUTPUT_FORMAT>          Specify output format [default: markdown] [possible values: json, markdown]
+  -f, --output-format <OUTPUT_FORMAT>          Specify output format [default: html] [possible values: json, markdown, html]
   -o, --output <OUTPUT>                        Specify output destination (can be stdout when output_format is json) [default: ./output]
       --override-template <OVERRIDE_TEMPLATE>  The path of the override template
       --site-name <SITE_NAME>                  [default: Docs]

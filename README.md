@@ -268,7 +268,7 @@ emmylua_doc_cli . -o ./docs --exclude "third_party/**,test/**"
 
 | Parameter | Description |
 |-----------|-------------|
-| `-f, --output-format` | `markdown` (default), `json` |
+| `-f, --output-format` | `html` (default), `markdown`, `json` |
 | `-o, --output` | Output destination |
 | `--include` / `--exclude` | Comma-separated glob patterns |
 | `--site-name` | Site name (default: `Docs`) |
