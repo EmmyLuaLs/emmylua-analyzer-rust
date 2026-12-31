@@ -1172,7 +1172,12 @@ impl<'db> SemanticModel<'db> {
                 // Class types also consider runtime implementations (`---@class Game` + `local Game = {}` +
                 // `function Game:add()`); enums/aliases only look at the `@field` surface to avoid
                 // treating fields in enum implementations as valid members.
-                let owners = if def.kind == TypeDefKind::Class {
+                // Enum definition tables (`Def`) are runtime tables and expose the
+                // fields of their initializer; enum *values* (`Ref`) only use the
+                // declared `@field` surface.
+                let prefix_is_enum_definition = def.kind == TypeDefKind::Enum
+                    && matches!(prefix_ty, LuaType::Def(prefix_id) if prefix_id == id);
+                let owners = if def.kind == TypeDefKind::Class || prefix_is_enum_definition {
                     self.analysis().resolve_owner_set(def.id.clone())
                 } else {
                     vec![def.id.clone()]

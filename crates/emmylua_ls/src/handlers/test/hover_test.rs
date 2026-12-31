@@ -1438,4 +1438,50 @@ handle { "first", <??>payload }
         ));
         Ok(())
     }
+
+    #[gtest]
+    fn member_enum_definition_hover_is_field_and_members_are_enum_members() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local registry = {}
+---@enum Choice
+registry.<??>Choice = {
+    first = 13,
+}
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) Choice: Choice\n```".to_string(),
+            },
+        ));
+        check!(ws.check_hover(
+            r#"local registry = {}
+---@enum Choice
+registry.Choice = {
+    first = 13,
+}
+local value = registry.Choice.<??>first
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(enum member) first: Choice = 13\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn member_class_definition_hover_is_field() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local registry = {}
+---@class Entry
+registry.<??>Entry = {
+    name = "entry",
+}
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) Entry: Entry\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
 }

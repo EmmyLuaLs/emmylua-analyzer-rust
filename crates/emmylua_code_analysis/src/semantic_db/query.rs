@@ -1821,6 +1821,7 @@ fn push_type_associated_owner_ids(
                         }
                         push_definition_table_fields_owner(db, decl, out);
                     }
+                    push_definition_owner_syntax_fields_owner(db, file_id, owner_syntax, out);
                 }
             }
         }
@@ -1846,6 +1847,26 @@ fn push_definition_table_fields_owner(db: &SemanticDatabase, decl: &Decl, out: &
         return;
     };
     push_definition_table_expr_owners(decl.file_id, &expr, out);
+}
+
+/// A type definition attached to a statement that writes a table into a
+/// declaration or member (`t.PPP = { ... }`) uses that table literal's synthetic
+/// owner as its runtime member surface.
+fn push_definition_owner_syntax_fields_owner(
+    db: &SemanticDatabase,
+    file_id: FileId,
+    owner_syntax: LuaSyntaxId,
+    out: &mut Vec<OwnerId>,
+) {
+    let Some(tree) = db.syntax_tree_of(file_id) else {
+        return;
+    };
+    let Some(owner_node) = owner_syntax.to_node_from_root(&tree.get_red_root()) else {
+        return;
+    };
+    for expr in owner_node.children().filter_map(LuaExpr::cast) {
+        push_definition_table_expr_owners(file_id, &expr, out);
+    }
 }
 
 /// `---@enum Choice` + `choice = makeEnum { first = 13 }`: the enum constructor receives

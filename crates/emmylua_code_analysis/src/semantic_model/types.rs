@@ -1166,6 +1166,11 @@ impl<'db> SemanticModel<'db> {
         let value_syntax = member_def.value_syntax?;
         let tree = self.syntax_tree_of(file_id)?;
         let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+        // The member that *holds* the enum table (`t.PPP = { ... }`) is the
+        // definition table, not one of the enum's members.
+        if LuaTableExpr::cast(node.clone()).is_some() {
+            return None;
+        }
         let table = node.ancestors().find_map(LuaTableExpr::cast)?;
         self.table_enum_def(file_id, table.get_range())
     }

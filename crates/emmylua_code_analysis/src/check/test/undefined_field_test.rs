@@ -1616,3 +1616,26 @@ fn enum_definition_table_members_resolve_across_files() {
         );
     }
 }
+
+#[test]
+fn member_assigned_enum_and_class_definition_fields_resolve() {
+    use crate::{LuaType, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def(
+        r#"local registry = {}
+---@enum Choice
+registry.Choice = {
+    first = 13,
+}
+---@class Entry
+registry.Entry = {
+    name = "entry",
+}
+enum_value = registry.Choice.first
+class_field = registry.Entry.name
+"#,
+    );
+    assert_eq!(ws.expr_ty("enum_value"), LuaType::IntegerConst(13));
+    assert!(matches!(ws.expr_ty("class_field"), LuaType::StringConst(_)));
+}

@@ -3804,4 +3804,70 @@ function g_config.get() end
         }
         Ok(())
     }
+
+    #[gtest]
+    fn member_assigned_enum_and_class_definition_members_complete() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        for (source, expected) in [
+            (
+                r#"local registry = {}
+---@enum Choice
+registry.Choice = {
+    first = 13,
+}
+registry.Choice.<??>
+"#,
+                "first",
+            ),
+            (
+                r#"local registry = {}
+---@class Entry
+registry.Entry = {
+    name = "entry",
+}
+registry.Entry.<??>
+"#,
+                "name",
+            ),
+        ] {
+            let items = get_completion_items(&mut ws, source, CompletionTriggerKind::INVOKED)?;
+            assert!(
+                items.iter().any(|item| item.label == expected),
+                "{source}: {items:?}"
+            );
+        }
+        for (definition, source, expected) in [
+            (
+                r#"local registry = {}
+---@enum Choice
+registry.Choice = {
+    first = 13,
+}
+return registry
+"#,
+                "local registry = require('defs')\nregistry.Choice.<??>\n",
+                "first",
+            ),
+            (
+                r#"local registry = {}
+---@class Entry
+registry.Entry = {
+    name = "entry",
+}
+return registry
+"#,
+                "local registry = require('defs')\nregistry.Entry.<??>\n",
+                "name",
+            ),
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            ws.def_file("defs.lua", definition);
+            let items = get_completion_items(&mut ws, source, CompletionTriggerKind::INVOKED)?;
+            assert!(
+                items.iter().any(|item| item.label == expected),
+                "{source}: {items:?}"
+            );
+        }
+        Ok(())
+    }
 }

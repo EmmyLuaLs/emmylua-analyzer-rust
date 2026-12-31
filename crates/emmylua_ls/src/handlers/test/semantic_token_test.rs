@@ -114,6 +114,35 @@ local x = MyEnum.AAA
     }
 
     #[gtest]
+    fn member_assigned_enum_definition_is_property() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let data = ws.get_semantic_token_data(
+            r#"local registry = {}
+---@enum Choice
+registry.Choice = {
+    first = 13,
+}
+local value = registry.Choice.first
+"#,
+        )?;
+        let tokens = decode(&data);
+        let enum_member = SemanticTokenTypeKind::EnumMember.to_u32();
+        let property = SemanticTokenTypeKind::Property.to_u32();
+        let declaration = SemanticTokenModifierKind::DECLARATION.to_u32();
+
+        verify_that!(
+            &tokens,
+            all![
+                contains(eq(&(2, 9, 6, property, declaration))),
+                contains(eq(&(3, 4, 5, enum_member, declaration))),
+                contains(eq(&(5, 23, 6, property, 0))),
+                contains(eq(&(5, 30, 5, enum_member, 0))),
+            ]
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
     fn readonly_variables_include_const_and_loop_bindings() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
         let data = ws.get_semantic_token_data(
