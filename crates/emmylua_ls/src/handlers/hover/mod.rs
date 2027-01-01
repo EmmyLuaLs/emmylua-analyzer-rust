@@ -4,10 +4,13 @@ mod keyword_hover;
 pub(crate) mod render;
 
 use super::RegisterCapabilities;
-use crate::context::{RequestOutcome, ServerContextSnapshot, analysis_query};
+use crate::{
+    context::{RequestOutcome, ServerContextSnapshot, analysis_query},
+    handlers::emmy_flags,
+};
 use build_hover::build_semantic_info_hover;
 use emmylua_code_analysis::{EmmyLuaAnalysis, FileId};
-use emmylua_parser::{LuaAstNode, LuaTokenKind};
+use emmylua_parser::{LuaAstNode, LuaDocTagField, LuaTokenKind};
 use keyword_hover::{hover_keyword, is_keyword};
 use lsp_types::{
     ClientCapabilities, Hover, HoverContents, HoverParams, HoverProviderCapability, MarkupContent,
@@ -43,7 +46,10 @@ pub fn hover(analysis: &EmmyLuaAnalysis, file_id: FileId, position: Position) ->
         return None;
     }
     let model = analysis.semantic_model(file_id);
-    let document = analysis.db.document(file_id)?;
+    let document = analysis.db().document(file_id)?;
+    if let Some(hover) = emmy_flags::literal_hover(&model, &document, position) {
+        return Some(hover);
+    }
     let root = model.chunk()?;
     let position_offset =
         document.get_offset(position.line as usize, position.character as usize)?;
@@ -82,7 +88,7 @@ pub fn hover(analysis: &EmmyLuaAnalysis, file_id: FileId, position: Position) ->
             if matches!(
                 literal.kind().into(),
                 LuaTokenKind::TkString | LuaTokenKind::TkLongString
-            ) =>
+            ) && literal.parent().and_then(LuaDocTagField::cast).is_none() =>
         {
             Some(Hover {
                 contents: HoverContents::Markup(MarkupContent {
@@ -92,7 +98,7 @@ pub fn hover(analysis: &EmmyLuaAnalysis, file_id: FileId, position: Position) ->
                 range: document.to_lsp_range(literal.text_range()),
             })
         }
-        _ => build_semantic_info_hover(&model, &analysis.db, token.clone(), token.text_range()),
+        _ => build_semantic_info_hover(&model, analysis.db(), token.clone(), token.text_range()),
     }
 }
 

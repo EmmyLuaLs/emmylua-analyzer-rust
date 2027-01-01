@@ -3,6 +3,8 @@
 //! A structural cycle can provisionally match. Retry its dependents whenever
 //! a result changes, and settle the dependencies that support the final result.
 
+use super::check_comparison;
+use super::check_field_presence;
 use crate::semantic_model;
 use hashbrown::hash_map::EntryRef;
 use hashbrown::{HashMap, HashSet};
@@ -262,13 +264,9 @@ fn evaluate(context: &TypeCheckContext, id: usize, key: &Comparison) -> TypeChec
         ..context.clone()
     };
     let result = match &key.target {
-        Target::Type(target) => super::check_comparison(&mut current, &key.source, target),
-        Target::FieldPresent(field) => {
-            super::check_field_presence(&mut current, &key.source, field, true)
-        }
-        Target::FieldAbsent(field) => {
-            super::check_field_presence(&mut current, &key.source, field, false)
-        }
+        Target::Type(target) => check_comparison(&mut current, &key.source, target),
+        Target::FieldPresent(field) => check_field_presence(&mut current, &key.source, field, true),
+        Target::FieldAbsent(field) => check_field_presence(&mut current, &key.source, field, false),
     };
     context.comparisons.borrow_mut().current = None;
     result

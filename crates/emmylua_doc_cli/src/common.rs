@@ -13,7 +13,9 @@ pub fn render_typ(model: &DocModel, typ: &LuaType, level: RenderLevel) -> String
 
 pub fn render_const(typ: &LuaType) -> Option<String> {
     match typ {
-        LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => Some(i.to_string()),
+        LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) | LuaType::FlagConst(_, i) => {
+            Some(i.to_string())
+        }
         LuaType::FloatConst(f) => Some(f.to_string()),
         LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
             Some(format!("{:?}", s.to_string()))

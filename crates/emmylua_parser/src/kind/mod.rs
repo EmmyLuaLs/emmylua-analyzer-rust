@@ -85,12 +85,23 @@ impl LuaKind {
         }
     }
 
-    pub fn from_raw(raw: u16) -> LuaKind {
+    /// Validated conversion from the raw representation produced by
+    /// [`LuaKind::get_raw`]. Syntax kinds carry the `0x8000` tag; token kinds
+    /// do not. Returns `None` for any value that does not encode a real kind.
+    pub fn try_from_raw(raw: u16) -> Option<LuaKind> {
         if raw & 0x8000 != 0 {
-            LuaKind::Syntax(unsafe { std::mem::transmute::<u16, LuaSyntaxKind>(raw & 0x7FFF) })
+            LuaSyntaxKind::try_from_raw(raw & 0x7FFF).map(LuaKind::Syntax)
         } else {
-            LuaKind::Token(unsafe { std::mem::transmute::<u16, LuaTokenKind>(raw) })
+            LuaTokenKind::try_from_raw(raw).map(LuaKind::Token)
         }
+    }
+}
+
+impl TryFrom<u16> for LuaKind {
+    type Error = u16;
+
+    fn try_from(raw: u16) -> Result<Self, Self::Error> {
+        Self::try_from_raw(raw).ok_or(raw)
     }
 }
 

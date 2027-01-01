@@ -4736,18 +4736,20 @@ mod test {
         );
     }
 
-    /// An `any` component reads every member as itself: `y.ns` of an `any|string` is `any`, not
-    /// a member missing from the `string` component.
+    /// An `any` component reads every member as itself: `y.ns` of an `any|UnionAnyOwner` is `any`,
+    /// not a member missing from the class.
     #[test]
     fn test_member_of_union_with_any_is_not_missing() {
         let mut ws = VirtualWorkspace::new();
         assert!(ws.has_no_diagnostic(
             DiagnosticCode::ParamTypeMismatch,
             r#"
+            ---@class UnionAnyOwner
+
             ---@param n integer
             local function need(n) end
 
-            ---@param y any|string
+            ---@param y any|UnionAnyOwner
             local function f(y)
                 need(y.ns)
                 if type(y) == 'table' then need(y.ns) end
@@ -4757,17 +4759,19 @@ mod test {
     }
 
     /// An `unknown` component knows nothing about its members either: `y.k` of an
-    /// `unknown|string` is no missing member, guarded or not.
+    /// `unknown|UnionUnknownOwner` is no missing member, guarded or not.
     #[test]
     fn test_member_of_union_with_unknown_is_not_missing() {
         let mut ws = VirtualWorkspace::new();
         assert!(ws.has_no_diagnostic(
             DiagnosticCode::ParamTypeMismatch,
             r#"
+            ---@class UnionUnknownOwner
+
             ---@param n integer
             local function need(n) end
 
-            ---@param y unknown|string
+            ---@param y unknown|UnionUnknownOwner
             local function f(y)
                 need(y.glyph)
                 if type(y) == 'table' then need(y.glyph) end
@@ -4783,10 +4787,12 @@ mod test {
         assert!(!ws.has_no_diagnostic(
             DiagnosticCode::ParamTypeMismatch,
             r#"
+            ---@class UnionKnownOwner
+
             ---@param n integer
             local function need(n) end
 
-            ---@param y string|{ glyph: integer }
+            ---@param y UnionKnownOwner|{ glyph: integer }
             local function f(y)
                 need(y.glyph)
             end

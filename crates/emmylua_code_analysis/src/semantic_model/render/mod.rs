@@ -29,6 +29,7 @@ mod tests;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderLevel {
     Documentation,
+    Hover,
     Detailed,
     Simple,
     Normal,
@@ -40,6 +41,7 @@ impl RenderLevel {
     pub fn next_level(self) -> RenderLevel {
         match self {
             RenderLevel::Documentation => RenderLevel::Simple,
+            RenderLevel::Hover => RenderLevel::Simple,
             RenderLevel::Detailed => RenderLevel::Simple,
             RenderLevel::Simple => RenderLevel::Normal,
             RenderLevel::Normal => RenderLevel::Brief,
@@ -51,6 +53,7 @@ impl RenderLevel {
     fn max_items(self) -> usize {
         match self {
             RenderLevel::Documentation => 500,
+            RenderLevel::Hover => 500,
             RenderLevel::Detailed => 10,
             RenderLevel::Simple => 8,
             RenderLevel::Normal => 4,
@@ -62,6 +65,7 @@ impl RenderLevel {
     fn max_union_items(self) -> usize {
         match self {
             RenderLevel::Documentation => 500,
+            RenderLevel::Hover => 500,
             RenderLevel::Detailed => 8,
             RenderLevel::Simple => 6,
             RenderLevel::Normal => 4,
@@ -162,14 +166,14 @@ impl<'a> TypeHumanizer<'a> {
                 } else {
                     let fields: Vec<(LuaMemberKey, LuaType)> =
                         infos.into_iter().map(|info| (info.key, info.typ)).collect();
-                    if self.level == RenderLevel::Detailed {
+                    if matches!(self.level, RenderLevel::Detailed | RenderLevel::Hover) {
                         self.write_table_literal_detailed(&fields, w)
                     } else {
                         self.write_object(&fields, &[], w)
                     }
                 }
             }
-            LuaType::Ref(id) => self.write_ref(id, w),
+            LuaType::Ref(id) | LuaType::FlagConst(id, _) => self.write_ref(id, w),
             LuaType::Def(id) => self.write_ref(id, w),
             LuaType::Array(array) => {
                 let saved = self.level;
@@ -478,8 +482,11 @@ impl<'a> TypeHumanizer<'a> {
     fn write_union<W: Write>(&mut self, union: &LuaUnionType, w: &mut W) -> fmt::Result {
         let num = self.level.max_union_items();
 
+        // Unions are canonical, but distinct types may still render to the same
+        // text (for example a string-template `T` and a generic `T`). Keep the
+        // rendered-text dedup so the display never shows `(T|T)`.
+        let mut members: Vec<&LuaType> = Vec::with_capacity(union.len());
         let mut seen = HashSet::new();
-        let mut unique = Vec::new();
         let mut has_nil = false;
         let mut has_function = false;
 
@@ -497,13 +504,13 @@ impl<'a> TypeHumanizer<'a> {
             let _ = self.write_type(ty, &mut key);
             self.level = saved;
             if seen.insert(key) {
-                unique.push(ty);
+                members.push(ty);
             }
         }
 
-        unique.sort_by_key(|ty| self.union_type_rank(ty));
+        members.sort_by_key(|ty| self.union_type_rank(ty));
 
-        let total = unique.len();
+        let total = members.len();
         let show_dots = total > num;
         let needs_parens = total > 1 || (total == 1 && has_function && has_nil);
 
@@ -511,7 +518,7 @@ impl<'a> TypeHumanizer<'a> {
             w.write_char('(')?;
         }
 
-        for (i, ty) in unique.iter().take(num).enumerate() {
+        for (i, ty) in members.iter().take(num).enumerate() {
             if i > 0 {
                 w.write_char('|')?;
             }
@@ -724,7 +731,7 @@ impl<'a> TypeHumanizer<'a> {
 
 struct DepthGuardToken;
 
-fn write_escaped_string<W: Write>(s: &str, w: &mut W) -> fmt::Result {
+pub(super) fn write_escaped_string<W: Write>(s: &str, w: &mut W) -> fmt::Result {
     w.write_char('"')?;
     for ch in s.chars() {
         match ch {
@@ -733,7 +740,8 @@ fn write_escaped_string<W: Write>(s: &str, w: &mut W) -> fmt::Result {
             '\n' => w.write_str("\\n")?,
             '\r' => w.write_str("\\r")?,
             '\t' => w.write_str("\\t")?,
-            '\u{1b}' => w.write_str("\\27")?,
+            // A following digit must not extend this decimal escape.
+            '\u{1b}' => w.write_str("\\027")?,
             ch if ch.is_control() => {
                 let code = ch as u32;
                 if code <= 0xFF {
@@ -756,6 +764,11 @@ pub fn humanize_type(model: &SemanticModel, ty: &LuaType) -> String {
 
 pub fn humanize_type_detailed(model: &SemanticModel, ty: &LuaType) -> String {
     humanize_type_with_level(model, ty, RenderLevel::Detailed)
+}
+
+/// Hover rendering: table literals keep their definition order and expand vertically.
+pub fn humanize_type_hover(model: &SemanticModel, ty: &LuaType) -> String {
+    humanize_type_with_level(model, ty, RenderLevel::Hover)
 }
 
 pub fn humanize_type_with_level(model: &SemanticModel, ty: &LuaType, level: RenderLevel) -> String {

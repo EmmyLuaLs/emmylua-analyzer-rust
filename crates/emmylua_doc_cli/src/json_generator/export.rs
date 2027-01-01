@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use crate::common::{render_const, render_typ};
 use crate::doc_model::{
-    DocFunctionInfo, DocGeneric, DocLoc, DocMember, DocModel, DocProperty, DocType, DocTypeKind,
+    DocFunctionInfo, DocGeneric, DocLoc, DocMember, DocModel, DocProperty, DocSignature, DocType,
+    DocTypeKind,
 };
 use crate::json_generator::json_types::*;
 use emmylua_code_analysis::{Emmyrc, LuaType, RenderLevel};
@@ -70,13 +71,20 @@ fn export_globals(model: &DocModel) -> Vec<Global> {
                     loc,
                     members: export_members(model, &model.members_for_global(global)),
                 }),
-                typ => Global::Field(GlobalField {
-                    name: global.name.clone(),
-                    property,
-                    loc,
-                    typ: render_typ(model, typ, RenderLevel::Simple),
-                    literal: render_const(typ),
-                }),
+                typ => {
+                    let return_overloads = model
+                        .function_info(typ, global.signature.as_ref())
+                        .map(|func| export_return_overloads(model, &func))
+                        .unwrap_or_default();
+                    Global::Field(GlobalField {
+                        name: global.name.clone(),
+                        property,
+                        loc,
+                        typ: render_typ(model, typ, RenderLevel::Simple),
+                        literal: render_const(typ),
+                        return_overloads,
+                    })
+                }
             }
         })
         .collect()
@@ -154,7 +162,15 @@ fn export_members(model: &DocModel, members: &[DocMember]) -> Vec<Member> {
             let property = property_json(&member.property);
             let loc = member.loc.as_ref().map(loc_json);
             if let Some(func) = model.function_info(&member.ty, member.signature.as_ref()) {
-                Member::Fn(export_function(model, &member.name, property, loc, func))
+                Member::Fn(export_function(
+                    model,
+                    &member.name,
+                    property,
+                    loc,
+                    &member.ty,
+                    member.signature.as_ref(),
+                    func,
+                ))
             } else {
                 Member::Field(export_field(
                     model,
@@ -168,37 +184,96 @@ fn export_members(model: &DocModel, members: &[DocMember]) -> Vec<Member> {
         .collect()
 }
 
+fn export_return_overloads(model: &DocModel, func: &DocFunctionInfo) -> Vec<Vec<FnParam>> {
+    func.return_overloads
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|slot| FnParam {
+                    name: slot.name.clone(),
+                    typ: Some(render_typ(model, &slot.ty, RenderLevel::Simple)),
+                    desc: slot.description.clone(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn export_function(
     model: &DocModel,
     name: &str,
     property: Property,
     loc: Option<Loc>,
+    ty: &LuaType,
+    signature: Option<&DocSignature>,
     func: DocFunctionInfo,
 ) -> Fn {
+    let return_overloads = export_return_overloads(model, &func);
+    let details = model.function_details(ty, signature);
+    let (params, returns) = match details {
+        Some(details) => (
+            details
+                .params
+                .iter()
+                .map(|param| FnParam {
+                    name: Some(param.name.clone()),
+                    typ: param
+                        .ty
+                        .as_ref()
+                        .map(|ty| render_typ(model, ty, RenderLevel::Simple)),
+                    desc: param.description.clone(),
+                })
+                .collect(),
+            details
+                .returns
+                .iter()
+                .map(|ret| FnParam {
+                    name: (!ret.name.is_empty()).then(|| ret.name.clone()),
+                    typ: ret
+                        .ty
+                        .as_ref()
+                        .map(|ty| render_typ(model, ty, RenderLevel::Simple)),
+                    desc: ret.description.clone(),
+                })
+                .collect(),
+        ),
+        None => (
+            func.params
+                .iter()
+                .map(|param| FnParam {
+                    name: Some(param.name.clone()),
+                    typ: param
+                        .ty
+                        .as_ref()
+                        .map(|ty| render_typ(model, ty, RenderLevel::Simple)),
+                    desc: None,
+                })
+                .collect(),
+            func.returns
+                .iter()
+                .map(|ty| FnParam {
+                    name: None,
+                    typ: Some(render_typ(model, ty, RenderLevel::Simple)),
+                    desc: None,
+                })
+                .collect(),
+        ),
+    };
     Fn {
         name: name.to_string(),
         property,
         loc,
         generics: export_generics(model, &func.generics),
-        params: func
-            .params
+        params,
+        returns,
+        return_overloads,
+        raises: func
+            .raises
             .iter()
-            .map(|param| FnParam {
-                name: Some(param.name.clone()),
-                typ: param
-                    .ty
-                    .as_ref()
-                    .map(|ty| render_typ(model, ty, RenderLevel::Simple)),
-                desc: None,
-            })
-            .collect(),
-        returns: func
-            .returns
-            .iter()
-            .map(|ty| FnParam {
+            .map(|raise| FnParam {
                 name: None,
-                typ: Some(render_typ(model, ty, RenderLevel::Simple)),
-                desc: None,
+                typ: Some(render_typ(model, &raise.ty, RenderLevel::Simple)),
+                desc: raise.description.clone(),
             })
             .collect(),
         overloads: func
@@ -231,14 +306,21 @@ fn export_field(
 
 fn property_json(property: &DocProperty) -> Property {
     Property {
-        description: None,
+        description: property.description.clone(),
         visibility: match property.visibility {
             Some(VisibilityKind::Public) | None => None,
             Some(visibility) => Some(visibility.to_str().unwrap_or_default().to_string()),
         },
         deprecated: property.deprecated,
-        deprecation_reason: None,
-        tag_content: None,
+        deprecation_reason: property.deprecation_reason.clone(),
+        tag_content: property.tag_content.as_ref().map(|tags| {
+            tags.iter()
+                .map(|tag| TagNameContent {
+                    tag_name: tag.tag_name.clone(),
+                    content: tag.content.clone(),
+                })
+                .collect()
+        }),
     }
 }
 

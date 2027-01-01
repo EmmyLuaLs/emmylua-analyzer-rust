@@ -30,7 +30,7 @@ pub async fn on_code_lens_handler(
                 return None;
             }
             let model = analysis.semantic_model(file_id);
-            let document = analysis.db.document(file_id)?;
+            let document = analysis.db().document(file_id)?;
             build_code_lens(&model, &document)
         },
     )
@@ -51,7 +51,7 @@ pub async fn on_resolve_code_lens_handler(
     let fallback = code_lens.clone();
     let result = context
         .analysis()
-        .run_blocking(move |analysis| resolve_code_lens(&analysis.db, code_lens, client_id))
+        .run_blocking(move |analysis| resolve_code_lens(analysis.db(), code_lens, client_id))
         .await
         .unwrap_or(fallback);
 

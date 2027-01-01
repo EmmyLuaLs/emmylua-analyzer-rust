@@ -16,6 +16,8 @@ pub enum LuaDocType {
     Func(LuaDocFuncType),
     Object(LuaDocObjectType),
     Binary(LuaDocBinaryType),
+    /// Flat union: `A | B | C` is one node with three type children.
+    Union(LuaDocUnionType),
     Unary(LuaDocUnaryType),
     Conditional(LuaDocConditionalType),
     Tuple(LuaDocTupleType),
@@ -38,6 +40,7 @@ impl LuaAstNode for LuaDocType {
             LuaDocType::Func(it) => it.syntax(),
             LuaDocType::Object(it) => it.syntax(),
             LuaDocType::Binary(it) => it.syntax(),
+            LuaDocType::Union(it) => it.syntax(),
             LuaDocType::Unary(it) => it.syntax(),
             LuaDocType::Conditional(it) => it.syntax(),
             LuaDocType::Tuple(it) => it.syntax(),
@@ -63,6 +66,7 @@ impl LuaAstNode for LuaDocType {
                 | LuaSyntaxKind::TypeArray
                 | LuaSyntaxKind::TypeFun
                 | LuaSyntaxKind::TypeObject
+                | LuaSyntaxKind::TypeUnion
                 | LuaSyntaxKind::TypeBinary
                 | LuaSyntaxKind::TypeUnary
                 | LuaSyntaxKind::TypeConditional
@@ -92,6 +96,7 @@ impl LuaAstNode for LuaDocType {
             LuaSyntaxKind::TypeIndexAccess => Some(LuaDocType::IndexAccess(
                 LuaDocIndexAccessType::cast(syntax)?,
             )),
+            LuaSyntaxKind::TypeUnion => Some(LuaDocType::Union(LuaDocUnionType::cast(syntax)?)),
             LuaSyntaxKind::TypeBinary => Some(LuaDocType::Binary(LuaDocBinaryType::cast(syntax)?)),
             LuaSyntaxKind::TypeUnary => Some(LuaDocType::Unary(LuaDocUnaryType::cast(syntax)?)),
             LuaSyntaxKind::TypeConditional => Some(LuaDocType::Conditional(
@@ -419,6 +424,43 @@ impl LuaDocBinaryType {
         let left = children.next()?;
         let right = children.next()?;
         Some((left, right))
+    }
+}
+
+/// Flat, n-ary union (`A | B | C`). All type children are operands; the `|`
+/// tokens between them are direct token children and are not exposed as types.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LuaDocUnionType {
+    syntax: LuaSyntaxNode,
+}
+
+impl LuaAstNode for LuaDocUnionType {
+    fn syntax(&self) -> &LuaSyntaxNode {
+        &self.syntax
+    }
+
+    fn can_cast(kind: LuaSyntaxKind) -> bool
+    where
+        Self: Sized,
+    {
+        kind == LuaSyntaxKind::TypeUnion
+    }
+
+    fn cast(syntax: LuaSyntaxNode) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        if Self::can_cast(syntax.kind().into()) {
+            Some(Self { syntax })
+        } else {
+            None
+        }
+    }
+}
+
+impl LuaDocUnionType {
+    pub fn get_types(&self) -> LuaAstChildren<LuaDocType> {
+        self.children()
     }
 }
 

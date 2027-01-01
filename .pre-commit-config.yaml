@@ -1,10 +1,10 @@
 repos:
   - repo: local
     hooks:
-      - id: crate-paths
-        name: crate paths
+      - id: short-paths
+        name: short paths
         description: reject long crate paths in changed Rust files
-        entry: python lint/crate_paths.py check --changed
+        entry: python lint/short_paths.py check --root crates
         language: system
         types: [rust]
         pass_filenames: false

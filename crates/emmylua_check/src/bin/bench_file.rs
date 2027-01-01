@@ -45,7 +45,7 @@ fn main() {
         }
     }
 
-    let file_infos = collect_workspace_files(&workspace_folders, &analysis.emmyrc, None, None);
+    let file_infos = collect_workspace_files(&workspace_folders, analysis.emmyrc(), None, None);
     let files = file_infos
         .into_iter()
         .map(|f| (PathBuf::from(f.path), Some(f.content)))

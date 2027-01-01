@@ -4,6 +4,7 @@
 //! 类型定义, 直接父类型和成员均通过语义模型查询.
 //! Parts still missing from semantic (alias origin types, enum field unions, call operators) fall back to nominal checks.
 
+use super::comparison;
 use crate::InFiled;
 use crate::LuaType;
 use crate::LuaTypeDeclId;
@@ -23,7 +24,7 @@ pub struct TypeCheckContext<'db> {
     pub(super) strict_literals: bool,
     /// Constructors inside the checked expression exclude later writes.
     pub(super) source_range: Option<InFiled<rowan::TextRange>>,
-    pub(super) comparisons: std::rc::Rc<std::cell::RefCell<super::comparison::Comparisons>>,
+    pub(super) comparisons: std::rc::Rc<std::cell::RefCell<comparison::Comparisons>>,
 }
 
 impl<'db> TypeCheckContext<'db> {

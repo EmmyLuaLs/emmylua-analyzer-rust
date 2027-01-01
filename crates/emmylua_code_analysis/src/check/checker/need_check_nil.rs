@@ -1,13 +1,13 @@
 //! # need_check_nil - direct call / member access on a possibly nil prefix
 //!
-//! M0: if the call callee type is nullable or the index prefix is nullable, report NeedCheckNil;
-//! safe navigation (`?.`/`?:`) skips.
+//! M0: if the call callee type is nullable, the index prefix is nullable, or the operand of `#`
+//! or of arithmetic is nullable, report NeedCheckNil; safe navigation (`?.`/`?:`) skips.
 
-use std::rc::Rc;
+use emmylua_parser::{
+    BinaryOperator, LuaAssignStat, LuaAstNode, LuaBinaryExpr, LuaCallExpr, LuaExpr, LuaIndexExpr,
+    LuaUnaryExpr, PathTrait, UnaryOperator,
+};
 
-use emmylua_parser::{LuaAssignStat, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, PathTrait};
-
-use crate::LuaUnionType;
 use crate::semantic_model::SemanticModel;
 use crate::{DiagnosticCode, LuaType};
 
@@ -27,6 +27,10 @@ impl Checker for NeedCheckNilChecker {
             match expr {
                 LuaExpr::CallExpr(call_expr) => check_call(context, semantic_model, &call_expr),
                 LuaExpr::IndexExpr(index_expr) => check_index(context, semantic_model, &index_expr),
+                LuaExpr::BinaryExpr(binary_expr) => {
+                    check_arithmetic(context, semantic_model, &binary_expr);
+                }
+                LuaExpr::UnaryExpr(unary_expr) => check_unary(context, semantic_model, &unary_expr),
                 _ => {}
             }
         }
@@ -81,6 +85,82 @@ fn check_index(
             t!("%{name} may be nil", name = prefix.syntax().text()),
         );
     }
+}
+
+/// Arithmetic on nil raises, as indexing nil does. The operand's own flow type decides: the result
+/// type is built from that same type (`integer? - 1` is `integer`), so this is where its nil is
+/// reported. Concatenation and bitwise operators are left out, as in 0.25.1.
+fn check_arithmetic(
+    context: &mut CheckContext<'_>,
+    semantic_model: &SemanticModel<'_>,
+    binary_expr: &LuaBinaryExpr,
+) {
+    if !binary_expr.get_op_token().is_some_and(|op| {
+        matches!(
+            op.get_op(),
+            BinaryOperator::OpAdd
+                | BinaryOperator::OpSub
+                | BinaryOperator::OpMul
+                | BinaryOperator::OpDiv
+                | BinaryOperator::OpIDiv
+                | BinaryOperator::OpMod
+                | BinaryOperator::OpPow
+        )
+    }) {
+        return;
+    }
+    let Some((left, right)) = binary_expr.get_exprs() else {
+        return;
+    };
+    for operand in [left, right] {
+        check_arithmetic_operand(context, semantic_model, &operand);
+    }
+}
+
+/// `#x` raises on a nil `x` just as `x.y` does, and `-x` like `x - 1`.
+fn check_unary(
+    context: &mut CheckContext<'_>,
+    semantic_model: &SemanticModel<'_>,
+    unary_expr: &LuaUnaryExpr,
+) {
+    let Some(op) = unary_expr.get_op_token().map(|op| op.get_op()) else {
+        return;
+    };
+    let Some(operand) = unary_expr.get_expr() else {
+        return;
+    };
+    match op {
+        UnaryOperator::OpLen => {
+            let ty = prefix_type(semantic_model, &operand);
+            if ty.is_nullable() && !ty.is_nil() {
+                report_may_be_nil(context, &operand);
+            }
+        }
+        UnaryOperator::OpUnm => check_arithmetic_operand(context, semantic_model, &operand),
+        _ => {}
+    }
+}
+
+fn check_arithmetic_operand(
+    context: &mut CheckContext<'_>,
+    semantic_model: &SemanticModel<'_>,
+    operand: &LuaExpr,
+) {
+    let ty = value_type_at(semantic_model, operand);
+    // Only a value that may be nil: a bare `nil` operand is an inference gap far more often than
+    // nil arithmetic (a field of a `table` call result, `select` over unknown values), and its
+    // result type is unchanged, so nothing is hidden by skipping it.
+    if ty.is_nullable() && !ty.is_nil() {
+        report_may_be_nil(context, operand);
+    }
+}
+
+fn report_may_be_nil(context: &mut CheckContext<'_>, operand: &LuaExpr) {
+    context.add_diagnostic(
+        DiagnosticCode::NeedCheckNil,
+        operand.get_range(),
+        t!("%{name} may be nil", name = operand.syntax().text()),
+    );
 }
 
 /// Only accept RHS asserts in the same assignment statement to avoid incorrectly suppressing nil diagnostics across statements.
@@ -149,6 +229,18 @@ fn expr_access_path(expr: &LuaExpr) -> Option<String> {
     }
 }
 
+/// The flow-aware type of `expr` read as one value: a call's result list gives its first slot, as
+/// the VM reads an operand, so a call that may return nothing (`string|()`) may be nil here. Only
+/// a call is projected: another expression's type is already a value, and projecting a flow type
+/// built from a result list (`string.find(..) or n`) brings back a nil the flow had removed.
+fn value_type_at(semantic_model: &SemanticModel<'_>, expr: &LuaExpr) -> LuaType {
+    let ty = semantic_model.type_of_expr_at(expr.get_syntax_id(), expr.get_range().start());
+    if !matches!(expr, LuaExpr::CallExpr(_)) || !ty.contain_multi_return() {
+        return ty;
+    }
+    ty.get_result_slot_type(0).unwrap_or(ty)
+}
+
 /// Prefix type: name expressions use flow-sensitive type (after conditional narrowing); others use flow-aware expression type (including inline casts).
 /// VM inference for array indices may degrade to Unknown; here use `T | nil` as a fallback for `T[]` indexing.
 fn prefix_type(semantic_model: &SemanticModel<'_>, prefix: &LuaExpr) -> LuaType {
@@ -179,7 +271,7 @@ fn prefix_type(semantic_model: &SemanticModel<'_>, prefix: &LuaExpr) -> LuaType 
             ) {
                 base
             } else if semantic_model.strict_array_index() || base.is_nullable() {
-                LuaType::Union(Rc::new(LuaUnionType::from_vec(vec![base, LuaType::Nil])))
+                LuaType::optional(base)
             } else {
                 base
             }
@@ -187,7 +279,7 @@ fn prefix_type(semantic_model: &SemanticModel<'_>, prefix: &LuaExpr) -> LuaType 
         LuaType::Union(union) => {
             let mut types = Vec::new();
             let mut found = false;
-            for component in union.into_vec() {
+            for component in union.iter() {
                 if let LuaType::Array(array) = component {
                     let base = array.get_base().clone();
                     found = true;
@@ -199,15 +291,7 @@ fn prefix_type(semantic_model: &SemanticModel<'_>, prefix: &LuaExpr) -> LuaType 
                     }
                 }
             }
-            if found {
-                if types.len() == 1 {
-                    types.pop().expect("len checked")
-                } else {
-                    LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
-                }
-            } else {
-                ty
-            }
+            if found { LuaType::union(types) } else { ty }
         }
         _ => ty,
     }

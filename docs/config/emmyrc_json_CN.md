@@ -154,7 +154,9 @@ EmmyLua Analyzer Rust 推荐把配置写在项目根目录的 `.emmyrc.json` 中
     "localHint": true,
     "overrideHint": true,
     "metaCallHint": true,
-    "enumParamHint": false
+    "enumParamHint": false,
+    "endHint": true,
+    "endHintMinLines": 25
   },
   "hover": {
     "enable": true,
@@ -223,7 +225,7 @@ EmmyLua Analyzer Rust 推荐把配置写在项目根目录的 `.emmyrc.json` 中
 | `workspace` | 工作区目录、库目录、忽略规则 | `library`、`workspaceRoots`、`ignoreGlobs` |
 | `strict` | 更严格的类型和可见性约束 | `arrayIndex`、`requireExportGlobal` |
 | `format` | 外部格式化工具对接 | `externalTool`、`externalToolRangeFormat` |
-| `hint` | 内联提示 | `paramHint`、`localHint`、`enumParamHint` |
+| `hint` | 内联提示 | `paramHint`、`localHint`、`enumParamHint`、`endHint` |
 | `hover` | 悬浮说明 | `enable`、`customDetail` |
 | `references` | 引用查找 | `fuzzySearch`、`shortStringSearch` |
 
@@ -479,6 +481,8 @@ EmmyLua Analyzer Rust 推荐把配置写在项目根目录的 `.emmyrc.json` 中
 | `hint` | `overrideHint` | `true` | 覆写方法提示 |
 | `hint` | `metaCallHint` | `true` | 元表 `__call` 提示 |
 | `hint` | `enumParamHint` | `false` | 枚举字面量提示 |
+| `hint` | `endHint` | `true` | 在较长的代码块 `end` 后显示所属结构提示 |
+| `hint` | `endHintMinLines` | `25` | 显示 `end` 提示所需的最小行数 |
 | `hover` | `enable` | `true` | 启用悬浮说明 |
 | `hover` | `customDetail` | `null` | 自定义悬浮细节等级，通常为 `1` 到 `255` |
 | `inlineValues` | `enable` | `true` | 调试时显示内联值 |

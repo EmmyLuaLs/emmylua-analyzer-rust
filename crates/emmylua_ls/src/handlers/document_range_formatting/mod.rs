@@ -41,7 +41,7 @@ pub async fn on_range_formatting_handler(
     let extracted =
         match snapshot_query(context.analysis(), cancel_token.clone(), move |analysis| {
             let file_id = analysis.get_file_id(&uri)?;
-            let document = analysis.db.document(file_id)?;
+            let document = analysis.db().document(file_id)?;
             let file_path = Some(document.get_file_path().clone());
             let normalized_path = file_path
                 .as_deref()
@@ -131,7 +131,7 @@ pub async fn on_range_formatting_handler(
     let result = match snapshot_query(context.analysis(), cancel_token, move |analysis| {
         let model = analysis.semantic_model(file_id);
         let chunk = model.chunk()?;
-        let document = analysis.db.document(file_id)?;
+        let document = analysis.db().document(file_id)?;
         let config = build_workspace_formatter_config(
             file_path.as_deref(),
             params.options.tab_size as usize,

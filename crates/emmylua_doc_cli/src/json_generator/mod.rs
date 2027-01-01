@@ -33,7 +33,7 @@ pub fn generate_json(
         OutputDestination::Stdout => OutputDestination::Stdout,
     };
 
-    let data = export::export(&model, analysis.emmyrc.clone());
+    let data = export::export(&model, analysis.get_emmyrc());
 
     match output {
         OutputDestination::Stdout => {
