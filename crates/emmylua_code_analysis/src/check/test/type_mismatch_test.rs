@@ -237,3 +237,22 @@ fn test_write_to_global_member_declared_in_another_file() {
         );
     }
 }
+
+/// Writing a function to a global member another file declares with a plain value
+/// (`vim.o.operatorfunc`) is no second implementation; over a function it is.
+#[test]
+fn test_function_written_to_a_declared_global_member_is_not_a_duplicate() {
+    let declaring = "G = {}\n\n---@type string|function\nG.callback = ''\n\n\
+                     ---@type fun()\nG.run = function() end\n";
+    for (write, expected) in [
+        ("G.callback = function() end", 0),
+        ("G.run = function() end", 1),
+    ] {
+        let diagnostics = check_last_file(&[declaring, write]);
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::DuplicateSetField),
+            expected,
+            "{write}"
+        );
+    }
+}

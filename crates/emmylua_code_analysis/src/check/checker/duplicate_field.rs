@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 
 use emmylua_parser::{
-    LuaAssignStat, LuaAstNode, LuaClosureExpr, LuaSyntaxId, LuaSyntaxNode, LuaVarExpr,
+    LuaAssignStat, LuaAstNode, LuaClosureExpr, LuaSyntaxId, LuaSyntaxKind, LuaSyntaxNode,
+    LuaVarExpr,
 };
 
 use crate::DiagnosticCode;
@@ -152,6 +153,14 @@ fn check_cross_file_member_assign(
             let Some(module_facts) = semantic_model.file_facts_of(module_file) else {
                 continue;
             };
+            // A `---@type` on a plain value (`vim.o.operatorfunc = ""`, a `string|function`) declares
+            // the member: a function written to it implements it for the first time.
+            let implements = |member: &Member| {
+                member.value_syntax.is_some_and(|value| {
+                    member.doc_type_syntax.is_none()
+                        || value.get_kind() == LuaSyntaxKind::ClosureExpr
+                })
+            };
             let same_path = resolved.receiver.as_ref().is_some_and(|receiver| {
                 semantic_model
                     .members_of_receiver_key(receiver, &resolved.key)
@@ -160,7 +169,7 @@ fn check_cross_file_member_assign(
                         member.file_id == module_file
                             && module_facts
                                 .member_by_id(&member.id)
-                                .is_some_and(|member| member.value_syntax.is_some())
+                                .is_some_and(implements)
                     })
             });
             let original_definition = resolved.file_id == Some(module_file)
@@ -168,7 +177,7 @@ fn check_cross_file_member_assign(
                     .member_id
                     .as_ref()
                     .and_then(|id| module_facts.member_by_id(id))
-                    .is_some_and(|member| member.value_syntax.is_some());
+                    .is_some_and(implements);
             if !same_path && !original_definition {
                 continue;
             }
