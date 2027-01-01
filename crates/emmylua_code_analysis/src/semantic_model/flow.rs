@@ -4041,7 +4041,7 @@ fn resolve_callee_closure(
             let value_syntax = member.value_syntax?;
             let tree = model.syntax_tree_of(file_id)?;
             let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
-            emmylua_parser::LuaClosureExpr::cast(node)?;
+            LuaClosureExpr::cast(node)?;
             Some((file_id, value_syntax))
         }
         _ => None,

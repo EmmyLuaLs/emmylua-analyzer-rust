@@ -4808,7 +4808,11 @@ mod test {
             b('stale overload')
         "#;
         let diagnostics = param_mismatches(chained_reassignment);
-        assert_eq!(diagnostics.len(), 1, "{chained_reassignment}\n{diagnostics:#?}");
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "{chained_reassignment}\n{diagnostics:#?}"
+        );
         assert_eq!(diagnostics[0].code, DiagnosticCode::ParamTypeMismatch);
         assert_eq!(
             &chained_reassignment[diagnostics[0].range],
@@ -4822,7 +4826,11 @@ mod test {
             "#
         );
         let diagnostics = param_mismatches(&direct_member_bad);
-        assert_eq!(diagnostics.len(), 1, "{direct_member_bad}\n{diagnostics:#?}");
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "{direct_member_bad}\n{diagnostics:#?}"
+        );
         assert_eq!(diagnostics[0].code, DiagnosticCode::ParamTypeMismatch);
         assert_eq!(&direct_member_bad[diagnostics[0].range], "42");
 
