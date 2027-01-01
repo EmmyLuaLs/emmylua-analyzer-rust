@@ -3650,9 +3650,22 @@ fn expr_type_call(
             return shell;
         }
     }
-    match callee_closure_syntax(facts, prefix) {
-        Some(closure_syntax) => {
-            let mut slots = signature_returns(db, file, config, closure_syntax);
+    let own_closure = callee_closure_syntax(facts, prefix.clone());
+    let callee = match (own_closure, &prefix) {
+        (Some(closure_syntax), _) => Some((file, closure_syntax)),
+        (None, LuaExpr::IndexExpr(index_expr)) => {
+            member_closure_across_files(db, facts, file, config, index_expr)
+        }
+        _ => None,
+    };
+    match callee {
+        Some((callee_file, closure_syntax)) => {
+            let mut slots = signature_returns(db, callee_file, config, closure_syntax);
+            // The shell binds no call arguments, and a generic means nothing outside its own file:
+            // such a result of a closure found through its owner stays unknown.
+            if own_closure.is_none() && slots.iter().any(mentions_generic) {
+                return TypeShell::None;
+            }
             if slots.is_empty() {
                 TypeShell::None
             } else if slots.len() == 1 {
@@ -3675,6 +3688,105 @@ fn expr_type_call(
             TypeShell::None
         }
     }
+}
+
+fn mentions_generic(shell: &TypeShell) -> bool {
+    match shell {
+        TypeShell::Generic(_) | TypeShell::StrTpl(_) => true,
+        TypeShell::Multi(items) | TypeShell::Tuple(items) | TypeShell::Union(items) => {
+            items.iter().any(mentions_generic)
+        }
+        TypeShell::Array(base) | TypeShell::Variadic(base) | TypeShell::Repeat(base) => {
+            mentions_generic(base)
+        }
+        TypeShell::GenericInstance(instance) => instance.args.iter().any(mentions_generic),
+        TypeShell::Function(fun) => {
+            mentions_generic(&fun.returns)
+                || fun.params.iter().any(mentions_generic)
+                || fun.returns_multi.iter().any(mentions_generic)
+        }
+        _ => false,
+    }
+}
+
+/// The closure behind a member call whose function lives in another file (`req.f()` with
+/// `function M.f() ... end` in the required module). A closure-valued member's shell is a bare
+/// `function`, so its returns come from the closure's own signature in its declaring file;
+/// without this, an undocumented `function V.f() return req.g() end` returned unknown.
+fn member_closure_across_files(
+    db: &SemanticDatabase,
+    facts: &FileFacts,
+    file: FileId,
+    config: &Emmyrc,
+    index_expr: &LuaIndexExpr,
+) -> Option<(FileId, LuaSyntaxId)> {
+    let closure_of = |file_id: FileId, member_id: &SemanticId| {
+        let member_facts = db.file_facts_of(file_id)?;
+        let member = member_facts.member_by_id(member_id)?;
+        let value_syntax = member.value_syntax?;
+        let signature = member_facts.signature_by_closure(value_syntax)?;
+        // The shell binds no call arguments, so it cannot choose between `---@overload`s.
+        let docs = signature.docs.as_ref();
+        if docs.is_some_and(|docs| !docs.overloads.is_empty()) {
+            return None;
+        }
+        // Under `---@field get fun(): string?` the body of `get` alone (`return "x"`) is too narrow.
+        if docs.is_none_or(|docs| docs.returns.is_empty() && docs.return_overload_rows.is_empty())
+            && let LuaMemberKey::Name(name) = &member.key
+            && resolve_owner_set(db, member.owner.clone())
+                .into_iter()
+                .flat_map(|owner| members_of_owner_named(db, owner, name.clone()).to_vec())
+                .any(|other| {
+                    db.file_facts_of(other.file_id)
+                        .and_then(|facts| facts.member_by_id(&other.id))
+                        .is_some_and(|other| matches!(other.source, MemberSource::DocField))
+                })
+        {
+            return None;
+        }
+        // `---@version` hides the closure from other runtimes (`table.maxn` in 5.3), as
+        // member selection does: its returns must not type the call either.
+        let versions = signature.docs.as_ref().map(|docs| docs.versions.as_slice());
+        if let (Some(version), Some(versions)) = (db.lua_version(), versions)
+            && !versions.is_empty()
+            && !versions.iter().any(|condition| condition.check(&version))
+        {
+            return None;
+        }
+        Some((file_id, value_syntax))
+    };
+    let member_use = facts.member_use(index_expr.get_syntax_id())?;
+    if let Some(member_id) = resolve_member_id(db, facts, member_use)
+        && let SemanticId::Member(location) = &member_id
+        && let Some(closure) = closure_of(location.file_id, &member_id)
+    {
+        return Some(closure);
+    }
+    // Not found by its path: look on what the prefix's type names, as `expr_type_index` does.
+    let name = member_use.key.to_path();
+    let prefix = index_expr.get_prefix_expr()?.get_syntax_id();
+    let prefix_shell = expr_type_of(db, file, config, prefix);
+    let prefixes = match &prefix_shell {
+        TypeShell::Union(members) => members.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    prefixes
+        .iter()
+        .filter_map(|prefix| match prefix {
+            TypeShell::Table(table_id) => Some(SemanticId::member(
+                FileId::new(table_id.file_id),
+                TextRange::new(TextSize::from(table_id.start), TextSize::from(table_id.end)),
+            )),
+            TypeShell::Named(type_name) => Some(SemanticId::name(type_name.clone())),
+            _ => None,
+        })
+        .flat_map(|owner| resolve_owner_set(db, owner))
+        .find_map(|owner| {
+            members_of_owner(db, owner)
+                .iter()
+                .filter(|member| member.name == name)
+                .find_map(|member| closure_of(member.file_id, &member.id))
+        })
 }
 
 fn member_type_via_owner(
