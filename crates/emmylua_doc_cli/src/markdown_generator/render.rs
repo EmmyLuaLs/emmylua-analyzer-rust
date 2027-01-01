@@ -9,15 +9,22 @@ fn render_param_type(model: &DocModel, ty: Option<&LuaType>) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-/// A function's parameter and return-value rows.
-pub type FunctionDetails = (Vec<MemberParam>, Vec<MemberParam>);
+/// Rendered parameter, return-value and raises rows of a function.
+#[derive(Debug, Default)]
+pub struct FunctionDetails {
+    pub params: Vec<MemberParam>,
+    pub returns: Vec<MemberParam>,
+    pub return_overloads: Vec<Vec<MemberParam>>,
+    pub raises: Vec<MemberParam>,
+}
 
-/// Extracts parameter and return-value rows for a function member.
+/// Extracts parameter, return-value and raises rows for a function member.
 ///
-/// Signature-backed functions use their explicit `---@param` / `---@return`
-/// annotations, so type-only and described entries stay visible while inferred
-/// returns do not leak into the detail table. `DocFunction` members (for example
-/// `---@field add fun(a: number): number`) fall back to the function type itself.
+/// Signature-backed functions use their explicit `---@param` / `---@return` /
+/// `---@raises` annotations, so type-only and described entries stay visible
+/// while inferred returns do not leak into the detail table. `DocFunction`
+/// members (for example `---@field add fun(a: number): number`) fall back to
+/// the function type itself.
 pub fn function_details_md(
     model: &DocModel,
     typ: &LuaType,
@@ -44,17 +51,54 @@ pub fn function_details_md(
             description: ret.description.clone(),
         })
         .collect::<Vec<_>>();
+    let mut return_overloads = details
+        .return_overloads
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|ret| MemberParam {
+                    name: ret.name.clone(),
+                    type_text: render_param_type(model, ret.ty.as_ref()),
+                    description: ret.description.clone(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut raises = details
+        .raises
+        .iter()
+        .map(|raise| MemberParam {
+            name: raise.name.clone(),
+            type_text: render_param_type(model, raise.ty.as_ref()),
+            description: raise.description.clone(),
+        })
+        .collect::<Vec<_>>();
 
     if let Some(links) = links {
-        for param in params.iter_mut().chain(returns.iter_mut()) {
-            param.description = param
+        for row in params
+            .iter_mut()
+            .chain(returns.iter_mut())
+            .chain(raises.iter_mut())
+        {
+            row.description = row
+                .description
+                .as_deref()
+                .map(|description| links.rewrite_markdown(description));
+        }
+        for ret in return_overloads.iter_mut().flatten() {
+            ret.description = ret
                 .description
                 .as_deref()
                 .map(|description| links.rewrite_markdown(description));
         }
     }
 
-    Some((params, returns))
+    Some(FunctionDetails {
+        params,
+        returns,
+        return_overloads,
+        raises,
+    })
 }
 
 /// Renders the `---@overload` signatures of a signature-backed function as

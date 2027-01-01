@@ -15,18 +15,27 @@ struct CountingAlloc;
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: every method forwards the exact allocation contract to the system
+// allocator and only adds an atomic counter; no memory is retained or freed
+// differently from `System`.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `layout` is supplied by the caller of `GlobalAlloc::alloc`
+        // and is forwarded unchanged.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr`/`layout` come from a previous allocation that was
+        // fulfilled by `System.alloc`/`System.realloc` with the same layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: forwarded unchanged from the `GlobalAlloc::realloc`
+        // contract to the matching system allocator.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }

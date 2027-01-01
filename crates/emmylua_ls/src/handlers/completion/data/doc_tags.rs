@@ -7,6 +7,7 @@ pub const DOC_TAGS: &[&str] = &[
     "type",
     "param",
     "return",
+    "raises",
     "generic",
     "see",
     "deprecated",

@@ -95,6 +95,24 @@ EmmyLua 提供了业界领先的智能代码补全功能，不仅支持基础的
 - 📊 **表字段**: 字段类型、访问权限、继承关系
 - 📦 **模块信息**: 导出内容、依赖关系、版本信息
 
+### 整数位标志枚举
+
+使用 `---@enum (flags)` 声明整数位掩码。分析器接受零和所有已声明位的组合。在下例中，给 `access` 赋值 `2` 会报告类型不匹配，因为掩码中没有值为 `2` 的位。
+
+```lua
+---@enum (flags) Permission
+local Bits = { None = 0, Read = 1, Write = 4, Both = 5 }
+
+---@type Permission
+local access = 5
+access = Bits.Read | Bits.Write
+access = access & ~Bits.Write
+```
+
+将鼠标悬停在 `5` 上可以查看每个标志的状态。`Both` 需要两个位都置位，`None` 只在值为零时生效。补全会推荐 `Bits.Read` 等表达式。当表不在当前作用域、被同名变量遮蔽、被重新赋值或是 `---@meta` 文件中的局部表时，补全会插入对应的数值。
+
+编辑器可以在带符号的整数字面量处使用 LSP `TextDocumentPositionParams` 参数发送 `emmy/flags` 请求。返回结果包含字面量范围 `range`、枚举名 `name`、当前值 `value` 和标志数组 `flags`。每个标志包含 `name`、`value` 和可选的 `description`。所有数值都以十进制字符串表示，以保留完整的 64 位有符号整数精度。将 `-9223372036854775808` 写回 Lua 时，请使用 `0x8000000000000000`，以便 Lua 将其解析为整数。如果无法明确识别可编辑的字面量，服务器返回 `null`。替换前请确认文档版本未变，并保留未知位。
+
 ### 🚀 高级特性
 
 <div align="center">
@@ -449,6 +467,7 @@ local const_value = 42    -- 常量：普通显示
 | **📊 变量类型** | 显示变量的推断类型 | `local count: number` |
 | **🔄 重写标记** | 标记重写的父类方法 | `override function()` |
 | **⚡ 异步调用** | 标记 await 异步调用 | `await coroutine()` |
+| **🔚 代码块结束标记** | 在较长代码块的 `end` 后提示所属结构 | `end -- if ready` |
 
 #### ⚙️ **配置控制**
 
@@ -459,7 +478,9 @@ local const_value = 42    -- 常量：普通显示
     "paramHint": true,
     "indexHint": true,
     "localHint": false,
-    "overrideHint": true
+    "overrideHint": true,
+    "endHint": true,
+    "endHintMinLines": 25
   }
 }
 ```

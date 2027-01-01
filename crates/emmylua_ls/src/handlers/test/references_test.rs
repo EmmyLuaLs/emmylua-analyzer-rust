@@ -33,6 +33,91 @@ mod tests {
         Ok(())
     }
 
+    #[gtest]
+    fn test_local_numeric_for_control_variable_scope() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+                local <??>i = 0
+                for i = i, 10 do
+                    print(i)
+                end
+                print(i)
+            "#,
+            vec![],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 1,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 2,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 5,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_local_generic_for_control_variable_scope() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+                local <??>k, v = "outer", "outer"
+                for k, v in pairs(k) do
+                    print(k, v)
+                end
+                print(k, v)
+            "#,
+            vec![],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 1,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 2,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 5,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_local_for_control_variable_references_are_body_only() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+                for <??>i = 1, 10 do
+                    print(i)
+                end
+                print(i)
+            "#,
+            vec![],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 1,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 2,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
     // M3 batch 2 retirement: module export alias following (`export.flush = flush` → `require("mod").flush`
     // binding chain) requires cross-file alias chain queries at the semantic layer; see migration notes §M3.
     #[gtest]
@@ -265,6 +350,87 @@ mod tests {
                 VirtualLocation {
                     file: "".to_string(),
                     line: 2,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 3,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_goto_label_references_stay_in_their_block() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+                do
+                    goto done
+                    ::do<??>ne::
+                end
+                do
+                    goto done
+                    ::done::
+                end
+            "#,
+            vec![],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 2,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 3,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_goto_label_references_respect_inner_shadowing() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+                ::done::
+                do
+                    ::do<??>ne::
+                    goto done
+                end
+                goto done
+            "#,
+            vec![],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 3,
+                },
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 4,
+                },
+            ],
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_goto_label_references_reach_outer_block() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_references(
+            r#"
+                ::out<??>er::
+                if cond then
+                    goto outer
+                end
+            "#,
+            vec![],
+            vec![
+                VirtualLocation {
+                    file: "".to_string(),
+                    line: 1,
                 },
                 VirtualLocation {
                     file: "".to_string(),

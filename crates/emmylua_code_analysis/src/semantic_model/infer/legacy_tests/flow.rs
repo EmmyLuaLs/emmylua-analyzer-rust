@@ -4975,6 +4975,24 @@ _ = a[2]
     }
 
     #[test]
+    fn test_table_literal_union_missing_member_keeps_components_on_truthy_guard() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@param flag boolean
+            local function pick(flag)
+                local value = flag and { a = 1 } or { b = 2 }
+                both = value
+                if value.a then
+                    kept = value
+                end
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("kept"), ws.expr_ty("both"));
+    }
+
+    #[test]
     fn test_runtime_member_read_before_its_write_keeps_declared_field() {
         let mut ws = VirtualWorkspace::new();
         let mut emmyrc = ws.get_emmyrc();

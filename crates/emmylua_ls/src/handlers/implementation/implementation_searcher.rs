@@ -1,5 +1,3 @@
-use std::sync::Mutex;
-
 use emmylua_code_analysis::{DeclKind, SemanticDatabase, SemanticId, SemanticModel};
 use emmylua_parser::{
     LuaAssignStat, LuaAstNode, LuaDocTagField, LuaExpr, LuaFuncStat, LuaIndexExpr, LuaStat,
@@ -41,12 +39,12 @@ fn search_member_implementations(
     let mut ranges = member_reference_ranges(db, member, true);
     // Other definition sites of the same member key (`@field` / table field / runtime assignment / method implementation) are also implementation positions.
     if let Some(key_text) = member_key_text(db, member) {
-        let discovered = Mutex::new(Vec::new());
-        db.parallel_for_each_file(|file_id, model| {
+        let mut discovered = Vec::new();
+        for file_id in db.file_ids() {
+            let model = SemanticModel::new(db, file_id);
             let Some(members) = model.members() else {
-                return;
+                continue;
             };
-            let mut discovered = discovered.lock().expect("implementation locations lock");
             for m in members.iter() {
                 if m.key.to_path() == key_text
                     && let Some(key_range) = m.id.member_key_range()
@@ -55,10 +53,7 @@ fn search_member_implementations(
                     discovered.push((file_id, key_range));
                 }
             }
-        });
-        let mut discovered = discovered
-            .into_inner()
-            .expect("implementation locations lock");
+        }
         discovered.sort_by_key(|(file_id, _)| file_id.id);
         ranges.extend(discovered);
     }
@@ -158,19 +153,18 @@ fn search_decl_implementations(
         let decl_info = model.file_facts()?.decl_by_id(decl)?;
         if matches!(decl_info.kind, DeclKind::Global) {
             let name = decl_info.name.clone();
-            let matched = Mutex::new(Vec::new());
-            db.parallel_for_each_file(|file_id, file_model| {
+            let mut matched = Vec::new();
+            for file_id in db.file_ids() {
+                let file_model = SemanticModel::new(db, file_id);
                 let Some(facts) = file_model.file_facts() else {
-                    return;
+                    continue;
                 };
-                let mut matched = matched.lock().expect("implementation locations lock");
                 for d in &facts.decls {
                     if d.name == name && matches!(d.kind, DeclKind::Global) {
                         matched.push((file_id, d.name_range));
                     }
                 }
-            });
-            let mut matched = matched.into_inner().expect("implementation locations lock");
+            }
             matched.sort_by_key(|(file_id, _)| file_id.id);
             for (file_id, range) in matched {
                 if let Some(location) = make_location(db, file_id, range)
