@@ -982,6 +982,18 @@ pub(super) fn type_of_expr_at_node(
                 if member_ty.is_never() {
                     return Ok(apply_casts(member_ty));
                 }
+                let guarded =
+                    |ty: LuaType| guarded_index_type(model, index_expr, offset, &ty).unwrap_or(ty);
+                // Where the trace gives no type, the declared type stands in for it. That one has
+                // not met the guards of this read yet.
+                let value_is_unknown = member_ty.is_unknown();
+                let stand_in = |declared: LuaType| {
+                    if value_is_unknown {
+                        guarded(declared)
+                    } else {
+                        declared
+                    }
+                };
                 // Old semantics use `LuaType::Signature` to represent the closure member's definition site;
                 // flow-sensitive member values also keep that identity, matching the VM's member access path.
                 if matches!(member_ty, LuaType::Function)
@@ -1042,7 +1054,7 @@ pub(super) fn type_of_expr_at_node(
                         {
                             remove_type(prefix_member_ty, &LuaType::Nil)
                         } else {
-                            prefix_member_ty
+                            stand_in(prefix_member_ty)
                         };
                         return Ok(apply_casts(ty));
                     }
@@ -1122,12 +1134,10 @@ pub(super) fn type_of_expr_at_node(
                         && (member_type_more_specific(model, &prefix_member_ty, &member_ty)
                             || matches!(&prefix_ty, LuaType::Generic(_)))
                     {
-                        return Ok(apply_casts(prefix_member_ty));
+                        return Ok(apply_casts(stand_in(prefix_member_ty)));
                     }
                 }
-                let member_ty =
-                    guarded_index_type(model, index_expr, offset, &member_ty).unwrap_or(member_ty);
-                return Ok(apply_casts(member_ty));
+                return Ok(apply_casts(guarded(member_ty)));
             }
             // Inside a `#d == n` branch, `d[1]` no longer carries nil when the array length is known.
             if let Some(known_ty) = array_index_with_known_len(model, index_expr, offset) {

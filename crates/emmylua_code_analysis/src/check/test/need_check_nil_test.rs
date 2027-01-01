@@ -34,6 +34,49 @@ mod test {
         }
     }
 
+    /// A guard narrows the declared type of a field also where the value last written to it is not
+    /// known: by an unknown write, or because the file only ever sets the field to `nil`.
+    #[test]
+    fn a_guard_narrows_a_field_whose_written_value_is_unknown() {
+        let reported = |body: &str| {
+            !VirtualWorkspace::new().has_no_diagnostic(
+                DiagnosticCode::NeedCheckNil,
+                &format!(
+                    r#"
+                    ---@class Pipe
+                    ---@field pipe? string
+                    local P = {{}}
+                    local M = {{}}
+                    ---@type string?
+                    M.state = nil
+                    function P:f(e) {body} end
+                    "#
+                ),
+            )
+        };
+        for body in [
+            "self.pipe = e if self.pipe then self.pipe:len() end",
+            "self.pipe = e and g() or nil if self.pipe then self.pipe:len() end",
+            "self.pipe = e if not self.pipe then return end self.pipe:len()",
+            "if M.state then M.state:len() end",
+            "if e == nil then e = {} end if M.state then M.state:len() end",
+            "if e then print(e) else print(1) end if M.state then M.state:len() end",
+            "if M.state then if e == nil then e = {} end M.state:len() end",
+            "if e then print(e) end if not M.state then return end M.state:len()",
+        ] {
+            assert!(!reported(body), "{body}");
+        }
+        // Without a guard on every path, or with a write after it, the read is still reported.
+        for body in [
+            "self.pipe = e self.pipe:len()",
+            "if self.pipe then self.pipe = e self.pipe:len() end",
+            "if e then print(e) end M.state:len()",
+            "if e then if not M.state then return end end M.state:len()",
+        ] {
+            assert!(reported(body), "{body}");
+        }
+    }
+
     // 泛型字段最近写入的 nil 不能被接收者的声明类型覆盖.
     #[test]
     fn test_generic_member_write_preserves_nil() {
