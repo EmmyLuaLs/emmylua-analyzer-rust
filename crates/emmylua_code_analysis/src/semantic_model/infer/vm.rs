@@ -639,6 +639,8 @@ impl<'a> InferVm<'a> {
                 && let Some(info) = facts.decl_by_id(&decl)
                 && matches!(info.kind, DeclKind::Local { is_iter: false, .. })
                 && info.value_expr_syntax.is_none()
+                // The unknown value may be one assigned to it.
+                && !info.has_write
                 && info.doc_type_syntax.is_none()
                 && info.module_path.is_none()
                 && !info.owner_syntax.is_some_and(|owner| {
@@ -4387,8 +4389,8 @@ fn type_fully_covered_by(model: &SemanticModel, ty: &LuaType, target: &LuaType) 
     if is_empty_table_literal(model, ty) {
         return empty_table_fully_covered_by(model, target);
     }
-    // An unknown target accepts anything, but `x or nil` may still be the nil.
-    if ty.is_nil() && target.is_unknown() {
+    // An unknown part of the target accepts anything, but `x or nil` may still be the nil.
+    if ty.is_nullable() && target.components().any(LuaType::is_unknown) {
         return false;
     }
     // When the target is a literal constant, only the exact same constant covers it, so

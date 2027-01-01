@@ -98,9 +98,14 @@ mod test {
         // The nil a use must check is still there.
         for body in [
             "local v = z.f() or nil\n return v.x",
+            "local v = z.f() or maybe()\n return v.x",
+            "local v = z.f() and maybe() or nil\n return v.x",
             "return (z.f() or nil).x",
         ] {
-            let source = format!("local function f(z)\n {body}\nend\nreturn f");
+            let source = format!(
+                "---@return table?\nlocal function maybe() end\n\
+                 local function f(z)\n {body}\nend\nreturn f"
+            );
             let mut ws = VirtualWorkspace::new();
             assert!(
                 !ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),

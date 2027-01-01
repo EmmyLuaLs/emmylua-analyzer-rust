@@ -1,3 +1,5 @@
+use emmylua_parser::{BinaryOperator, LuaReturnStat};
+
 use crate::semantic_model::infer::vm::expand_callable_types_in_model;
 use crate::semantic_model::type_check::TypeCheckFailReason;
 use crate::types::TypeShell;
@@ -342,17 +344,23 @@ impl<'db> SemanticModel<'db> {
                 ret = rich;
             }
         }
-        // Shell results can retain a forwarded call's generic without binding it.
-        // Complete that inferred return with the VM, while keeping declared contracts.
+        // Shell results can retain a forwarded call's generic without binding it, or cannot tell what
+        // an `and`/`or` gives. Complete that inferred return with the VM, while keeping declared
+        // contracts. (A function of this file without docs: its callers ask the VM themselves.)
+        let untold = ret.is_unknown()
+            && (signature.docs.is_some() || file_id != self.view.file_id())
+            && self.returns_logical_result(file_id, closure_syntax);
         if signature.docs.as_ref().is_none_or(|docs| {
             docs.returns.is_empty()
                 && docs.return_overloads.is_empty()
                 && docs.overloads.is_empty()
                 && docs.return_cast.is_none()
-        }) && return_shells.iter().any(has_generic_result)
+        }) && (untold || return_shells.iter().any(has_generic_result))
         {
             let inferred = infer::closure_return_lua(&self.model_for(file_id), closure_syntax);
-            if !matches!(inferred, LuaType::Unknown | LuaType::Any) {
+            // `unknown?` would tell less than the unknown it replaces.
+            let partly_known = untold && inferred.components().any(LuaType::is_unknown);
+            if !matches!(inferred, LuaType::Unknown | LuaType::Any) && !partly_known {
                 ret = inferred;
             }
         }
@@ -363,6 +371,33 @@ impl<'db> SemanticModel<'db> {
             ret = infer::vm::replace_self_type(&ret, &owner_ty);
         }
         ret
+    }
+    /// Whether the closure returns the value of an `and`/`or`.
+    fn returns_logical_result(&self, file_id: FileId, closure_syntax: LuaSyntaxId) -> bool {
+        let Some(tree) = self.syntax_tree_of(file_id) else {
+            return false;
+        };
+        let Some(closure) = closure_syntax
+            .to_node_from_root(&tree.get_red_root())
+            .and_then(LuaClosureExpr::cast)
+        else {
+            return false;
+        };
+        closure
+            .descendants::<LuaReturnStat>()
+            .filter(|ret| {
+                ret.ancestors::<LuaClosureExpr>()
+                    .next()
+                    .is_some_and(|owner| owner.get_syntax_id() == closure_syntax)
+            })
+            .flat_map(|ret| ret.get_expr_list().collect::<Vec<_>>())
+            .any(|expr| {
+                matches!(expr, LuaExpr::BinaryExpr(binary)
+                if binary.get_op_token().is_some_and(|op| matches!(
+                    op.get_op(),
+                    BinaryOperator::OpAnd | BinaryOperator::OpOr
+                )))
+            })
     }
     /// Use the same call-operator signature for inference and diagnostics.
     pub(crate) fn call_operator_type(&self, file_id: FileId, op: &OperatorDef) -> LuaFunctionType {
