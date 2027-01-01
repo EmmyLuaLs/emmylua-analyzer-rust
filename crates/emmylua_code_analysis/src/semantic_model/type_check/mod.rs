@@ -31,8 +31,9 @@ pub(crate) use func_type::function_param_pairs;
 pub(crate) use simple_type::table_index_accepts;
 
 use crate::semantic_model::SemanticModel;
-use crate::semantic_model::type_eval::expand_alias_head;
+use crate::semantic_model::type_eval::{expand_alias_branches, expand_alias_head};
 use crate::{InFiled, LuaMemberKey, LuaObjectType, LuaType, SemanticId, TypeDef, TypeDefKind};
+use std::collections::HashSet;
 
 pub type TypeCheckResult = Result<(), TypeCheckFailReason>;
 
@@ -208,17 +209,68 @@ fn check_general_type_compact_inner(
     source: &LuaType,
     compact_type: &LuaType,
 ) -> TypeCheckResult {
+    // A flag constant behaves like its exact integer in comparisons. Its
+    // declaration only determines how to propagate the enum through operators.
+    if let LuaType::FlagConst(_, value) = source {
+        return check_general_type_compact(context, &LuaType::IntegerConst(*value), compact_type);
+    }
+    if let LuaType::FlagConst(_, value) = compact_type {
+        return check_general_type_compact(context, source, &LuaType::IntegerConst(*value));
+    }
     for (is_source, ty) in [(true, source), (false, compact_type)] {
-        if let LuaType::Ref(id) | LuaType::Def(id) = ty
-            && let Some(def) = context.type_def_of(id)
-            && def.kind == TypeDefKind::Enum
-            && !matches!(
-                if is_source { compact_type } else { source },
-                LuaType::Table | LuaType::TableConst(_)
-            )
-            && let Some(values) =
-                context.require_complete(|| enum_value_type(context.model, &def))?
+        let (LuaType::Ref(id) | LuaType::Def(id)) = ty else {
+            continue;
+        };
+        let Some(def) = context.type_def_of(id) else {
+            continue;
+        };
+        let other = if is_source { compact_type } else { source };
+        if def.kind != TypeDefKind::Enum {
+            continue;
+        }
+        if matches!(other, LuaType::Table | LuaType::TableConst(_)) {
+            if def.flags.enum_flags && context.model.flag_enum(ty).is_some() {
+                return Err(context.mismatch(source, compact_type));
+            }
+            continue;
+        }
+        // A flags enum includes zero and every submask, not just the named
+        // members. Keep it intact while distributing over either union.
+        if def.flags.enum_flags
+            && let Some(flags) = context.model.flag_enum(ty)
         {
+            if is_source {
+                match other {
+                    LuaType::Integer | LuaType::Number => return Ok(()),
+                    LuaType::IntegerConst(n) | LuaType::DocIntegerConst(n) => {
+                        return if flags.mask == 0 && *n == 0 {
+                            Ok(())
+                        } else {
+                            Err(context.mismatch(source, compact_type))
+                        };
+                    }
+                    LuaType::Union(_)
+                        if flag_mask_covered_by_union(context.model, flags.mask, other) =>
+                    {
+                        return Ok(());
+                    }
+                    _ => continue,
+                }
+            }
+            let bits = match source {
+                LuaType::IntegerConst(n) | LuaType::DocIntegerConst(n) => Some(*n),
+                LuaType::Union(_) | LuaType::Variadic(_) => continue,
+                _ => context.model.flag_enum(source).map(|from| from.mask),
+            };
+            if let Some(bits) = bits {
+                return if flags.contains(bits) {
+                    Ok(())
+                } else {
+                    Err(context.mismatch(source, compact_type))
+                };
+            }
+        }
+        if let Some(values) = context.require_complete(|| enum_value_type(context.model, &def))? {
             return if is_source {
                 check_general_type_compact(context, &values, compact_type)
             } else {
@@ -545,7 +597,63 @@ fn def_extends_ctx(
     false
 }
 
+/// A target flag mask covers all its submasks. Only explicit literals
+/// require checking smaller values individually, so even a 64-bit mask
+/// visits at most 64 children per literal instead of 2^64 combinations.
+fn flag_mask_covered_by_union(model: &SemanticModel, mask: i64, target: &LuaType) -> bool {
+    let Some(LuaType::Union(union)) = expand_alias_branches(model, target) else {
+        return false;
+    };
+    let mut masks = Vec::new();
+    let mut literals = HashSet::new();
+    for ty in union.iter() {
+        if let Some(n) = ty.as_integer_const() {
+            literals.insert(n);
+        } else if let Some(flags) = model.flag_enum(ty) {
+            masks.push(flags);
+        } else if let LuaType::Ref(id) | LuaType::Def(id) = ty
+            && let Some(def) = model.type_def_of(id)
+            && def.kind == TypeDefKind::Enum
+            && let Some(values) = enum_value_type(model, &def)
+        {
+            match values {
+                LuaType::Union(values) => {
+                    literals.extend(values.iter().filter_map(LuaType::as_integer_const))
+                }
+                value => literals.extend(value.as_integer_const()),
+            }
+        }
+    }
+    let mut pending = vec![mask];
+    let mut seen = HashSet::new();
+    while let Some(n) = pending.pop() {
+        if !seen.insert(n) || masks.iter().any(|mask| mask.contains(n)) {
+            continue;
+        }
+        if !literals.contains(&n) {
+            return false;
+        }
+        let mut bits = n;
+        while bits != 0 {
+            let bit = 1_i64 << bits.trailing_zeros();
+            pending.push(n ^ bit);
+            bits ^= bit;
+        }
+    }
+    true
+}
+
 fn enum_value_type(model: &SemanticModel, def: &TypeDef) -> Option<LuaType> {
+    if def.flags.enum_flags
+        && let Some(flags) = model.flag_enum(&model.type_def_ref(def))
+    {
+        return Some(LuaType::union(
+            flags
+                .members
+                .iter()
+                .map(|entry| LuaType::IntegerConst(entry.value)),
+        ));
+    }
     let owner = model.enum_table_owner(def)?;
     let mut values = Vec::new();
     for member_ref in model.members_of_owner(&owner).iter() {

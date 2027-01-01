@@ -1,0 +1,9 @@
+_version: 2
+hover.flags.header:
+  en: "| Flag | Mask | State |"
+  zh_CN: "| 标志 | 掩码 | 状态 |"
+  zh_HK: "| 旗標 | 遮罩 | 狀態 |"
+hover.flags.unknownBits:
+  en: "Unknown bits `%{bits}`"
+  zh_CN: "未知位 `%{bits}`"
+  zh_HK: "未知位元 `%{bits}`"

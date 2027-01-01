@@ -27,7 +27,9 @@ impl Checker for LocalConstReassignChecker {
         let root = tree.map(|t| t.get_red_root());
         for decl in decls {
             let (is_const, is_iter) = match decl.kind {
-                DeclKind::Local { is_const, is_iter } => (is_const, is_iter),
+                DeclKind::Local {
+                    is_const, is_iter, ..
+                } => (is_const, is_iter),
                 _ => continue,
             };
             if !is_const && !is_iter {

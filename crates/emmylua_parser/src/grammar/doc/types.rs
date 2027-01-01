@@ -1,5 +1,5 @@
 use crate::{
-    UNARY_TYPE_PRIORITY,
+    SourceRange, UNARY_TYPE_PRIORITY,
     grammar::DocParseResult,
     kind::{LuaOpKind, LuaSyntaxKind, LuaTokenKind, LuaTypeBinaryOperator, LuaTypeUnaryOperator},
     lexer::LuaDocLexerState,
@@ -11,6 +11,15 @@ use super::tag::parse_generic_decl_list;
 use super::{expect_token, if_token_bump, parse_description};
 
 pub fn parse_type(p: &mut LuaDocParser) -> DocParseResult {
+    if !p.try_enter_recursion() {
+        return Err(p.report_recursion_limit());
+    }
+    let result = parse_type_impl(p);
+    p.leave_recursion();
+    result
+}
+
+fn parse_type_impl(p: &mut LuaDocParser) -> DocParseResult {
     if p.current_token() == LuaTokenKind::TkDocContinueOr {
         return parse_multi_line_union_type(p);
     }
@@ -104,6 +113,15 @@ fn parse_extends_conditional_type(
 // keyof <type>, -1
 // <type> | <type> , <type> & <type>, <type> in keyof <type>
 fn parse_sub_type(p: &mut LuaDocParser, limit: i32) -> DocParseResult {
+    if !p.try_enter_recursion() {
+        return Err(p.report_recursion_limit());
+    }
+    let result = parse_sub_type_impl(p, limit);
+    p.leave_recursion();
+    result
+}
+
+fn parse_sub_type_impl(p: &mut LuaDocParser, limit: i32) -> DocParseResult {
     let uop = LuaOpKind::to_type_unary_operator(p.current_token());
     let mut cm = if uop != LuaTypeUnaryOperator::None {
         let range = p.current_token_range();
@@ -138,33 +156,61 @@ pub fn parse_binary_operator(
         && bop != LuaTypeBinaryOperator::Extends
         && bop.get_priority().left > limit
     {
-        let range = p.current_token_range();
-        let m = cm.precede(p, LuaSyntaxKind::TypeBinary);
+        // Union is associative and can contain thousands of alternatives. Build
+        // one flat node instead of nesting a `TypeBinary` per `|`; a left-deep
+        // tree would overflow the stack when dropped or recursively visited.
+        if bop == LuaTypeBinaryOperator::Union {
+            let m = cm.precede(p, LuaSyntaxKind::TypeUnion);
+            loop {
+                let range = p.current_token_range();
+                p.bump();
+                parse_binary_operand(p, bop, range)?;
 
-        p.bump();
-        if p.current_token() != LuaTokenKind::TkDocQuestion {
-            match parse_sub_type(p, bop.get_priority().right) {
-                Ok(_) => {}
-                Err(err) => {
-                    p.push_error(LuaParseError::doc_error_from(
-                        &t!("binary operator not followed by type"),
-                        range,
-                    ));
-
-                    return Err(err);
+                if LuaOpKind::to_parse_binary_operator(p.current_token())
+                    != LuaTypeBinaryOperator::Union
+                {
+                    break;
                 }
             }
-        } else {
-            let m2 = p.mark(LuaSyntaxKind::TypeLiteral);
-            p.bump();
-            m2.complete(p);
+            *cm = m.complete(p);
+            bop = LuaOpKind::to_parse_binary_operator(p.current_token());
+            continue;
         }
+
+        let range = p.current_token_range();
+        let m = cm.precede(p, LuaSyntaxKind::TypeBinary);
+        p.bump();
+        parse_binary_operand(p, bop, range)?;
 
         *cm = m.complete(p);
         bop = LuaOpKind::to_parse_binary_operator(p.current_token());
     }
 
     Ok(())
+}
+
+fn parse_binary_operand(
+    p: &mut LuaDocParser,
+    bop: LuaTypeBinaryOperator,
+    operator_range: SourceRange,
+) -> Result<(), LuaParseError> {
+    if p.current_token() != LuaTokenKind::TkDocQuestion {
+        match parse_sub_type(p, bop.get_priority().right) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                p.push_error(LuaParseError::doc_error_from(
+                    &t!("binary operator not followed by type"),
+                    operator_range,
+                ));
+                Err(err)
+            }
+        }
+    } else {
+        let m = p.mark(LuaSyntaxKind::TypeLiteral);
+        p.bump();
+        m.complete(p);
+        Ok(())
+    }
 }
 
 pub fn parse_type_list(p: &mut LuaDocParser) -> DocParseResult {

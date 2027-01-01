@@ -74,10 +74,15 @@ pub fn parse_chunk(p: &mut LuaParser) {
 }
 
 fn parse_block(p: &mut LuaParser) -> ParseResult {
+    if !p.try_enter_recursion() {
+        p.report_recursion_limit();
+        return Err(ParseFailReason::RecursionLimit);
+    }
     let m = p.mark(LuaSyntaxKind::Block);
 
     parse_stats(p);
 
+    p.leave_recursion();
     Ok(m.complete(p))
 }
 

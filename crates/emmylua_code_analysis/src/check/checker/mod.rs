@@ -48,10 +48,71 @@ use std::sync::Arc;
 use lsp_types::{DiagnosticSeverity, DiagnosticTag};
 use rowan::TextRange;
 
-use crate::DiagnosticCode;
 use crate::semantic_model::SemanticModel;
+use crate::{DiagnosticCode, LuaType, LuaTypeDeclId};
 
 use super::config::CheckConfig;
+
+/// Whether `name` is a generic parameter declared in the current file.
+pub(super) fn is_generic_param_name(semantic_model: &SemanticModel<'_>, name: &str) -> bool {
+    semantic_model.file_facts().is_some_and(|facts| {
+        facts.is_unconstrained_generic_name(name)
+            || facts.generic_param_constraints(name).next().is_some()
+    })
+}
+
+fn named_type_union_matches(
+    ty: &LuaType,
+    predicate: &mut dyn FnMut(&LuaTypeDeclId) -> bool,
+) -> bool {
+    match ty {
+        LuaType::Ref(id) | LuaType::Def(id) => predicate(id),
+        LuaType::Union(union) => {
+            let mut has_named = false;
+            for member in union.iter() {
+                if matches!(member, LuaType::Nil) {
+                    continue;
+                }
+                if !named_type_union_matches(member, predicate) {
+                    return false;
+                }
+                has_named = true;
+            }
+            has_named
+        }
+        LuaType::MultiLineUnion(union) => {
+            let mut has_named = false;
+            for member in union.iter() {
+                if matches!(member, LuaType::Nil) {
+                    continue;
+                }
+                if !named_type_union_matches(member, predicate) {
+                    return false;
+                }
+                has_named = true;
+            }
+            has_named
+        }
+        _ => false,
+    }
+}
+
+/// Named type reference without a `TypeDef`, excluding generic parameters.
+/// Handles optional (`Missing?`) and multi-line unions, treating `Nil` as neutral.
+pub(super) fn is_unresolved_named_type(semantic_model: &SemanticModel<'_>, ty: &LuaType) -> bool {
+    named_type_union_matches(ty, &mut |id| {
+        semantic_model.type_def_of(id).is_none()
+            && !is_generic_param_name(semantic_model, id.get_name())
+    })
+}
+
+/// Generic-parameter reference without a `TypeDef` (optionally `T?`).
+pub(super) fn is_generic_param_ref(semantic_model: &SemanticModel<'_>, ty: &LuaType) -> bool {
+    named_type_union_matches(ty, &mut |id| {
+        semantic_model.type_def_of(id).is_none()
+            && is_generic_param_name(semantic_model, id.get_name())
+    })
+}
 
 /// A diagnostic result entry (decoupled from LSP via TextRange; consumers convert to LSP).
 #[derive(Debug, Clone)]

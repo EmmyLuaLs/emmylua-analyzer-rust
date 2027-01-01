@@ -76,12 +76,12 @@ impl Checker for AccessInvisibleChecker {
                         })
                         .unwrap_or(member_id);
                     if !semantic_model.is_visible(
-                        rowan::NodeOrToken::Token(index_token.clone()),
+                        rowan::NodeOrToken::Token(index_token.syntax().clone()),
                         &visibility_id,
                     ) {
                         context.add_diagnostic(
                             DiagnosticCode::AccessInvisible,
-                            index_token.text_range(),
+                            index_token.get_range(),
                             t!("The property is not accessible from this scope."),
                         );
                     }

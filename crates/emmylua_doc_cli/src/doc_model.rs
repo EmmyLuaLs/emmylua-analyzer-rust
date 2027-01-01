@@ -15,9 +15,10 @@ use emmylua_code_analysis::{
     Signature, TypeDef, TypeDefKind, TypeVisibility, VariadicType, WorkspaceId,
 };
 use emmylua_parser::{
-    LuaAstNode, LuaCommentOwner, LuaDocDescription, LuaDocDescriptionOwner, LuaDocTagField,
-    LuaDocTagParam, LuaDocTagReturn, LuaExpr, LuaStat, LuaSyntaxId, LuaTableExpr, LuaTableField,
-    VisibilityKind,
+    LuaAstNode, LuaAstToken, LuaComment, LuaCommentOwner, LuaDocDescription,
+    LuaDocDescriptionOwner, LuaDocTag, LuaDocTagField, LuaDocTagParam, LuaDocTagRaises,
+    LuaDocTagReturn, LuaDocTagReturnOverload, LuaExpr, LuaStat, LuaSyntaxId, LuaTableExpr,
+    LuaTableField, VisibilityKind,
 };
 use rowan::TextRange;
 
@@ -74,13 +75,40 @@ pub struct DocLoc {
     pub line: usize,
 }
 
+/// A documented doc tag (for example `---@see` or a custom tag).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocTagContent {
+    pub tag_name: String,
+    pub content: String,
+}
+
 /// Property annotations attached to a declaration, type or member.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DocProperty {
     pub visibility: Option<VisibilityKind>,
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]` / `---@[deprecated("message")]`.
+    pub deprecation_reason: Option<String>,
     /// Doc-comment text attached to the owner (prose before the `---@` tags).
     pub description: Option<String>,
+    /// Extra documented tags (`@see`, custom tags) attached to the owner.
+    pub tag_content: Option<Vec<DocTagContent>>,
+}
+
+fn merge_doc_property(target: &mut DocProperty, incoming: DocProperty) {
+    if target.visibility.is_none() {
+        target.visibility = incoming.visibility;
+    }
+    target.deprecated |= incoming.deprecated;
+    if target.deprecation_reason.is_none() {
+        target.deprecation_reason = incoming.deprecation_reason;
+    }
+    if target.description.is_none() {
+        target.description = incoming.description;
+    }
+    if target.tag_content.is_none() {
+        target.tag_content = incoming.tag_content;
+    }
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -120,6 +148,13 @@ pub struct DocSignatureReturn {
     pub description: Option<String>,
 }
 
+/// A documented thrown-error type of a function signature.
+#[derive(Debug, Clone)]
+pub struct DocSignatureRaises {
+    pub ty: LuaType,
+    pub description: Option<String>,
+}
+
 /// Additional function info projected from Semantic `Signature`/`SignatureDoc`.
 #[derive(Debug, Clone)]
 pub struct DocSignature {
@@ -129,6 +164,10 @@ pub struct DocSignature {
     pub params: Vec<DocSignatureParam>,
     /// Explicit `---@return` rows (never inferred returns).
     pub returns: Vec<DocSignatureReturn>,
+    /// Alternative correlated return tuples from `---@return_overload`.
+    pub return_overloads: Vec<Vec<DocSignatureReturn>>,
+    /// Explicit `---@raises` rows (thrown-error types).
+    pub raises: Vec<DocSignatureRaises>,
 }
 
 /// A parameter or return-value row for a function's detail table.
@@ -141,11 +180,14 @@ pub struct DocDetailParam {
     pub description: Option<String>,
 }
 
-/// Parameter and return-value rows for a documented function.
+/// Parameter, return-value and raises rows for a documented function.
 #[derive(Debug, Clone, Default)]
 pub struct DocFunctionDetails {
     pub params: Vec<DocDetailParam>,
     pub returns: Vec<DocDetailParam>,
+    /// Correlated alternative return tuples from `---@return_overload`.
+    pub return_overloads: Vec<Vec<DocDetailParam>>,
+    pub raises: Vec<DocDetailParam>,
 }
 
 /// Directly renderable function view (prefers the type's own `DocFunction`, then fills in signature details).
@@ -153,12 +195,15 @@ pub struct DocFunctionDetails {
 pub struct DocFunctionInfo {
     pub params: Vec<DocFnParam>,
     pub returns: Vec<LuaType>,
+    /// Correlated alternative return tuples from `---@return_overload`.
+    pub return_overloads: Vec<Vec<DocSignatureReturn>>,
     pub overloads: Vec<LuaType>,
     pub generics: Vec<DocGeneric>,
     pub is_async: bool,
     pub is_method: bool,
     pub is_nodiscard: bool,
     pub nodiscard_message: Option<String>,
+    pub raises: Vec<DocSignatureRaises>,
 }
 
 #[derive(Debug, Clone)]
@@ -233,7 +278,7 @@ pub struct DocModel {
 
 impl DocModel {
     pub fn build(analysis: &EmmyLuaAnalysis) -> Self {
-        let db = &analysis.db;
+        let db = analysis.db();
 
         let mut file_ids = db.file_ids();
         file_ids.sort();
@@ -288,9 +333,16 @@ impl DocModel {
                     DocProperty {
                         visibility: type_visibility(def.visibility),
                         deprecated: def.deprecated,
+                        deprecation_reason: def
+                            .deprecated_message
+                            .as_ref()
+                            .map(|message| message.to_string()),
                         description: def
                             .owner_syntax
                             .and_then(|owner| doc_comment_description(&model, file_id, owner)),
+                        tag_content: def.owner_syntax.and_then(|owner| {
+                            doc_comment_tag_content_for_owner(&model, file_id, owner)
+                        }),
                     },
                 );
             }
@@ -300,14 +352,22 @@ impl DocModel {
                     .entry(member.owner.clone())
                     .or_default()
                     .push((file_id, member.clone()));
-                properties.insert(
-                    DocOwner::Member(member.id.clone()),
-                    DocProperty {
-                        visibility: Some(member.visibility),
-                        deprecated: member.deprecated,
-                        description: member_description(&model, member),
-                    },
-                );
+                let owner = DocOwner::Member(member.id.clone());
+                let property = DocProperty {
+                    visibility: Some(member.visibility),
+                    deprecated: member.deprecated,
+                    deprecation_reason: member
+                        .deprecated_message
+                        .as_ref()
+                        .map(|message| message.to_string()),
+                    description: member_description(&model, member),
+                    tag_content: member_tag_content(&model, member),
+                };
+                if let Some(existing) = properties.get_mut(&owner) {
+                    merge_doc_property(existing, property);
+                } else {
+                    properties.insert(owner, property);
+                }
             }
 
             for signature in &facts.signatures {
@@ -320,9 +380,16 @@ impl DocModel {
                     DocProperty {
                         visibility: None,
                         deprecated: decl.deprecated,
+                        deprecation_reason: decl
+                            .deprecated_message
+                            .as_ref()
+                            .map(|message| message.to_string()),
                         description: decl
                             .owner_syntax
                             .and_then(|owner| doc_comment_description(&model, file_id, owner)),
+                        tag_content: decl.owner_syntax.and_then(|owner| {
+                            doc_comment_tag_content_for_owner(&model, file_id, owner)
+                        }),
                     },
                 );
                 if let Some(owner_syntax) = decl.owner_syntax {
@@ -378,8 +445,20 @@ impl DocModel {
                     .value_syntax
                     .as_ref()
                     .and_then(|syntax| signatures.get(syntax));
-                let Some(doc) = project_member(&model, member, &file_paths, signature, &signatures)
+                let Some(property) = properties
+                    .get(&DocOwner::Member(member.id.clone()))
+                    .cloned()
                 else {
+                    continue;
+                };
+                let Some(doc) = project_member(
+                    &model,
+                    member,
+                    &file_paths,
+                    signature,
+                    &signatures,
+                    property,
+                ) else {
                     continue;
                 };
                 member_by_id.insert(member.id.clone(), doc.clone());
@@ -567,11 +646,15 @@ impl DocModel {
                 .as_ref()
                 .and_then(|owner| properties.get(owner).cloned())
                 .unwrap_or_default();
-            if property.description.is_none()
-                && let ModuleExport::Expr { value_syntax } = &source.module_export
-            {
-                property.description =
-                    value_owner_description(&model, source.file_id, *value_syntax);
+            if let ModuleExport::Expr { value_syntax } = &source.module_export {
+                if property.description.is_none() {
+                    property.description =
+                        value_owner_description(&model, source.file_id, *value_syntax);
+                }
+                if property.tag_content.is_none() {
+                    property.tag_content =
+                        value_owner_tag_content(&model, source.file_id, *value_syntax);
+                }
             }
             let module_name = module_name_by_file
                 .get(&source.file_id)
@@ -752,6 +835,9 @@ impl DocModel {
         Some(DocFunctionInfo {
             params,
             returns,
+            return_overloads: signature
+                .map(|sig| sig.return_overloads.clone())
+                .unwrap_or_default(),
             overloads: signature
                 .map(|sig| sig.overloads.clone())
                 .unwrap_or_default(),
@@ -760,6 +846,7 @@ impl DocModel {
             is_method,
             is_nodiscard: signature.is_some_and(|sig| sig.nodiscard.is_some()),
             nodiscard_message: signature.and_then(|sig| sig.nodiscard.clone()),
+            raises: signature.map(|sig| sig.raises.clone()).unwrap_or_default(),
         })
     }
 
@@ -771,7 +858,8 @@ impl DocModel {
     /// signature projection as [`Self::function_info`], plus descriptions.
     /// `DocFunction` members (for example
     /// `---@field add fun(a: number): number`) fall back to the function type
-    /// itself; their single return row may carry `unknown`.
+    /// itself; every return slot in a `Multi` pack becomes its own row, while a
+    /// single variadic return keeps its `...` marker.
     ///
     /// Returns `None` when no row carries a type or description, so empty
     /// tables are never rendered.
@@ -780,7 +868,7 @@ impl DocModel {
         ty: &LuaType,
         signature: Option<&DocSignature>,
     ) -> Option<DocFunctionDetails> {
-        let (params, returns) = if let Some(signature) = signature {
+        let (params, returns, return_overloads, raises) = if let Some(signature) = signature {
             (
                 signature
                     .params
@@ -800,6 +888,28 @@ impl DocModel {
                         description: ret.description.clone(),
                     })
                     .collect::<Vec<_>>(),
+                signature
+                    .return_overloads
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|ret| DocDetailParam {
+                                name: ret.name.clone().unwrap_or_default(),
+                                ty: Some(ret.ty.clone()),
+                                description: ret.description.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>(),
+                signature
+                    .raises
+                    .iter()
+                    .map(|raise| DocDetailParam {
+                        name: String::new(),
+                        ty: Some(raise.ty.clone()),
+                        description: raise.description.clone(),
+                    })
+                    .collect::<Vec<_>>(),
             )
         } else if let LuaType::DocFunction(func) = ty {
             (
@@ -811,11 +921,16 @@ impl DocModel {
                         description: None,
                     })
                     .collect::<Vec<_>>(),
-                vec![DocDetailParam {
-                    name: String::new(),
-                    ty: Some(func.get_ret().clone()),
-                    description: None,
-                }],
+                expand_returns(func.get_ret())
+                    .into_iter()
+                    .map(|ty| DocDetailParam {
+                        name: String::new(),
+                        ty: Some(ty),
+                        description: None,
+                    })
+                    .collect::<Vec<_>>(),
+                Vec::new(),
+                Vec::new(),
             )
         } else {
             return None;
@@ -826,8 +941,20 @@ impl DocModel {
             .any(|param| param.ty.is_some() || param.description.is_some())
             || returns
                 .iter()
-                .any(|ret| ret.ty.is_some() || ret.description.is_some());
-        has_details.then_some(DocFunctionDetails { params, returns })
+                .any(|ret| ret.ty.is_some() || ret.description.is_some())
+            || return_overloads.iter().any(|row| {
+                row.iter()
+                    .any(|ret| ret.ty.is_some() || ret.description.is_some())
+            })
+            || raises
+                .iter()
+                .any(|raise| raise.ty.is_some() || raise.description.is_some());
+        has_details.then_some(DocFunctionDetails {
+            params,
+            returns,
+            return_overloads,
+            raises,
+        })
     }
 
     pub fn render_type(&self, ty: &LuaType, level: RenderLevel) -> String {
@@ -912,6 +1039,7 @@ fn project_member(
     file_paths: &HashMap<FileId, PathBuf>,
     signature: Option<&DocSignature>,
     signatures: &HashMap<LuaSyntaxId, DocSignature>,
+    mut property: DocProperty,
 ) -> Option<DocMember> {
     let file_id = member_file_id(&member.id);
     let name = if let Some(syntax) = member.index_key_syntax {
@@ -926,7 +1054,10 @@ fn project_member(
     };
     let mut ty = model.type_of_member(&member.id).unwrap_or(LuaType::Unknown);
     let mut signature = signature.cloned();
-    let mut description = member_description(model, member);
+    if property.description.is_none() {
+        property.description = member_description(model, member);
+    }
+    let mut description = property.description.clone();
 
     let unresolved = matches!(
         ty,
@@ -953,6 +1084,7 @@ fn project_member(
             description = resolved.description;
         }
     }
+    property.description = description;
 
     let key_range = member.id.member_key_range().unwrap_or_else(|| {
         member
@@ -964,11 +1096,7 @@ fn project_member(
         name,
         key: member.key.clone(),
         ty,
-        property: DocProperty {
-            visibility: Some(member.visibility),
-            deprecated: member.deprecated,
-            description,
-        },
+        property,
         is_method: member.is_method,
         loc: make_loc(model, file_paths, file_id, key_range),
         signature,
@@ -1197,6 +1325,88 @@ fn member_description(model: &SemanticModel<'_>, member: &Member) -> Option<Stri
     None
 }
 
+/// Extra documented tags (`@see`, custom tags) attached to a doc comment.
+fn doc_comment_tag_content(comment: &LuaComment) -> Option<Vec<DocTagContent>> {
+    let mut tags = Vec::new();
+    for tag in comment.get_doc_tags() {
+        match tag {
+            LuaDocTag::See(see) => {
+                let Some(see_content) = see.get_see_content() else {
+                    continue;
+                };
+                let mut content = see_content.get_text().trim().to_string();
+                if let Some(description) = see.get_description() {
+                    let description = preprocess_description(&description.get_description_text());
+                    if !description.is_empty() {
+                        if !content.is_empty() {
+                            content.push(' ');
+                        }
+                        content.push_str(&description);
+                    }
+                }
+                tags.push(DocTagContent {
+                    tag_name: "see".to_string(),
+                    content,
+                });
+            }
+            LuaDocTag::Other(other) => {
+                let Some(tag_name) = other.get_tag_name() else {
+                    continue;
+                };
+                let content = other
+                    .get_description()
+                    .map(|description| preprocess_description(&description.get_description_text()))
+                    .unwrap_or_default();
+                tags.push(DocTagContent { tag_name, content });
+            }
+            _ => {}
+        }
+    }
+    (!tags.is_empty()).then_some(tags)
+}
+
+/// Extra documented tags attached to the statement that owns a declaration or type.
+fn doc_comment_tag_content_for_owner(
+    model: &SemanticModel<'_>,
+    file_id: FileId,
+    owner_syntax: LuaSyntaxId,
+) -> Option<Vec<DocTagContent>> {
+    let tree = model.syntax_tree_of(file_id)?;
+    let node = owner_syntax.to_node_from_root(&tree.get_red_root())?;
+    let stat = LuaStat::cast(node)?;
+    let comment = stat.get_left_comment()?;
+    doc_comment_tag_content(&comment)
+}
+
+/// Extra documented tags attached to a member's own statement or table field.
+///
+/// `---@field` members own only their field tag, not the surrounding class
+/// comment, so class-level `@see`/custom tags stay on the type.
+fn member_tag_content(model: &SemanticModel<'_>, member: &Member) -> Option<Vec<DocTagContent>> {
+    let file_id = member_file_id(&member.id);
+    let tree = model.syntax_tree_of(file_id)?;
+    let node = member
+        .value_syntax?
+        .to_node_from_root(&tree.get_red_root())?;
+    if node
+        .ancestors()
+        .any(|ancestor| LuaDocTagField::cast(ancestor).is_some())
+    {
+        return None;
+    }
+    if let Some(field) = node.ancestors().find_map(LuaTableField::cast) {
+        let comment = field.get_left_comment()?;
+        return doc_comment_tag_content(&comment);
+    }
+    for ancestor in node.ancestors().skip(1) {
+        if let Some(stat) = LuaStat::cast(ancestor) {
+            let comment = stat.get_left_comment()?;
+            return doc_comment_tag_content(&comment);
+        }
+    }
+    None
+}
+
 /// Extracts and normalizes the prose of a doc-comment description.
 fn doc_description(description: Option<LuaDocDescription>) -> Option<String> {
     description
@@ -1204,11 +1414,11 @@ fn doc_description(description: Option<LuaDocDescription>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-fn value_owner_description(
+fn value_owner_comment(
     model: &SemanticModel<'_>,
     file_id: FileId,
     value_syntax: LuaSyntaxId,
-) -> Option<String> {
+) -> Option<LuaComment> {
     let tree = model.syntax_tree_of(file_id)?;
     let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
     for ancestor in node.ancestors().skip(1) {
@@ -1216,11 +1426,28 @@ fn value_owner_description(
             return None;
         }
         if let Some(stat) = LuaStat::cast(ancestor) {
-            let comment = stat.get_left_comment()?;
-            return doc_description(comment.get_description());
+            return stat.get_left_comment();
         }
     }
     None
+}
+
+fn value_owner_description(
+    model: &SemanticModel<'_>,
+    file_id: FileId,
+    value_syntax: LuaSyntaxId,
+) -> Option<String> {
+    let comment = value_owner_comment(model, file_id, value_syntax)?;
+    doc_description(comment.get_description())
+}
+
+fn value_owner_tag_content(
+    model: &SemanticModel<'_>,
+    file_id: FileId,
+    value_syntax: LuaSyntaxId,
+) -> Option<Vec<DocTagContent>> {
+    let comment = value_owner_comment(model, file_id, value_syntax)?;
+    doc_comment_tag_content(&comment)
 }
 
 /// Docs attached to a statement owner (declaration / type definition).
@@ -1270,6 +1497,8 @@ fn project_signature(model: &SemanticModel<'_>, signature: &Signature) -> DocSig
             nodiscard: None,
             params: Vec::new(),
             returns: Vec::new(),
+            return_overloads: Vec::new(),
+            raises: Vec::new(),
         };
     };
 
@@ -1310,6 +1539,41 @@ fn project_signature(model: &SemanticModel<'_>, signature: &Signature) -> DocSig
             description: doc_tag_description(model, file_id, *syntax),
         })
         .collect();
+    let mut return_overloads = Vec::with_capacity(docs.return_overload_rows.len());
+    let mut overload_index = 0usize;
+    for &row_len in &docs.return_overload_rows {
+        let end = (overload_index + row_len).min(docs.return_overloads.len());
+        let slots = &docs.return_overloads[overload_index..end];
+        // A `@return_overload` line has one tag-level description covering the
+        // whole tuple. Renderers join slots with commas and render each slot's
+        // description, so keep the row description on the last slot.
+        let row_description = slots
+            .last()
+            .and_then(|(_, syntax)| doc_tag_description(model, file_id, *syntax));
+        let row = slots
+            .iter()
+            .enumerate()
+            .map(|(index, (name, syntax))| DocSignatureReturn {
+                name: name.as_ref().map(|name| name.to_string()),
+                ty: model.doc_type_lua_in(file_id, *syntax, &generics),
+                description: (index + 1 == slots.len())
+                    .then(|| row_description.clone())
+                    .flatten(),
+            })
+            .collect::<Vec<_>>();
+        if !row.is_empty() {
+            return_overloads.push(row);
+        }
+        overload_index = end;
+    }
+    let raises = docs
+        .raises
+        .iter()
+        .map(|syntax| DocSignatureRaises {
+            ty: model.doc_type_lua_in(file_id, *syntax, &generics),
+            description: doc_tag_description(model, file_id, *syntax),
+        })
+        .collect();
 
     DocSignature {
         overloads: docs
@@ -1320,11 +1584,14 @@ fn project_signature(model: &SemanticModel<'_>, signature: &Signature) -> DocSig
         nodiscard: docs.nodiscard.as_ref().map(|msg| msg.to_string()),
         params,
         returns,
+        return_overloads,
+        raises,
     }
 }
 
 /// Reads the description attached to the doc tag that owns a `---@param` /
-/// `---@return` type node (`---@param a number @the value`).
+/// `---@return` / `---@return_overload` / `---@raises` type node (`---@param a number @the value`).
+/// Both `@` and `#` description markers are stripped (`---@raises string # ...`).
 fn doc_tag_description(
     model: &SemanticModel<'_>,
     file_id: FileId,
@@ -1335,8 +1602,12 @@ fn doc_tag_description(
     let parent = node.parent()?;
     let description = if let Some(param) = LuaDocTagParam::cast(parent.clone()) {
         param.get_description()
-    } else if let Some(ret) = LuaDocTagReturn::cast(parent) {
+    } else if let Some(ret) = LuaDocTagReturn::cast(parent.clone()) {
         ret.get_description()
+    } else if let Some(ret) = LuaDocTagReturnOverload::cast(parent.clone()) {
+        ret.get_description()
+    } else if let Some(raises) = LuaDocTagRaises::cast(parent) {
+        raises.get_description()
     } else {
         None
     };
@@ -1344,7 +1615,11 @@ fn doc_tag_description(
         .map(|desc| {
             let text = desc.get_description_text();
             let text = text.trim();
-            text.strip_prefix('@').unwrap_or(text).trim().to_string()
+            let text = text
+                .strip_prefix('@')
+                .or_else(|| text.strip_prefix('#'))
+                .unwrap_or(text);
+            text.trim().to_string()
         })
         .filter(|text| !text.is_empty())
 }
@@ -1394,6 +1669,15 @@ fn dedupe_members(members: Vec<DocMember>) -> Vec<DocMember> {
             if existing.property.description.is_none() {
                 existing.property.description = member.property.description;
             }
+            if existing.property.deprecated || member.property.deprecated {
+                existing.property.deprecated = true;
+                if existing.property.deprecation_reason.is_none() {
+                    existing.property.deprecation_reason = member.property.deprecation_reason;
+                }
+            }
+            if existing.property.tag_content.is_none() {
+                existing.property.tag_content = member.property.tag_content;
+            }
             continue;
         }
         index.insert(member.name.clone(), result.len());
@@ -1403,11 +1687,13 @@ fn dedupe_members(members: Vec<DocMember>) -> Vec<DocMember> {
     result
 }
 
-fn expand_returns(ret: &LuaType) -> Vec<LuaType> {
+pub(crate) fn expand_returns(ret: &LuaType) -> Vec<LuaType> {
     match ret {
         LuaType::Variadic(variadic) => match variadic.as_ref() {
             VariadicType::Multi(types) => types.clone(),
-            VariadicType::Base(base) | VariadicType::Repeat(base) => vec![base.clone()],
+            // A single variadic return is not a list of slots: keep the
+            // wrapper so callers render its `...` marker.
+            VariadicType::Base(_) | VariadicType::Repeat(_) => vec![ret.clone()],
         },
         _ => vec![ret.clone()],
     }
@@ -1458,7 +1744,9 @@ impl TypeTextRenderer<'_> {
             }
             LuaType::Language(value) => value.to_string(),
             LuaType::Namespace(value) => format!("{{ {value} }}"),
-            LuaType::Ref(id) | LuaType::Def(id) => self.render_named(id),
+            LuaType::Ref(id) | LuaType::Def(id) | LuaType::FlagConst(id, _) => {
+                self.render_named(id)
+            }
             LuaType::Array(array) => format!("{}[]", self.render(array.get_base())),
             LuaType::Tuple(tuple) => self.render_tuple(tuple),
             LuaType::Union(union) => union

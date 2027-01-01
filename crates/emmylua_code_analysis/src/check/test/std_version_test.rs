@@ -472,6 +472,27 @@ mod test {
     }
 
     #[test]
+    fn test_io_open_named_return_overload_slots_are_counted() {
+        // `---@return_overload nil, string err, integer errcode`: the names
+        // after `string`/`integer` must not swallow `err, integer errcode`
+        // into a description, so the third result is a documented slot.
+        for version in [
+            EmmyrcLuaVersion::Lua51,
+            EmmyrcLuaVersion::Lua52,
+            EmmyrcLuaVersion::Lua53,
+            EmmyrcLuaVersion::Lua54,
+            EmmyrcLuaVersion::Lua55,
+            EmmyrcLuaVersion::LuaJIT,
+        ] {
+            let ty = expr_type_for(version, "select(3, io.open('/nonexistent'))");
+            assert_eq!(
+                ty, "integer?",
+                "io.open must expose an integer errcode in {version:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_newproxy_rejects_non_proxy_argument() {
         let diagnostics =
             diagnostic_codes_for(EmmyrcLuaVersion::LuaJIT, "newproxy(function() end)");
@@ -1925,6 +1946,54 @@ mod test {
                 .iter()
                 .any(|code| code == "unresolved-require"),
             "string.buffer must be available in LuaJIT"
+        );
+    }
+
+    #[test]
+    fn test_utf8_module_require_respects_version() {
+        let source = r#"local _ = require("utf8")"#;
+        for version in [
+            EmmyrcLuaVersion::Lua51,
+            EmmyrcLuaVersion::Lua52,
+            EmmyrcLuaVersion::LuaJIT,
+        ] {
+            assert!(
+                diagnostic_codes_for(version, source)
+                    .iter()
+                    .any(|code| code == "unresolved-require"),
+                "utf8 module must be unavailable in {version:?}"
+            );
+        }
+        for version in [
+            EmmyrcLuaVersion::Lua53,
+            EmmyrcLuaVersion::Lua54,
+            EmmyrcLuaVersion::Lua55,
+        ] {
+            assert!(
+                !diagnostic_codes_for(version, source)
+                    .iter()
+                    .any(|code| code == "unresolved-require"),
+                "utf8 module must be available in {version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_user_utf8_module_wins_over_hidden_std_module_in_luajit() {
+        let mut ws = workspace_for(EmmyrcLuaVersion::LuaJIT);
+        assert_eq!(
+            ws.analysis.db.module_file_of("utf8"),
+            None,
+            "std utf8 module must be hidden in LuaJIT"
+        );
+        let user_file = ws.def_file(
+            "utf8.lua",
+            "local M = {}\nfunction M.casecmp() end\nreturn M",
+        );
+        assert_eq!(
+            ws.analysis.db.module_file_of("utf8"),
+            Some(user_file),
+            "user utf8 module must win over the hidden std module"
         );
     }
 

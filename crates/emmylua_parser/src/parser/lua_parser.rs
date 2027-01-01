@@ -1,4 +1,5 @@
 use super::{
+    EventOrder, LuaParseEvent, budget,
     lua_doc_parser::LuaDocParser,
     marker::{MarkEvent, MarkerEventContainer},
     parser_config::ParserConfig,
@@ -26,6 +27,7 @@ pub struct LuaParser<'a> {
     ternary_depth: usize,
     paren_depth: usize,
     ternary_paren_depth: usize,
+    recursion_depth: usize,
 }
 
 impl MarkerEventContainer for LuaParser<'_> {
@@ -47,40 +49,87 @@ impl MarkerEventContainer for LuaParser<'_> {
 }
 
 impl<'a> LuaParser<'a> {
+    /// Parse Lua source into a [`LuaSyntaxTree`] that preserves comments and whitespace.
+    ///
+    /// The parser returns a tree even for incomplete input. Use
+    /// [`LuaSyntaxTree::get_errors`] to inspect lexer and parser diagnostics.
+    ///
+    /// This method uses the configured Rowan node cache when available.
+    ///
+    /// ```
+    /// use emmylua_parser::{LuaParser, ParserConfig};
+    ///
+    /// let tree = LuaParser::parse("local x = 1", ParserConfig::default());
+    /// assert!(tree.get_errors().is_empty());
+    /// println!("{:#?}", tree.get_red_root());
+    /// ```
     pub fn parse(text: &'a str, config: ParserConfig) -> LuaSyntaxTree {
-        let mut errors: Vec<LuaParseError> = Vec::new();
+        let mut errors = Vec::new();
+        let LuaParser {
+            events,
+            mut parse_config,
+            ..
+        } = LuaParser::parse_chunk(text, config, &mut errors);
+        let mut builder = LuaTreeBuilder::new(text, events, parse_config.node_cache());
+        builder.build();
+        LuaSyntaxTree::new(builder.finish(), errors)
+    }
+
+    /// Visit Lua syntax nodes and tokens without building a syntax tree.
+    ///
+    /// The `emit` callback receives [`LuaParseEvent`]s in depth-first order.
+    /// Tokens include whitespace and comments. Use each token's byte range
+    /// to slice `text`.
+    ///
+    /// Even for incomplete input, this method emits events and returns the
+    /// same diagnostics as [`Self::parse`].
+    ///
+    /// ```
+    /// use emmylua_parser::{LuaParser, ParserConfig};
+    ///
+    /// let errors = LuaParser::parse_events("local x = 1", ParserConfig::default(), |event| {
+    ///     println!("{event:?}");
+    /// });
+    /// assert!(errors.is_empty());
+    /// ```
+    pub fn parse_events(
+        text: &str,
+        config: ParserConfig,
+        emit: impl FnMut(LuaParseEvent),
+    ) -> Vec<LuaParseError> {
+        let mut errors = Vec::new();
+        let events = LuaParser::parse_chunk(text, config, &mut errors).events;
+        EventOrder::new(&events).emit(&events, emit);
+        errors
+    }
+
+    fn parse_chunk(
+        text: &'a str,
+        config: ParserConfig<'a>,
+        errors: &'a mut Vec<LuaParseError>,
+    ) -> Self {
         let tokens = {
-            let mut lexer =
-                LuaLexer::new(Reader::new(text), config.lexer_config(), Some(&mut errors));
+            let mut lexer = LuaLexer::new(Reader::new(text), config.lexer_config(), Some(errors));
             lexer.tokenize()
         };
 
         let mut parser = LuaParser {
             text,
-            events: Vec::new(),
+            events: Vec::with_capacity(tokens.len()),
             tokens,
             token_index: 0,
             current_token: LuaTokenKind::None,
             parse_config: config,
             mark_level: 0,
-            errors: &mut errors,
+            errors,
             ternary_depth: 0,
             paren_depth: 0,
             ternary_paren_depth: 0,
+            recursion_depth: 0,
         };
 
         parse_chunk(&mut parser);
-        let errors = parser.get_errors();
-        let root = {
-            let mut builder = LuaTreeBuilder::new(
-                parser.origin_text(),
-                parser.events,
-                parser.parse_config.node_cache(),
-            );
-            builder.build();
-            builder.finish()
-        };
-        LuaSyntaxTree::new(root, errors)
+        parser
     }
 
     pub fn init(&mut self) {
@@ -244,7 +293,7 @@ impl<'a> LuaParser<'a> {
     }
 
     // Analyze consecutive whitespace/comments
-    // At this point, comments may be in the wrong parent node, adjustments will be made in the subsequent treeBuilder
+    // Event ordering attaches comments to their final parents after parsing.
     fn parse_trivia_tokens(&mut self, next_index: usize) {
         let mut line_count = 0;
         let start = self.token_index;
@@ -364,6 +413,37 @@ impl<'a> LuaParser<'a> {
         self.errors.push(err);
     }
 
+    /// Reserves one nested parser frame.
+    ///
+    /// Returns `false` when the fixed [`budget::MAX_PARSE_RECURSION_DEPTH`]
+    /// budget is exhausted. Callers must pair a successful reservation with
+    /// [`Self::leave_recursion`] before returning.
+    pub(crate) fn try_enter_recursion(&mut self) -> bool {
+        if self.recursion_depth >= budget::MAX_PARSE_RECURSION_DEPTH {
+            return false;
+        }
+        self.recursion_depth += 1;
+        true
+    }
+
+    /// Releases a frame reserved by [`Self::try_enter_recursion`].
+    pub(crate) fn leave_recursion(&mut self) {
+        self.recursion_depth = self.recursion_depth.saturating_sub(1);
+    }
+
+    /// Reports that the recursion budget is exhausted and consumes the current
+    /// token, when present, so parser recovery always makes forward progress.
+    pub(crate) fn report_recursion_limit(&mut self) {
+        let error = LuaParseError::syntax_error_from(
+            &t!("nesting is too deep"),
+            self.current_token_range(),
+        );
+        self.push_error(error);
+        if self.current_token != LuaTokenKind::TkEof {
+            self.bump();
+        }
+    }
+
     pub fn has_error(&self) -> bool {
         !self.errors.is_empty()
     }
@@ -402,7 +482,7 @@ mod tests {
     use crate::grammar::parse_chunk;
     use crate::text::Reader;
     use crate::{
-        LuaParser, kind::LuaTokenKind, lexer::LuaLexer, parser::ParserConfig,
+        LuaParser, LuaStat, kind::LuaTokenKind, lexer::LuaLexer, parser::ParserConfig,
         parser_error::LuaParseError,
     };
 
@@ -437,6 +517,7 @@ mod tests {
             ternary_depth: 0,
             paren_depth: 0,
             ternary_paren_depth: 0,
+            recursion_depth: 0,
         };
         parser.init();
 
@@ -484,6 +565,38 @@ mod tests {
 
         let tree = LuaParser::parse(lua_code, ParserConfig::default());
         println!("{:#?}", tree.get_red_root());
+    }
+
+    #[test]
+    fn test_recovery_preserves_source_after_param_annotations() {
+        let lua_code = r#"local x {}
+---@param a number
+---@param b number
+local function add(a, b) return a + b end
+"#;
+
+        let tree = LuaParser::parse(lua_code, ParserConfig::default());
+
+        assert!(tree.has_syntax_errors());
+        assert_eq!(tree.get_red_root().text(), lua_code);
+    }
+
+    #[test]
+    fn test_recovery_keeps_function_in_block_after_region_comment() {
+        let lua_code = r#"local x {}
+--region helpers
+local function f() end
+--endregion
+"#;
+
+        let tree = LuaParser::parse(lua_code, ParserConfig::default());
+
+        assert!(tree.has_syntax_errors());
+        let block = tree.get_chunk_node().get_block().unwrap();
+        assert!(matches!(
+            block.get_stats().last(),
+            Some(LuaStat::LocalFuncStat(_))
+        ));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Caller-root and alias regressions ported from the retired LuaModuleIndex tests.
 use crate::semantic_db::SemanticDatabase;
 use crate::semantic_db::tests::portable_test_root;
-use crate::{Emmyrc, EmmyrcWorkspaceModuleMap, FileId, WorkspaceFolder};
+use crate::{Emmyrc, EmmyrcLuaVersion, EmmyrcWorkspaceModuleMap, FileId, WorkspaceFolder};
 use std::{path::PathBuf, sync::Arc};
 
 fn root() -> PathBuf {
@@ -27,6 +27,12 @@ fn file(db: &mut SemanticDatabase, id: u32, path: &str, source: &str) -> FileId 
     let id = FileId::new(id);
     db.set_file(id, Some(root().join(path)), source.into());
     id
+}
+
+fn set_runtime_version(db: &mut SemanticDatabase, version: EmmyrcLuaVersion) {
+    let mut config = Emmyrc::default();
+    config.runtime.version = version;
+    db.update_config(Arc::new(config));
 }
 
 #[test]
@@ -197,4 +203,129 @@ fn import_filters_exclude_roots_from_caller_scope_and_aliases() {
         db.module_node_file_ids(db.module_node("lib.helper").unwrap()),
         vec![target]
     );
+}
+
+#[test]
+fn versioned_modules_are_hidden_from_require_lookup() {
+    let mut db = setup(&["a"], None);
+    set_runtime_version(&mut db, EmmyrcLuaVersion::LuaJIT);
+    let exact = file(&mut db, 1, "a/versioned.lua", "---@version 5.1\nreturn {}");
+    let literal = file(&mut db, 2, "a/path/only.lua", "---@version 5.1\nreturn {}");
+    let fuzzy = file(
+        &mut db,
+        3,
+        "a/deep/lib/helper.lua",
+        "---@version 5.1\nreturn {}",
+    );
+    let caller = file(&mut db, 4, "a/control.lua", "");
+
+    assert_eq!(db.module_file_from("versioned", caller), None);
+    assert_eq!(db.module_file_from("path/only.lua", caller), None);
+    assert_eq!(db.module_file_from("helper", caller), None);
+
+    set_runtime_version(&mut db, EmmyrcLuaVersion::Lua51);
+    assert_eq!(db.module_file_from("versioned", caller), Some(exact));
+    assert_eq!(db.module_file_from("path/only.lua", caller), Some(literal));
+    assert_eq!(db.module_file_from("helper", caller), Some(fuzzy));
+}
+
+#[test]
+fn version_hidden_module_falls_back_to_visible_candidate() {
+    let mut db = setup(&["a", "b"], None);
+    set_runtime_version(&mut db, EmmyrcLuaVersion::LuaJIT);
+    let hidden = file(&mut db, 1, "a/helper.lua", "---@version 5.1\nreturn {}");
+    let visible = file(&mut db, 2, "b/helper.lua", "return {}");
+    let caller = file(&mut db, 3, "a/control.lua", "");
+    assert_eq!(db.module_file_from("helper", caller), Some(visible));
+
+    set_runtime_version(&mut db, EmmyrcLuaVersion::Lua51);
+    assert_eq!(db.module_file_from("helper", caller), Some(hidden));
+
+    set_runtime_version(&mut db, EmmyrcLuaVersion::LuaJIT);
+    assert_eq!(db.module_file_from("helper", caller), Some(visible));
+}
+
+#[test]
+fn member_version_conditions_do_not_hide_module() {
+    let mut db = setup(&["a"], None);
+    let module = file(
+        &mut db,
+        1,
+        "a/mod.lua",
+        "---@version 5.4\nlocal function new_feature() end\nreturn { new_feature = new_feature }",
+    );
+    let caller = file(&mut db, 2, "a/control.lua", "");
+
+    for version in [EmmyrcLuaVersion::Lua53, EmmyrcLuaVersion::Lua54] {
+        set_runtime_version(&mut db, version);
+        assert_eq!(
+            db.module_file_from("mod", caller),
+            Some(module),
+            "member-level @version must not hide module in {version:?}"
+        );
+    }
+}
+
+#[test]
+fn module_level_version_is_not_overridden_by_member_version() {
+    let mut db = setup(&["a"], None);
+    let module = file(
+        &mut db,
+        1,
+        "a/mod.lua",
+        "---@version 5.1\nlocal M = {}\n---@version 5.4\nfunction M.lua54_feature() end\nreturn M",
+    );
+    let caller = file(&mut db, 2, "a/control.lua", "");
+
+    set_runtime_version(&mut db, EmmyrcLuaVersion::Lua54);
+    assert_eq!(
+        db.module_file_from("mod", caller),
+        None,
+        "member @version must not make module visible outside its module-level version"
+    );
+
+    set_runtime_version(&mut db, EmmyrcLuaVersion::Lua51);
+    assert_eq!(db.module_file_from("mod", caller), Some(module));
+}
+
+#[test]
+fn version_hidden_module_falls_back_in_literal_pattern_and_fuzzy_lookup() {
+    let mut db = setup(&["a", "b"], None);
+    set_runtime_version(&mut db, EmmyrcLuaVersion::LuaJIT);
+    let hidden_literal = file(&mut db, 1, "a/path/only.lua", "---@version 5.1\nreturn {}");
+    let visible_literal = file(&mut db, 2, "b/path/only.lua", "return {}");
+    let hidden_pattern = file(&mut db, 3, "a/pkg/init.lua", "---@version 5.1\nreturn {}");
+    let visible_pattern = file(&mut db, 4, "b/pkg/init.lua", "return {}");
+    let hidden_fuzzy = file(&mut db, 5, "a/lib/helper.lua", "---@version 5.1\nreturn {}");
+    let visible_fuzzy = file(&mut db, 6, "a/deep/lib/helper.lua", "return {}");
+    let caller = file(&mut db, 7, "a/control.lua", "");
+
+    assert_eq!(
+        db.module_file_from("path/only.lua", caller),
+        Some(visible_literal)
+    );
+    assert_eq!(db.module_file_from("pkg", caller), Some(visible_pattern));
+    assert_eq!(db.module_file_from("helper", caller), Some(visible_fuzzy));
+
+    set_runtime_version(&mut db, EmmyrcLuaVersion::Lua51);
+    assert_eq!(
+        db.module_file_from("path/only.lua", caller),
+        Some(hidden_literal)
+    );
+    assert_eq!(db.module_file_from("pkg", caller), Some(hidden_pattern));
+    assert_eq!(db.module_file_from("helper", caller), Some(hidden_fuzzy));
+}
+
+#[test]
+fn version_conditions_are_alternatives_for_module_lookup() {
+    let mut db = setup(&["a"], None);
+    let module = file(&mut db, 1, "a/mod.lua", "---@version 5.1, 5.4\nreturn {}");
+    let caller = file(&mut db, 2, "a/control.lua", "");
+
+    for version in [EmmyrcLuaVersion::Lua51, EmmyrcLuaVersion::Lua54] {
+        set_runtime_version(&mut db, version);
+        assert_eq!(db.module_file_from("mod", caller), Some(module));
+    }
+    set_runtime_version(&mut db, EmmyrcLuaVersion::Lua53);
+    assert_eq!(db.module_file_from("mod", caller), None);
 }

@@ -63,6 +63,40 @@ impl<'db> SemanticModel<'db> {
         LuaType::Ref(def.type_decl_id())
     }
 
+    /// A class/enum definition table is the runtime value that *defines* the type,
+    /// not a reference to an instance. This distinction allows fields to be added
+    /// to the definition table (including from other files) while references stay closed.
+    pub fn type_def_def(&self, def: &TypeDef) -> LuaType {
+        LuaType::Def(def.type_decl_id())
+    }
+
+    /// Whether the type has a closed member surface (`---@type` / `@class` /
+    /// `@enum`, including aliases that resolve to them). A missing key on a
+    /// closed named type is definitely `nil`. Table literals, structural table
+    /// types and aliases that resolve to tables stay open and infer `Unknown`.
+    pub(crate) fn has_closed_member_surface(&self, ty: &LuaType) -> bool {
+        let expanded = match ty {
+            LuaType::Ref(_) | LuaType::Def(_) => {
+                let Some(expanded) = type_eval::expand_alias_head(self, ty) else {
+                    return false;
+                };
+                expanded
+            }
+            LuaType::Generic(_) => ty.clone(),
+            _ => return false,
+        };
+        match &expanded {
+            LuaType::Ref(id) | LuaType::Def(id) => self
+                .type_def_of(id)
+                .is_some_and(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum)),
+            LuaType::Generic(generic) => self
+                .type_def_of(generic.get_base_type_id_ref())
+                .is_some_and(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum)),
+            LuaType::Instance(instance) => self.has_closed_member_surface(instance.get_base()),
+            _ => false,
+        }
+    }
+
     /// All definition locations of a named type (used by duplicate-type checks).
     pub fn type_def_locations(&self, name: &str) -> Vec<TypeDef> {
         self.analysis()
@@ -256,8 +290,11 @@ impl<'db> SemanticModel<'db> {
                 && let Some(def) = facts
                     .type_def_by_owner_syntax(owner_syntax)
                     .filter(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum))
+                // A flags type describes integer values. Infer the variable
+                // from its initializer to keep the table distinct from a mask.
+                && !def.flags.enum_flags
             {
-                return Some(self.type_def_ref(def));
+                return Some(self.type_def_def(def));
             }
             // Parameter declarations: without `---@param`, try inferring closure parameter types from call sites
             // (in `f(function(msg) end)`, msg is determined by `fun(msg: string)`).
@@ -967,6 +1004,15 @@ impl<'db> SemanticModel<'db> {
                 return Some(ty);
             }
         }
+        // `---@class X` / `---@enum X` directly attached to a runtime member
+        // statement makes that member the definition table of X.
+        if let Some(member_def) = self
+            .file_facts_of(member_file)
+            .and_then(|facts| facts.member_by_id(member))
+            && let Some(def) = self.member_definition_type(member_file, member_def)
+        {
+            return Some(self.type_def_def(&def));
+        }
         // Runtime member assignments prefer VM projection: the TypeShell path does not perform higher-order generic call inference,
         // and would keep `E.foo_wrapped = wrap(function(a) ... end)` as `fun(...: T...)`.
         // Cycles/reentry are handled by `CacheEntry::InProgress` in the shared cache.
@@ -1016,6 +1062,30 @@ impl<'db> SemanticModel<'db> {
         };
         Some(ty)
     }
+
+    /// A `---@class` / `---@enum` annotation directly attached to the statement
+    /// that defines this runtime member or table field binds the member to that
+    /// type definition.
+    fn member_definition_type(&self, member_file: FileId, member_def: &Member) -> Option<TypeDef> {
+        let facts = self.file_facts_of(member_file)?;
+        let value_syntax = member_def.value_syntax?;
+        let tree = self.syntax_tree_of(member_file)?;
+        let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+        let owner_syntax = match member_def.source {
+            MemberSource::Runtime { .. } => node
+                .ancestors()
+                .find_map(LuaAssignStat::cast)?
+                .get_syntax_id(),
+            MemberSource::TableField { .. } => node
+                .ancestors()
+                .find_map(LuaTableField::cast)?
+                .get_syntax_id(),
+            MemberSource::DocField => return None,
+        };
+        let def = facts.type_def_by_owner_syntax(owner_syntax)?;
+        (matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum) && !def.flags.enum_flags)
+            .then(|| def.clone())
+    }
     /// 表构造字段的来源由 facts 记录, 无需查找表节点或声明初始化表达式.
     pub(crate) fn is_initializer_table_field(&self, member_def: &Member) -> bool {
         member_def.value_syntax.is_some()
@@ -1023,10 +1093,106 @@ impl<'db> SemanticModel<'db> {
     }
     /// 枚举声明绑定的运行时表.
     pub(crate) fn enum_table_owner(&self, def: &TypeDef) -> Option<SemanticId> {
+        if self.file_id() != def.file_id {
+            return self.model_for(def.file_id).enum_table_owner(def);
+        }
+        let facts = self.file_facts()?;
+        let owner_syntax = def.owner_syntax?;
         let tree = self.syntax_tree_of(def.file_id)?;
-        let owner = def.owner_syntax?.to_node_from_root(&tree.get_red_root())?;
-        let table = owner.children().find_map(LuaTableExpr::cast)?;
-        Some(SemanticId::member(def.file_id, table.get_range()))
+        let owner = owner_syntax.to_node_from_root(&tree.get_red_root())?;
+        if let Some(table) = owner.children().find_map(LuaTableExpr::cast) {
+            return Some(SemanticId::member(def.file_id, table.get_range()));
+        }
+        // The runtime table can also be produced by an expression, for example
+        // `local value = wrap { ... }` where `wrap` is generic and returns its
+        // table argument. Resolve the declaration initializer to find the
+        // actual table literal instead of requiring a direct child of the
+        // annotated statement.
+        for decl in facts.decls_by_owner_syntax(owner_syntax) {
+            let Some(value_syntax) = decl.value_expr_syntax else {
+                continue;
+            };
+            if let LuaType::TableConst(table) = self.type_of_expr(value_syntax) {
+                return Some(SemanticId::member(table.file_id, table.value));
+            }
+        }
+        None
+    }
+
+    pub fn table_enum_def(
+        &self,
+        member_file: FileId,
+        table_range: rowan::TextRange,
+    ) -> Option<&'db TypeDef> {
+        let facts = self.file_facts_of(member_file)?;
+        let def = if let Some(decl) = facts.decl_by_value_range(table_range) {
+            facts.type_def_by_owner_syntax(decl.owner_syntax?)?
+        } else {
+            // Assignments to a predeclared name or dotted path have no new
+            // declaration. Confirm the exact table via the annotation owner below.
+            let def = facts.nearest_type_def_before(table_range.start())?;
+            if !def.owner_syntax?.get_range().contains_range(table_range) {
+                return None;
+            }
+            def
+        };
+        if def.kind != TypeDefKind::Enum
+            || self.enum_table_owner(def)?.member_key_range()? != table_range
+        {
+            return None;
+        }
+        Some(def)
+    }
+
+    /// Resolve the enum definition that owns a table-literal member.
+    pub fn enum_member_def(&self, member: &SemanticId) -> Option<&'db TypeDef> {
+        let file_id = match member {
+            SemanticId::Member(key) => key.file_id,
+            _ => return None,
+        };
+        let facts = self.file_facts_of(file_id)?;
+        let member_def = facts.member_by_id(member)?;
+        if let SemanticId::TypeDef(_) = &member_def.owner
+            && let Some(def) = facts.type_def_by_id(&member_def.owner)
+            && def.kind == TypeDefKind::Enum
+        {
+            return Some(def);
+        }
+        if let SemanticId::Member(table_key) = &member_def.owner
+            && let Some(def) = self.table_enum_def(file_id, table_key.key_range)
+        {
+            return Some(def);
+        }
+        let value_syntax = member_def.value_syntax?;
+        let tree = self.syntax_tree_of(file_id)?;
+        let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+        // The member that *holds* the enum table (`t.PPP = { ... }`) is the
+        // definition table, not one of the enum's members.
+        if LuaTableExpr::cast(node.clone()).is_some() {
+            return None;
+        }
+        let table = node.ancestors().find_map(LuaTableExpr::cast)?;
+        self.table_enum_def(file_id, table.get_range())
+    }
+
+    /// Resolve an enum definition when the declaration is bound to an enum table.
+    pub fn enum_def_for_decl(&self, decl: &SemanticId) -> Option<&'db TypeDef> {
+        let SemanticId::Decl(key) = decl else {
+            return None;
+        };
+        let facts = self.file_facts_of(key.file_id)?;
+        let decl_info = facts.decl_by_id(decl)?;
+        if let Some(owner_syntax) = decl_info.owner_syntax
+            && let Some(def) = facts.type_def_by_owner_syntax(owner_syntax)
+            && def.kind == TypeDefKind::Enum
+        {
+            return Some(def);
+        }
+        let value_syntax = decl_info.value_expr_syntax?;
+        let tree = self.syntax_tree_of(key.file_id)?;
+        let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
+        let table = LuaTableExpr::cast(node)?;
+        self.table_enum_def(key.file_id, table.get_range())
     }
 
     /// If the member belongs to an `---@enum` table and its value is an integer literal, return the corresponding IntegerConst.
@@ -1040,11 +1206,14 @@ impl<'db> SemanticModel<'db> {
         let SemanticId::Member(table_key) = &member_def.owner else {
             return None;
         };
-        let table_range = table_key.key_range;
-        let decl = facts.decl_by_value_range(table_range)?;
-        facts
-            .type_def_by_owner_syntax(decl.owner_syntax?)
-            .filter(|def| matches!(def.kind, TypeDefKind::Enum))?;
+        let def = self.table_enum_def(member_file, table_key.key_range)?;
+        if def.flags.enum_flags {
+            let ty = LuaType::Ref(def.type_decl_id());
+            if let Some(flags) = self.flag_enum(&ty) {
+                let entry = flags.members.iter().find(|entry| &entry.id == member)?;
+                return Some(LuaType::FlagConst(flags.id.clone(), entry.value));
+            }
+        }
         let value_syntax = member_def.value_syntax?;
         let tree = self.syntax_tree_of(member_file)?;
         let node = value_syntax.to_node_from_root(&tree.get_red_root())?;
@@ -1730,24 +1899,23 @@ impl<'db> SemanticModel<'db> {
 }
 
 fn project_base_type(model: &SemanticModel<'_>, def: &TypeDef, doc_type: LuaDocType) -> LuaType {
+    if let LuaDocType::Union(union) = &doc_type {
+        return LuaType::union(
+            union
+                .get_types()
+                .map(|ty| project_base_type(model, def, ty)),
+        );
+    }
     if let LuaDocType::Binary(binary) = &doc_type {
         let Some((left, right)) = binary.get_types() else {
             return LuaType::Unknown;
         };
-        match binary.get_op_token().map(|op| op.get_op()) {
-            Some(LuaTypeBinaryOperator::Intersection) => {
-                return LuaType::Intersection(Rc::new(LuaIntersectionType::new(vec![
-                    project_base_type(model, def, left),
-                    project_base_type(model, def, right),
-                ])));
-            }
-            Some(LuaTypeBinaryOperator::Union) => {
-                return LuaType::union(vec![
-                    project_base_type(model, def, left),
-                    project_base_type(model, def, right),
-                ]);
-            }
-            _ => {}
+        if binary.get_op_token().map(|op| op.get_op()) == Some(LuaTypeBinaryOperator::Intersection)
+        {
+            return LuaType::Intersection(Rc::new(LuaIntersectionType::new(vec![
+                project_base_type(model, def, left),
+                project_base_type(model, def, right),
+            ])));
         }
     }
     if matches!(doc_type, LuaDocType::Object(_)) {

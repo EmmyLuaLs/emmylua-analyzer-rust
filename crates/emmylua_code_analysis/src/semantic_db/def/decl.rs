@@ -8,11 +8,13 @@ use super::SemanticId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeclKind {
-    /// `local x` / `local x <const>` / for-loop variables.
-    /// `is_const`: `<const>` attribute; `is_iter`: `for` loop variable (old `LocalAttribute::IterConst`).
+    /// `local x` / `local x <const>` / `local x <close>` / for-loop variables.
+    /// `is_const`: `<const>` attribute; `is_iter`: `for` loop variable;
+    /// `is_close`: `<close>` attribute.
     Local {
         is_const: bool,
         is_iter: bool,
+        is_close: bool,
     },
     Param,
     Global,
@@ -51,8 +53,13 @@ pub struct Decl {
     pub module_path: Option<SmolStr>,
     /// `---@deprecated` (same comment block as the declaration).
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]` (same comment block as the declaration).
+    pub deprecated_message: Option<SmolStr>,
     /// `---@readonly` (annotation owned by this declaration).
     pub readonly: bool,
+    /// Whether a write reference to this declaration exists in its file.
+    /// Filled in once `FileFacts` has collected all declarations and scopes.
+    pub has_write: bool,
     /// `---@[lsp_optimization("delayed_definition")]`: type resolution is deferred to a later assignment.
     pub delayed_definition: bool,
     /// `---@version` conditions owned by this declaration (works for non-function
@@ -63,6 +70,23 @@ pub struct Decl {
 impl Decl {
     pub fn name_offset(&self) -> TextSize {
         self.name_range.start()
+    }
+
+    /// Whether this declaration is effectively read-only in its file.
+    ///
+    /// Locals and parameters are read-only when they are explicitly marked
+    /// (`---@readonly`) or language-level read-only (`<const>`, `<close>`,
+    /// for-loop variables), or when no write reference exists in the file.
+    /// Globals only honor explicit annotations because other files may write them.
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+            || matches!(
+                self.kind,
+                DeclKind::Local { is_const: true, .. }
+                    | DeclKind::Local { is_iter: true, .. }
+                    | DeclKind::Local { is_close: true, .. }
+            )
+            || (self.kind.is_local() && !self.has_write)
     }
 
     pub fn new(file_id: FileId, name: SmolStr, kind: DeclKind, name_range: TextRange) -> Self {
@@ -81,7 +105,9 @@ impl Decl {
             is_implicit_self: false,
             module_path: None,
             deprecated: false,
+            deprecated_message: None,
             readonly: false,
+            has_write: false,
             delayed_definition: false,
             version_conds: Vec::new(),
         }
