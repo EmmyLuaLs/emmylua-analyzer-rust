@@ -410,7 +410,12 @@ pub(super) fn substitute_named_refs_in_function(
         fun.is_variadic(),
         fun.get_params()
             .iter()
-            .map(|(name, ty)| (name.clone(), ty.as_ref().map(|ty| substitute_named_refs(ty, map))))
+            .map(|(name, ty)| {
+                (
+                    name.clone(),
+                    ty.as_ref().map(|ty| substitute_named_refs(ty, map)),
+                )
+            })
             .collect(),
         substitute_named_refs(fun.get_ret(), map),
         Some(fun.get_generic_params().to_vec()),
