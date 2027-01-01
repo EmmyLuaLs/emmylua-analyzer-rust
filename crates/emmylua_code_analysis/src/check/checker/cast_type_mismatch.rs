@@ -9,7 +9,7 @@ use crate::DiagnosticCode;
 use crate::LuaType;
 use crate::semantic_model::SemanticModel;
 
-use super::{CheckContext, Checker};
+use super::{CheckContext, Checker, is_generic_param_ref, is_unresolved_named_type};
 use crate::semantic_model::render::humanize_type;
 
 pub struct CastTypeMismatchChecker;
@@ -28,7 +28,7 @@ impl Checker for CastTypeMismatchChecker {
     }
 }
 
-fn cast_origin_constraint(semantic_model: &SemanticModel<'_>, ty: &LuaType) -> Option<LuaType> {
+fn cast_generic_constraint(semantic_model: &SemanticModel<'_>, ty: &LuaType) -> Option<LuaType> {
     match ty {
         LuaType::TplRef(tpl) => tpl.get_constraint().cloned(),
         LuaType::Ref(id) | LuaType::Def(id) => {
@@ -63,8 +63,10 @@ fn check_cast_tag(
     };
     let origin_type = semantic_model.type_of_expr(key_expr.get_syntax_id());
     // Generic parameters participate via their constraint: `---@cast animal Animal` is valid for `T: Animal`.
-    let check_origin =
-        cast_origin_constraint(semantic_model, &origin_type).unwrap_or_else(|| origin_type.clone());
+    let origin_constraint = cast_generic_constraint(semantic_model, &origin_type);
+    let origin_unconstrained_generic =
+        origin_constraint.is_none() && is_generic_param_ref(semantic_model, &origin_type);
+    let check_origin = origin_constraint.unwrap_or_else(|| origin_type.clone());
     for op_type in cast_tag.get_op_types() {
         // Casts with operators are not checked.
         if op_type.get_op().is_some() {
@@ -74,9 +76,24 @@ fn check_cast_tag(
             continue;
         };
         let target_type = semantic_model.doc_type_lua(target_doc_type.get_syntax_id());
-        if semantic_model.type_check_subtype(&check_origin, &target_type)
-            || semantic_model.type_check_subtype(&target_type, &check_origin)
-            || cast_broad_compatible(&check_origin, &target_type)
+        let target_constraint = cast_generic_constraint(semantic_model, &target_type);
+        let target_unconstrained_generic =
+            target_constraint.is_none() && is_generic_param_ref(semantic_model, &target_type);
+        let check_target = target_constraint.unwrap_or_else(|| target_type.clone());
+        if is_unresolved_named_type(semantic_model, &check_origin)
+            || is_unresolved_named_type(semantic_model, &check_target)
+            || origin_unconstrained_generic
+            || target_unconstrained_generic
+        {
+            continue;
+        }
+        // A nil value may be narrowed to any target type with `---@cast`.
+        if matches!(check_origin, LuaType::Nil) {
+            continue;
+        }
+        if semantic_model.type_check_subtype(&check_origin, &check_target)
+            || semantic_model.type_check_subtype(&check_target, &check_origin)
+            || cast_broad_compatible(&check_origin, &check_target)
         {
             continue;
         }

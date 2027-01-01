@@ -124,6 +124,34 @@ mod tests {
     }
 
     #[test]
+    fn test_named_return_overload_rows_count_all_slots() {
+        let mut ws = VirtualWorkspace::new();
+        ws.enable_full_diagnostic();
+
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::IncompleteSignatureDoc,
+            r#"
+            ---@return_overload file
+            ---@return_overload nil, string err, integer errcode
+            local function f()
+                return nil, "err", 1
+            end
+            "#
+        ));
+
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::IncompleteSignatureDoc,
+            r#"
+            ---@return_overload file
+            ---@return_overload nil, string err, integer errcode
+            local function f()
+                return nil, "err", 1, "extra"
+            end
+            "#
+        ));
+    }
+
+    #[test]
     fn test_variadic_return_overload_does_not_trigger_incomplete_signature_doc() {
         let mut ws = VirtualWorkspace::new();
         ws.enable_full_diagnostic();

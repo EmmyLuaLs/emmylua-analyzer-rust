@@ -30,14 +30,11 @@ mod tests;
 
 /// Extract keys usable as object fields from literal types (strings/integers, including unions).
 pub fn literal_keys(ty: &LuaType) -> Vec<(LuaMemberKey, LuaType)> {
-    use LuaType::*;
     match ty {
-        StringConst(s) => vec![(LuaMemberKey::Name(SmolStr::new(s.as_str())), ty.clone())],
-        DocStringConst(s) => vec![(LuaMemberKey::Name(SmolStr::new(s.as_str())), ty.clone())],
-        IntegerConst(i) => vec![(LuaMemberKey::Integer(*i), ty.clone())],
-        DocIntegerConst(i) => vec![(LuaMemberKey::Integer(*i), ty.clone())],
-        Union(union) => union.iter().flat_map(literal_keys).collect(),
-        _ => Vec::new(),
+        LuaType::Union(union) => union.iter().flat_map(literal_keys).collect(),
+        _ => member_key_from_literal(ty)
+            .map(|key| vec![(key, ty.clone())])
+            .unwrap_or_default(),
     }
 }
 
@@ -135,8 +132,7 @@ pub fn member_key_from_literal(ty: &LuaType) -> Option<LuaMemberKey> {
         LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
             Some(LuaMemberKey::Name(SmolStr::new(s.as_str())))
         }
-        LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => Some(LuaMemberKey::Integer(*i)),
-        _ => None,
+        _ => ty.as_integer_const().map(LuaMemberKey::Integer),
     }
 }
 

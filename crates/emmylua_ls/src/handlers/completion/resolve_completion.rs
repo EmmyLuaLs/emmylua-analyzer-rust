@@ -15,15 +15,23 @@ pub fn resolve_completion(
     analysis: &EmmyLuaAnalysis,
     mut completion_item: CompletionItem,
     completion_data: CompletionData,
-    _client_id: ClientId,
+    client_id: ClientId,
 ) -> CompletionItem {
+    if !analysis.is_current(&completion_data.revision) {
+        return completion_item;
+    }
     let (file_id, offset) = match &completion_data.typ {
         CompletionDataType::Member { file_id, range }
-        | CompletionDataType::Decl { file_id, range } => (FileId::new(*file_id), range.0),
+        | CompletionDataType::Decl { file_id, range } => {
+            let Some(file_id) = FileId::try_new(*file_id).ok() else {
+                return completion_item;
+            };
+            (file_id, range.0)
+        }
         _ => return completion_item,
     };
 
-    let Some(document) = analysis.db.document(file_id) else {
+    let Some(document) = analysis.db().document(file_id) else {
         return completion_item;
     };
     let Some(position) = document.to_lsp_position(offset.into()) else {
@@ -39,8 +47,12 @@ pub fn resolve_completion(
         _ => return completion_item,
     };
 
-    // Split out the code block: detail is the Lua code body; the rest becomes documentation.
-    if let Some((code, doc)) = extract_code_block(&value) {
+    if let Some((code, mut doc)) = extract_code_block(&value) {
+        // VS Code shows detail alongside documentation. Other clients may only show documentation.
+        if !client_id.is_vscode() {
+            let separator = if doc.is_empty() { "" } else { "\n\n" };
+            doc.insert_str(0, &format!("```lua\n{code}\n```{separator}"));
+        }
         completion_item.detail = Some(code);
         if !doc.trim().is_empty() {
             completion_item.documentation = Some(Documentation::MarkupContent(MarkupContent {

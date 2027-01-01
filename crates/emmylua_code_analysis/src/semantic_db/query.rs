@@ -12,25 +12,21 @@ use super::SemanticDatabase;
 use super::def::Decl;
 use super::def::TypeScope;
 use super::def::{
-    AccessPath, ChangedKeys, ConstructorAttribute, DeclKind, DependencyKey, DocGenericParam,
-    ExportKey, LuaMemberKey, MemberPathKey, MemberRef, MemberSource, MemberUse, ModuleExport,
-    ModuleInfo, ModuleNode, ModuleNodeId, ModuleVisibility, OwnerId, SemanticId, TypeDef,
-    TypeDefKind,
+    AccessPath, ConstructorAttribute, DeclKind, DocGenericParam, ExportKey, LuaMemberKey,
+    MemberPathKey, MemberRef, MemberSource, MemberUse, ModuleExport, ModuleInfo, ModuleNode,
+    ModuleNodeId, ModuleVisibility, OwnerId, SemanticId, TypeDef, TypeDefKind, version_conds_match,
 };
-use super::exports::{
-    FileExports, GlobalExport, MemberExport, module_export_owner_file, owner_id_from_semantic_id,
-};
+use super::exports::{FileExports, module_export_owner_file, owner_id_from_semantic_id};
 use super::facts::{FactsBuilder, FileFacts};
 use super::inputs::WorkspaceRoot;
-use super::types::{
-    LiteralShell, PrimitiveType, TableId, TypeCandidate, TypeShell, checked_integer_arithmetic,
-};
+use super::types::{LiteralShell, PrimitiveType, TableId, TypeShell, checked_integer_arithmetic};
 use crate::Emmyrc;
 use crate::FileId;
+use crate::types::{GenericInstanceRef, StrTplRef};
 use emmylua_parser::{
     BinaryOperator, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaDocType, LuaExpr, LuaIndexExpr,
     LuaLiteralExpr, LuaLiteralToken, LuaReturnStat, LuaSyntaxId, LuaSyntaxTree,
-    LuaTypeBinaryOperator, LuaVersionCondition, UnaryOperator,
+    LuaTypeBinaryOperator, LuaVersionCondition, LuaVersionNumber, UnaryOperator,
 };
 use rowan::{TextRange, TextSize};
 
@@ -61,158 +57,6 @@ pub(crate) fn build_file_facts(db: &SemanticDatabase, file_id: FileId, text: &st
         .expect("syntax tree must be built before read");
     let chunk = tree.get_chunk_node();
     FactsBuilder::new(file_id, workspace_id).build(&chunk, text)
-}
-
-/// Rebuild all write-time caches from the current inputs.
-///
-/// This is the only place where the per-file and shard caches are populated.
-/// Read-side query functions perform pure map lookups and never call `get_or_init`.
-pub(crate) fn changed_keys(old: Option<&FileExports>, new: Option<&FileExports>) -> ChangedKeys {
-    let empty = FileExports::default();
-    let old = old.unwrap_or(&empty);
-    let new = new.unwrap_or(&empty);
-    let mut changed = ChangedKeys::default();
-
-    // Globals: same-name declaration identity/payload changes.
-    let old_globals: HashMap<&str, &GlobalExport> = old
-        .globals
-        .iter()
-        .map(|global| (global.name.as_str(), global))
-        .collect();
-    let new_globals: HashMap<&str, &GlobalExport> = new
-        .globals
-        .iter()
-        .map(|global| (global.name.as_str(), global))
-        .collect();
-    for (name, old_global) in &old_globals {
-        if new_globals.get(name) != Some(old_global) {
-            changed.insert(DependencyKey::Global(SmolStr::new(*name)));
-        }
-    }
-    for name in new_globals.keys() {
-        if !old_globals.contains_key(name) {
-            changed.insert(DependencyKey::Global(SmolStr::new(*name)));
-        }
-    }
-
-    // Named types: canonical `(scope, full_name)` key.
-    fn type_map(exports: &FileExports) -> HashMap<ExportKey, Vec<&TypeDef>> {
-        let mut map: HashMap<ExportKey, Vec<&TypeDef>> = HashMap::new();
-        for def in &exports.types {
-            map.entry(def.export_key()).or_default().push(def);
-        }
-        map
-    }
-    let old_types = type_map(old);
-    let new_types = type_map(new);
-    for (key, old_defs) in &old_types {
-        if new_types.get(key) != Some(old_defs)
-            && let ExportKey::Type(scope, name) = key
-        {
-            insert_type_changed_keys(&mut changed, *scope, name);
-        }
-    }
-    for key in new_types.keys() {
-        if !old_types.contains_key(key)
-            && let ExportKey::Type(scope, name) = key
-        {
-            insert_type_changed_keys(&mut changed, *scope, name);
-        }
-    }
-
-    // Runtime values: `local M = {}` implementing `@class M`.
-    let runtime_map = |exports: &FileExports| {
-        exports
-            .runtime_values
-            .iter()
-            .map(|(name, decl)| (name.clone(), decl.clone()))
-            .collect::<HashMap<SmolStr, SemanticId>>()
-    };
-    let old_runtime = runtime_map(old);
-    let new_runtime = runtime_map(new);
-    for (name, old_decl) in &old_runtime {
-        if new_runtime.get(name) != Some(old_decl) {
-            changed.insert(DependencyKey::RuntimeValue(name.clone()));
-            changed.insert(DependencyKey::Global(name.clone()));
-        }
-    }
-    for name in new_runtime.keys() {
-        if !old_runtime.contains_key(name) {
-            changed.insert(DependencyKey::RuntimeValue(name.clone()));
-            changed.insert(DependencyKey::Global(name.clone()));
-        }
-    }
-
-    // Members: canonical `(OwnerId, LuaMemberKey)`.
-    fn member_map(exports: &FileExports) -> HashMap<DependencyKey, Vec<&MemberExport>> {
-        let mut map: HashMap<DependencyKey, Vec<&MemberExport>> = HashMap::new();
-        for member in &exports.members {
-            let key = match member.export_key() {
-                ExportKey::Member(owner_id, key) => DependencyKey::Member(owner_id, key),
-                ExportKey::RuntimeMember(key) => DependencyKey::RuntimeMember(key),
-                _ => continue,
-            };
-            map.entry(key).or_default().push(member);
-            if member.path_key.is_some() && member.is_direct {
-                map.entry(DependencyKey::Member(
-                    member.owner_id.clone(),
-                    member.key.clone(),
-                ))
-                .or_default()
-                .push(member);
-            }
-        }
-        map
-    }
-    let old_members = member_map(old);
-    let new_members = member_map(new);
-    for (key, old_entries) in &old_members {
-        let same = new_members.get(key).is_some_and(|new_entries| {
-            new_entries.len() == old_entries.len()
-                && new_entries
-                    .iter()
-                    .zip(old_entries.iter())
-                    .all(|(new_member, old_member)| new_member.surface_eq(old_member))
-        });
-        if !same {
-            changed.insert(key.clone());
-        }
-    }
-    for key in new_members.keys() {
-        if !old_members.contains_key(key) {
-            changed.insert(key.clone());
-        }
-    }
-
-    // Module export identity.
-    if old.module != new.module {
-        changed.insert(DependencyKey::Module(old.file_id));
-        changed.insert(DependencyKey::Module(new.file_id));
-    }
-
-    // Require aliases: consumers of the aliased module must refresh.
-    if old.aliases != new.aliases {
-        for alias in old.aliases.iter().chain(new.aliases.iter()) {
-            changed.insert(DependencyKey::Module(alias.module_file));
-        }
-    }
-
-    changed
-}
-
-/// Publish the positive Type key plus negative TypeName keys for a changed type.
-///
-/// File-private types are skipped: they are only visible in their own file, and
-/// references in the declaring file are rebuilt in the same write.
-fn insert_type_changed_keys(changed: &mut ChangedKeys, scope: TypeScope, full_name: &SmolStr) {
-    changed.insert(DependencyKey::Type(scope, full_name.clone()));
-    if matches!(scope, TypeScope::File(_)) {
-        return;
-    }
-    changed.insert(DependencyKey::TypeName(full_name.clone()));
-    if let Some((_, bare)) = full_name.rsplit_once('.') {
-        changed.insert(DependencyKey::TypeName(SmolStr::new(bare)));
-    }
 }
 
 pub(crate) fn workspace_type_index_for(
@@ -432,7 +276,13 @@ pub(crate) fn resolve_member_id(
         return Some(member.id.clone());
     }
     for resolved in resolve_owner_set(db, owner.clone()) {
-        for member in members_of_owner(db, resolved).iter() {
+        // A name key reads the by-name bucket: the same members, in the same order, as the whole
+        // list filtered by that key, without a scan of every member per use.
+        let members = match &member_use.key {
+            LuaMemberKey::Name(name) => members_of_owner_named(db, resolved, name.clone()),
+            _ => members_of_owner(db, resolved),
+        };
+        for member in members.iter() {
             let member_facts = if member.file_id == facts.file_id {
                 Some(facts)
             } else {
@@ -770,10 +620,12 @@ pub(crate) fn type_defs_in_scope(
     }
 }
 
-/// Look up a global type (`@class` etc.) by full name (cross-file, reuses the workspace type index).
+/// Resolve a type name as a global Lua value. Annotation lookup uses
+/// `resolve_type_def` and can still see type-only flag definitions.
 pub(crate) fn global_type_by_name(db: &SemanticDatabase, full_name: SmolStr) -> Option<SemanticId> {
     find_global_types(db, &full_name)
-        .first()
+        .iter()
+        .find(|def| !def.is_type_only_flags())
         .map(|def| def.id.clone())
 }
 
@@ -1319,7 +1171,7 @@ pub(crate) fn file_workspace_id(db: &SemanticDatabase, file_id: FileId) -> Optio
 pub(crate) fn module_file_of(
     db: &SemanticDatabase,
     config: &Emmyrc,
-    module_name: SmolStr,
+    module_name: &str,
 ) -> Option<FileId> {
     module_file_in_root(db, config, module_name, None)
 }
@@ -1329,7 +1181,7 @@ pub(crate) fn module_file_of(
 pub(crate) fn module_file_from(
     db: &SemanticDatabase,
     config: &Emmyrc,
-    module_name: SmolStr,
+    module_name: &str,
     caller: FileId,
 ) -> Option<FileId> {
     let root = db
@@ -1351,7 +1203,7 @@ fn map_module_name(config: &Emmyrc, name: &str) -> String {
 fn module_file_in_root(
     db: &SemanticDatabase,
     config: &Emmyrc,
-    module_name: SmolStr,
+    module_name: &str,
     source_root: Option<&Path>,
 ) -> Option<FileId> {
     let name = module_name.replace(['\\', '/'], ".");
@@ -1363,6 +1215,8 @@ fn module_file_in_root(
     } else {
         rewritten
     };
+    let version = db.lua_version();
+    let version_ref = version.as_ref();
     let lookup = |find: &dyn Fn(&ModuleIndex) -> Option<FileId>| {
         db.workspace_lookup_order()
             .iter()
@@ -1378,30 +1232,31 @@ fn module_file_in_root(
     // Keep upstream's path-style imports ahead of fuzzy matches: otherwise
     // `src/helper.lua` could resolve to an unrelated module named `lua`.
     if literal.contains('/')
-        && let Some(file) = lookup(&|index| index.resolve_literal_path(&literal, source_root))
+        && let Some(file) =
+            lookup(&|index| index.resolve_literal_path(&literal, source_root, version_ref))
     {
         return Some(file);
     }
     // Already-mapped aliases must not be rewritten a second time. Exact names
     // across all roots take precedence over any fuzzy fallback.
-    if let Some(file) = lookup(&|index| index.exact(&name, source_root)) {
+    if let Some(file) = lookup(&|index| index.exact(&name, source_root, version_ref)) {
         return Some(file);
     }
     if mapped != name {
-        if let Some(file) = lookup(&|index| index.exact(&mapped, source_root)) {
+        if let Some(file) = lookup(&|index| index.exact(&mapped, source_root, version_ref)) {
             return Some(file);
         }
     }
     let patterns = config.module_patterns();
     for query in [mapped.as_str(), name.as_str()] {
-        if let Some(file) = lookup(&|index| index.fuzzy_prefix(query, source_root)) {
+        if let Some(file) = lookup(&|index| index.fuzzy_prefix(query, source_root, version_ref)) {
             return Some(file);
         }
-        if let Some(file) = lookup(&|index| index.fuzzy(query, source_root)) {
+        if let Some(file) = lookup(&|index| index.fuzzy(query, source_root, version_ref)) {
             return Some(file);
         }
     }
-    lookup(&|index| index.resolve_by_pattern(&mapped, &patterns, source_root))
+    lookup(&|index| index.resolve_by_pattern(&mapped, &patterns, source_root, version_ref))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1500,24 +1355,40 @@ impl ModuleIndex {
         self.root = root;
     }
 
+    fn entry_of(&self, file_id: FileId) -> Option<&ModuleEntry> {
+        self.entry_by_file_id
+            .get(&file_id)
+            .and_then(|&index| self.entries.get(index))
+    }
+
+    fn version_visible(&self, file_id: FileId, version: Option<&LuaVersionNumber>) -> bool {
+        let Some(version) = version else {
+            return true;
+        };
+        self.entry_of(file_id)
+            .is_some_and(|entry| version_conds_match(&entry.version_conds, version))
+    }
+
     fn root_preference(&self, file_id: FileId, source_root: Option<&Path>) -> bool {
         source_root.is_some()
             && self
-                .entry_by_file_id
-                .get(&file_id)
-                .and_then(|&index| self.entries.get(index))
+                .entry_of(file_id)
                 .map(|entry| entry.source_root.as_path())
                 != source_root
     }
 
-    fn exact(&self, name: &str, source_root: Option<&Path>) -> Option<FileId> {
+    fn exact(
+        &self,
+        name: &str,
+        source_root: Option<&Path>,
+        version: Option<&LuaVersionNumber>,
+    ) -> Option<FileId> {
         let node = self.nodes.get(&self.find_module_node(name)?)?;
         node.file_ids
             .iter()
-            .filter_map(|file| {
-                self.entry_by_file_id
-                    .get(file)
-                    .and_then(|&index| self.entries.get(index))
+            .filter_map(|file| self.entry_of(*file))
+            .filter(|entry| {
+                version.is_none_or(|version| version_conds_match(&entry.version_conds, version))
             })
             .min_by_key(|entry| {
                 (
@@ -1543,11 +1414,18 @@ impl ModuleIndex {
     }
 
     /// Match a literal relative path containing `/` (`signalstrings/signalstrings.lua`).
-    fn resolve_literal_path(&self, name: &str, source_root: Option<&Path>) -> Option<FileId> {
+    fn resolve_literal_path(
+        &self,
+        name: &str,
+        source_root: Option<&Path>,
+        version: Option<&LuaVersionNumber>,
+    ) -> Option<FileId> {
         let rel = name.replace('\\', "/");
         for root in self.preferred_roots(source_root) {
             let candidate = root.join(&rel);
-            if let Some(file_id) = self.by_path.get(&normalize_path(&candidate)) {
+            if let Some(file_id) = self.by_path.get(&normalize_path(&candidate))
+                && self.version_visible(*file_id, version)
+            {
                 return Some(*file_id);
             }
         }
@@ -1558,12 +1436,17 @@ impl ModuleIndex {
     ///
     /// Longest remaining suffix wins, so an exact longer module name is always
     /// preferred over a shorter prefix match.
-    fn fuzzy_prefix(&self, name: &str, source_root: Option<&Path>) -> Option<FileId> {
+    fn fuzzy_prefix(
+        &self,
+        name: &str,
+        source_root: Option<&Path>,
+        version: Option<&LuaVersionNumber>,
+    ) -> Option<FileId> {
         let mut parts: Vec<&str> = name.split('.').collect();
         while parts.len() > 1 {
             parts.remove(0);
             let candidate = parts.join(".");
-            if let Some(file_id) = self.exact(&candidate, source_root) {
+            if let Some(file_id) = self.exact(&candidate, source_root, version) {
                 return Some(file_id);
             }
         }
@@ -1572,17 +1455,24 @@ impl ModuleIndex {
 
     /// Suffix fuzzy matching (old `fuzzy_find_module`): `event` matches `lua.cmp.utils.event`;
     /// prefer the fewest leading segments, then take one stably in module-name lexicographic order.
-    fn fuzzy(&self, name: &str, source_root: Option<&Path>) -> Option<FileId> {
+    fn fuzzy(
+        &self,
+        name: &str,
+        source_root: Option<&Path>,
+        version: Option<&LuaVersionNumber>,
+    ) -> Option<FileId> {
         let last_name = name.rsplit('.').next().unwrap_or(name);
         let file_ids = self.module_name_to_file_ids.get(last_name)?;
         let suffix = format!(".{name}");
         file_ids
             .iter()
             .filter_map(|&file_id| {
-                let entry = self
-                    .entry_by_file_id
-                    .get(&file_id)
-                    .and_then(|&index| self.entries.get(index))?;
+                let entry = self.entry_of(file_id)?;
+                if let Some(version) = version
+                    && !version_conds_match(&entry.version_conds, version)
+                {
+                    return None;
+                }
                 let full_module_name = entry.full_module_name.as_str();
                 let leading_segment_count = if full_module_name == name {
                     Some(0)
@@ -1608,13 +1498,16 @@ impl ModuleIndex {
         name: &str,
         patterns: &[SmolStr],
         source_root: Option<&Path>,
+        version: Option<&LuaVersionNumber>,
     ) -> Option<FileId> {
         let rel = name.replace('.', "/");
         for root in self.preferred_roots(source_root) {
             for pattern in patterns {
                 let candidate = pattern.replace('?', &rel);
                 let candidate = root.join(candidate);
-                if let Some(file_id) = self.by_path.get(&normalize_path(&candidate)) {
+                if let Some(file_id) = self.by_path.get(&normalize_path(&candidate))
+                    && self.version_visible(*file_id, version)
+                {
                     return Some(*file_id);
                 }
             }
@@ -1880,24 +1773,38 @@ fn push_type_associated_owner_ids(
         }
         for &(file_id, ref bare_name) in locations {
             if let Some(decl_id) = index.runtime_value_in(file_id, bare_name) {
-                if let Some(decl_owner) = canonical_owner_id(db, &decl_id) {
-                    push_unique_owner_id(out, decl_owner);
-                }
-                // Main-workspace `---@meta` API files use a global runtime table
-                // (`_KLuaPlayer = {}`) as the type surface, while its methods are
-                // declared under `Name("_KLuaPlayer")`. Include that owner so
-                // `@class _KLuaPlayer` + `function _KLuaPlayer.Msg` resolves.
-                if let SemanticId::Decl(key) = &decl_id
-                    && let Some(decl_facts) = db.file_facts_of(key.file_id)
-                    && let Some(decl) = decl_facts.decl_by_id(&decl_id)
-                    && matches!(decl.kind, DeclKind::Global)
-                    && decl_facts.is_meta
-                    && file_workspace_id(db, key.file_id).is_some_and(|ws| ws.is_main())
-                {
-                    push_unique_owner_id(
-                        out,
-                        OwnerId::Concrete(SemanticId::name(decl.name.clone())),
-                    );
+                let decl_info = match &decl_id {
+                    SemanticId::Decl(key) => db
+                        .file_facts_of(key.file_id)
+                        .and_then(|facts| facts.decl_by_id(&decl_id)),
+                    _ => None,
+                };
+                // `---@type Foo` + `Foo = {}` is a *reference* to Foo, not Foo's
+                // definition table; it must not contribute its runtime members
+                // to the class surface.
+                let is_reference = decl_info.is_some_and(|decl| decl.doc_type_syntax.is_some());
+                if !is_reference {
+                    if let Some(decl_owner) = canonical_owner_id(db, &decl_id) {
+                        push_unique_owner_id(out, decl_owner);
+                    }
+                    if let Some(decl) = decl_info {
+                        push_definition_table_fields_owner(db, decl, out);
+                        // Main-workspace `---@meta` API files use a global runtime table
+                        // as the type surface, while its methods are declared under
+                        // `Name("...")`. Include that owner so `@class` + dotted methods
+                        // resolve.
+                        if matches!(decl.kind, DeclKind::Global)
+                            && db
+                                .file_facts_of(decl.file_id)
+                                .is_some_and(|facts| facts.is_meta)
+                            && file_workspace_id(db, decl.file_id).is_some_and(|ws| ws.is_main())
+                        {
+                            push_unique_owner_id(
+                                out,
+                                OwnerId::Concrete(SemanticId::name(decl.name.clone())),
+                            );
+                        }
+                    }
                 }
             }
             if let Some(facts) = db.file_facts_of(file_id) {
@@ -1906,14 +1813,86 @@ fn push_type_associated_owner_ids(
                         continue;
                     };
                     for decl in facts.decls_by_owner_syntax(owner_syntax) {
+                        if decl.doc_type_syntax.is_some() {
+                            continue;
+                        }
                         if let Some(decl_owner) = canonical_owner_id(db, &decl.id) {
                             push_unique_owner_id(out, decl_owner);
                         }
+                        push_definition_table_fields_owner(db, decl, out);
                     }
+                    push_definition_owner_syntax_fields_owner(db, file_id, owner_syntax, out);
                 }
             }
         }
         break;
+    }
+}
+
+/// A `---@class` / `---@enum` definition whose runtime value is a table literal
+/// (`choice = { first = 13 }`) stores that literal's fields under a synthetic table
+/// owner. Associate it with the type so `Def`/`Ref` member lookup and completion
+/// see the definition table's own fields, including from other files.
+fn push_definition_table_fields_owner(db: &SemanticDatabase, decl: &Decl, out: &mut Vec<OwnerId>) {
+    let Some(value_syntax) = decl.value_expr_syntax else {
+        return;
+    };
+    let Some(tree) = db.syntax_tree_of(decl.file_id) else {
+        return;
+    };
+    let Some(node) = value_syntax.to_node_from_root(&tree.get_red_root()) else {
+        return;
+    };
+    let Some(expr) = LuaExpr::cast(node) else {
+        return;
+    };
+    push_definition_table_expr_owners(decl.file_id, &expr, out);
+}
+
+/// A type definition attached to a statement that writes a table into a
+/// declaration or member (`t.PPP = { ... }`) uses that table literal's synthetic
+/// owner as its runtime member surface.
+fn push_definition_owner_syntax_fields_owner(
+    db: &SemanticDatabase,
+    file_id: FileId,
+    owner_syntax: LuaSyntaxId,
+    out: &mut Vec<OwnerId>,
+) {
+    let Some(tree) = db.syntax_tree_of(file_id) else {
+        return;
+    };
+    let Some(owner_node) = owner_syntax.to_node_from_root(&tree.get_red_root()) else {
+        return;
+    };
+    for expr in owner_node.children().filter_map(LuaExpr::cast) {
+        push_definition_table_expr_owners(file_id, &expr, out);
+    }
+}
+
+/// `---@enum Choice` + `choice = makeEnum { first = 13 }`: the enum constructor receives
+/// its members as a direct table-literal argument. That table's synthetic owner
+/// is the runtime surface of the enum definition as well.
+fn push_definition_table_expr_owners(file_id: FileId, expr: &LuaExpr, out: &mut Vec<OwnerId>) {
+    match expr {
+        LuaExpr::TableExpr(table) => {
+            push_unique_owner_id(out, OwnerId::Table(file_id, table.get_range()));
+        }
+        LuaExpr::CallExpr(call) => {
+            let Some(args) = call.get_args_list() else {
+                return;
+            };
+            for arg in args.get_args() {
+                if let LuaExpr::TableExpr(table) = &arg {
+                    push_unique_owner_id(out, OwnerId::Table(file_id, table.get_range()));
+                }
+            }
+        }
+        LuaExpr::ParenExpr(paren) => {
+            if let Some(inner) = paren.get_expr() {
+                push_definition_table_expr_owners(file_id, &inner, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1935,7 +1914,10 @@ pub(crate) fn resolve_owner_ids(db: &SemanticDatabase, owner: &SemanticId) -> Ve
         SemanticId::Name(name) => {
             let name_str = SmolStr::new(name.as_str());
             // Named type + its runtime value (`---@class M` + `local M = {}`).
-            for def in type_defs_in_scope(db, TypeScope::Global, name_str.clone()).iter() {
+            for def in type_defs_in_scope(db, TypeScope::Global, name_str.clone())
+                .iter()
+                .filter(|def| !def.is_type_only_flags())
+            {
                 if let ExportKey::Type(scope, full_name) = def.export_key() {
                     push_unique_owner_id(&mut out, OwnerId::Type(scope, full_name));
                 }
@@ -2029,10 +2011,6 @@ fn push_unique(out: &mut Vec<SemanticId>, id: SemanticId) {
     }
 }
 
-// ──────────────────────────────────────────────
-// L3 semantics: declaration types (with cycle convergence)
-// ──────────────────────────────────────────────
-
 /// Type of a declaration. Recursive dependencies (mutual references) converge via semantic's native fixed point.
 /// Priority: `---@type` annotation -> initializer expression.
 /// Keyed by file so an initializer can still resolve cross-file members.
@@ -2044,7 +2022,7 @@ pub(crate) fn decl_type(
 ) -> TypeShell {
     let facts = db.file_facts_of(file_id).expect("Failed to get file facts");
     let Some(decl) = facts.decl_by_id(&decl) else {
-        return TypeShell::unknown();
+        return TypeShell::None;
     };
 
     if let Some(type_syntax) = decl.doc_type_syntax {
@@ -2056,9 +2034,19 @@ pub(crate) fn decl_type(
 
     // `---@module "name"`: project directly to a module reference.
     if let Some(module_path) = &decl.module_path
-        && let Some(module_file) = module_file_from(db, config, module_path.clone(), file_id)
+        && let Some(module_file_id) = module_file_from(db, config, &module_path, file_id)
     {
-        return TypeShell::from_module_ref(module_file);
+        return TypeShell::ModuleRef(module_file_id);
+    }
+
+    // `---@class Foo` / `---@enum Foo` directly before a runtime declaration:
+    // the declaration names Foo's definition table rather than a reference.
+    if let Some(owner_syntax) = decl.owner_syntax
+        && let Some(def) = facts.type_def_by_owner_syntax(owner_syntax)
+        && matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum)
+        && !def.flags.enum_flags
+    {
+        return TypeShell::Named(def.full_name.clone());
     }
 
     // Parameter declaration: `---@param` annotation (belongs to the closure signature, matched by name).
@@ -2072,7 +2060,7 @@ pub(crate) fn decl_type(
         if !shell.is_unknown() {
             // `---@param name? T`: the parameter type must include nil.
             if docs.nullable_params.iter().any(|n| n == &decl.name) {
-                shell.merge(&TypeShell::from_primitive(PrimitiveType::Nil));
+                shell.merge(TypeShell::Primitive(PrimitiveType::Nil));
             }
             return shell;
         }
@@ -2087,7 +2075,12 @@ pub(crate) fn decl_type(
     }
 
     if let Some(value_expr_syntax) = decl.value_expr_syntax {
-        let shell = expr_type_of(db, file_id, config, value_expr_syntax);
+        let mut shell = expr_type_of(db, file_id, config, value_expr_syntax);
+        if let Some(return_index) = decl.multi_return_index
+            && let Some(slot) = shell.clone().result_slot(return_index)
+        {
+            shell = slot;
+        }
         if !shell.is_unknown() {
             // Globals cannot carry generic parameters not instantiated inside the function body (the `a` in `function f(x) a = x end` is unknown outside).
             if matches!(decl.kind, DeclKind::Global) {
@@ -2097,20 +2090,17 @@ pub(crate) fn decl_type(
                     .filter_map(|sig| sig.docs.as_ref())
                     .flat_map(|docs| docs.generic_params.iter().map(|g| g.name.as_str()))
                     .collect();
-                if shell.candidates.iter().any(|candidate| {
-                    matches!(
-                        candidate,
-                        TypeCandidate::Generic(name) if generic_names.contains(name.as_str())
-                    )
-                }) {
-                    return TypeShell::unknown();
+                if let TypeShell::Generic(name) = &shell
+                    && generic_names.contains(name.as_str())
+                {
+                    return TypeShell::None;
                 }
             }
             return shell;
         }
     }
 
-    TypeShell::unknown()
+    TypeShell::None
 }
 
 /// Fall back to a declared iterator metamethod when typing a generic for loop.
@@ -2162,34 +2152,34 @@ fn iter_slot_type(
 
     // Use the declared type as a metatable hint for the class convention
     // `setmetatable({}, Class)`. The actual metatable can be a different table.
-    for candidate in &table_type.candidates {
-        let (type_name, generic_args) = match candidate {
-            TypeCandidate::Named(name) => (name, &[][..]),
-            TypeCandidate::GenericInstance(instance) => (&instance.name, instance.args.as_slice()),
-            _ => continue,
-        };
-        let def = resolve_type_def(db, file_id, type_name.clone())?;
 
-        // The metamethod may be declared on the type or its associated runtime value.
-        for owner in resolve_owner_set(db, def.id.clone()) {
-            let members = members_of_owner(db, owner);
-            for metamethod in members
-                .iter()
-                .filter(|member| member.name == metamethod_name)
-            {
-                let Some(slot) =
-                    lower_metamethod_iterator_slot(db, metamethod, &def.generic_params, slot_index)
-                else {
-                    continue;
-                };
+    let (type_name, generic_args) = match table_type {
+        TypeShell::Named(name) => (name, vec![]),
+        TypeShell::GenericInstance(instance) => (instance.name.clone(), instance.args.clone()),
+        _ => return None,
+    };
+    let def = resolve_type_def(db, file_id, type_name.clone())?;
 
-                let substituted = substitute_generics(&slot, &def.generic_params, generic_args);
-                if !substituted.is_unknown() {
-                    return Some(substituted);
-                }
+    // The metamethod may be declared on the type or its associated runtime value.
+    for owner in resolve_owner_set(db, def.id.clone()) {
+        let members = members_of_owner(db, owner);
+        for metamethod in members
+            .iter()
+            .filter(|member| member.name == metamethod_name)
+        {
+            let Some(slot) =
+                lower_metamethod_iterator_slot(db, metamethod, &def.generic_params, slot_index)
+            else {
+                continue;
+            };
+
+            let substituted = substitute_generics(&slot, &def.generic_params, &generic_args);
+            if !substituted.is_unknown() {
+                return Some(substituted);
             }
         }
     }
+
     None
 }
 
@@ -2230,14 +2220,14 @@ pub(crate) fn lower_doc_type(
     generics: &[DocGenericParam],
 ) -> TypeShell {
     let Some(tree) = db.syntax_tree_of(file_id) else {
-        return TypeShell::unknown();
+        return TypeShell::None;
     };
     let root = tree.get_red_root();
     let Some(node) = type_syntax.to_node_from_root(&root) else {
-        return TypeShell::unknown();
+        return TypeShell::None;
     };
     let Some(doc_type) = LuaDocType::cast(node) else {
-        return TypeShell::unknown();
+        return TypeShell::None;
     };
     lower_doc_type_node(db, file_id, generics, &doc_type)
 }
@@ -2253,68 +2243,68 @@ pub(crate) fn lower_doc_type_node(
             Some(name) => {
                 // Generic parameters take precedence (shadow same-name types).
                 if generics.iter().any(|g| g.name == name) {
-                    TypeShell::from_generic(&name)
+                    TypeShell::Generic(name.into())
                 } else if let Some(primitive) = primitive_from_name(&name) {
                     primitive
                 } else if let Some(def) = resolve_type_def(db, file, SmolStr::new(&name)) {
-                    TypeShell::from_name(def.full_name.as_str())
+                    TypeShell::Named(def.full_name.clone())
                 } else {
-                    TypeShell::from_name(&name)
+                    TypeShell::Named(name.into())
                 }
             }
-            None => TypeShell::unknown(),
+            None => TypeShell::None,
         },
         LuaDocType::Literal(literal) => match literal.get_literal() {
             Some(LuaLiteralToken::String(str)) => {
-                TypeShell::from_literal(LiteralShell::String(SmolStr::new(str.get_value())))
+                TypeShell::Literal(LiteralShell::String(SmolStr::new(str.get_value())))
             }
             Some(LuaLiteralToken::Number(number)) => match number.get_number_value() {
                 emmylua_parser::NumberResult::Int(i) => {
-                    TypeShell::from_literal(LiteralShell::Integer(i))
+                    TypeShell::Literal(LiteralShell::Integer(i))
                 }
                 emmylua_parser::NumberResult::Uint(u) => {
-                    TypeShell::from_literal(LiteralShell::Integer(u as i64))
+                    TypeShell::Literal(LiteralShell::Integer(u as i64))
                 }
                 // Float constants preserve bit patterns (f64 has no `Ord`; `LiteralShell::Float(u64)`).
                 emmylua_parser::NumberResult::Float(f) => {
-                    TypeShell::from_literal(LiteralShell::Float(f.to_bits()))
+                    TypeShell::Literal(LiteralShell::Float(f.to_bits()))
                 }
-                emmylua_parser::NumberResult::Number => {
-                    TypeShell::from_primitive(PrimitiveType::Number)
-                }
+                emmylua_parser::NumberResult::Number => TypeShell::Primitive(PrimitiveType::Number),
             },
             Some(LuaLiteralToken::Bool(bool_token)) => {
-                TypeShell::from_literal(LiteralShell::Boolean(bool_token.is_true()))
+                TypeShell::Literal(LiteralShell::Boolean(bool_token.is_true()))
             }
             // The parser emits a bare `?` literal only as the right operand of a binary type
             // operator, i.e. LuaLS's optional spelling `T|?`, which means `T|nil`.
             Some(LuaLiteralToken::Nil(_)) | Some(LuaLiteralToken::Question(_)) => {
-                TypeShell::from_literal(LiteralShell::Nil)
+                TypeShell::Literal(LiteralShell::Nil)
             }
-            _ => TypeShell::unknown(),
+            _ => TypeShell::None,
         },
         LuaDocType::Array(array) => array
             .get_type()
-            .map(|base| TypeShell::from_array(lower_doc_type_node(db, file, generics, &base)))
-            .unwrap_or_else(|| TypeShell::from_primitive(PrimitiveType::Table)),
+            .map(|base| TypeShell::Array(lower_doc_type_node(db, file, generics, &base).into()))
+            .unwrap_or_else(|| TypeShell::Primitive(PrimitiveType::Table)),
         LuaDocType::Variadic(variadic) => variadic
             .get_type()
-            .map(|inner| TypeShell::from_variadic(lower_doc_type_node(db, file, generics, &inner)))
-            .unwrap_or_else(TypeShell::unknown),
+            .map(|inner| {
+                TypeShell::Variadic(lower_doc_type_node(db, file, generics, &inner).into())
+            })
+            .unwrap_or(TypeShell::None),
         LuaDocType::Tuple(tuple) => {
             let types = tuple
                 .get_types()
                 .map(|item| lower_doc_type_node(db, file, generics, &item))
                 .collect();
-            TypeShell::from_tuple(types)
+            TypeShell::Tuple(types)
         }
         LuaDocType::Object(object) => {
             // An empty object literal `{}` is a structural type and must not be lowered to broad `table`;
             // otherwise flow analysis would narrow `myenum|{}`'s table branch to `Table` and lose `{}`.
             if object.get_fields().next().is_none() {
-                TypeShell::from_primitive(PrimitiveType::EmptyObject)
+                TypeShell::Primitive(PrimitiveType::EmptyObject)
             } else {
-                TypeShell::from_primitive(PrimitiveType::Table)
+                TypeShell::Primitive(PrimitiveType::Table)
             }
         }
         LuaDocType::Generic(generic_type) => {
@@ -2326,9 +2316,16 @@ pub(crate) fn lower_doc_type_node(
                         args.push(lower_doc_type_node(db, file, generics, &arg));
                     }
                 }
-                TypeShell::from_generic_instance(&name, args)
+
+                TypeShell::GenericInstance(
+                    GenericInstanceRef {
+                        name: name.into(),
+                        args,
+                    }
+                    .into(),
+                )
             } else {
-                TypeShell::unknown()
+                TypeShell::None
             }
         }
         LuaDocType::StrTpl(str_tpl) => {
@@ -2338,12 +2335,13 @@ pub(crate) fn lower_doc_type_node(
                 .as_deref()
                 .and_then(|n| generics.iter().position(|g| g.name == n))
                 .map(|idx| idx as u32);
-            TypeShell::from_str_tpl(
-                &prefix.unwrap_or_default(),
-                &name.unwrap_or_default(),
+            let str_tpl = StrTplRef {
+                prefix: prefix.unwrap_or_default().into(),
+                name: name.unwrap_or_default().into(),
                 tpl_index,
-                &suffix.unwrap_or_default(),
-            )
+                suffix: suffix.unwrap_or_default().into(),
+            };
+            TypeShell::StrTpl(str_tpl.into())
         }
         LuaDocType::Func(func_type) => {
             // `fun<T, U>(...)`: merge generic declarations into scope; `T` in params/returns -> `Generic("T")`.
@@ -2382,20 +2380,20 @@ pub(crate) fn lower_doc_type_node(
                     let mut shell = lower_doc_type_node(db, file, &local_generics, &param_type);
                     // `fun(i?: integer)` params are nullable: the nullable marker is not on the type node.
                     if param.is_nullable() {
-                        shell.merge(&TypeShell::from_primitive(PrimitiveType::Nil));
+                        shell.merge(TypeShell::Primitive(PrimitiveType::Nil));
                     }
                     params.push(shell);
                 } else {
-                    params.push(TypeShell::unknown());
+                    params.push(TypeShell::None);
                 }
             }
             let mut returns_multi = Vec::new();
-            let mut returns = TypeShell::unknown();
+            let mut returns = TypeShell::None;
             if let Some(list) = func_type.get_return_type_list() {
                 for ret in list.get_return_type_list() {
                     if let (_, Some(ret_type)) = ret.get_name_and_type() {
                         let shell = lower_doc_type_node(db, file, &local_generics, &ret_type);
-                        returns.merge(&shell);
+                        returns.merge(shell.clone());
                         returns_multi.push(shell);
                     }
                 }
@@ -2419,36 +2417,33 @@ pub(crate) fn lower_doc_type_node(
                 is_variadic,
             )
         }
-        LuaDocType::Binary(binary) => {
-            let op = binary.get_op_token().map(|token| token.get_op());
-            if op == Some(LuaTypeBinaryOperator::Union) {
-                if let Some((left, right)) = binary.get_types() {
-                    let mut shell = lower_doc_type_node(db, file, generics, &left);
-                    shell.merge(&lower_doc_type_node(db, file, generics, &right));
-                    return shell;
-                }
+        LuaDocType::Union(union) => {
+            let mut shell = TypeShell::None;
+            for ty in union.get_types() {
+                shell.merge(lower_doc_type_node(db, file, generics, &ty));
             }
-            TypeShell::unknown()
+            shell
         }
+        LuaDocType::Binary(_) => TypeShell::None,
         LuaDocType::Nullable(nullable) => nullable
             .get_type()
             .map(|inner| {
                 // `T?` = T | nil.
                 let mut shell = lower_doc_type_node(db, file, generics, &inner);
-                shell.merge(&TypeShell::from_primitive(PrimitiveType::Nil));
+                shell.merge(TypeShell::Primitive(PrimitiveType::Nil));
                 shell
             })
-            .unwrap_or_else(TypeShell::unknown),
+            .unwrap_or(TypeShell::None),
         LuaDocType::MultiLineUnion(multi) => {
-            let mut shell = TypeShell::unknown();
+            let mut shell = TypeShell::None;
             for field in multi.get_fields() {
                 if let Some(item) = field.get_type() {
-                    shell.merge(&lower_doc_type_node(db, file, generics, &item));
+                    shell.merge(lower_doc_type_node(db, file, generics, &item));
                 }
             }
             shell
         }
-        _ => TypeShell::unknown(),
+        _ => TypeShell::None,
     }
 }
 
@@ -2464,7 +2459,7 @@ pub(crate) fn primitive_from_name(name: &str) -> Option<TypeShell> {
         "function" => PrimitiveType::Function,
         _ => return None,
     };
-    Some(TypeShell::from_primitive(primitive))
+    Some(TypeShell::Primitive(primitive))
 }
 
 /// Declared type of a member. Members can be mutually recursive (`T.foo = T.bar`), also converged by semantic's native fixed point.
@@ -2478,14 +2473,14 @@ pub(crate) fn member_type(
         .file_facts_of(file_id)
         .expect("Failed to get file facts for the given file id");
     let Some(member) = facts.member_by_id(&member) else {
-        return TypeShell::unknown();
+        return TypeShell::None;
     };
 
     // `---@module "name"`: project directly to a module reference.
     if let Some(module_path) = &member.module_path
-        && let Some(module_file) = module_file_from(db, config, module_path.clone(), file_id)
+        && let Some(module_file) = module_file_from(db, config, module_path.as_str(), file_id)
     {
-        return TypeShell::from_module_ref(module_file);
+        return TypeShell::ModuleRef(module_file);
     }
 
     if let Some(syntax) = member.doc_type_syntax {
@@ -2503,7 +2498,7 @@ pub(crate) fn member_type(
                 let mut shell = lower_doc_type(db, file_id, value_syntax, generics);
                 if !shell.is_unknown() {
                     if member.is_nullable {
-                        shell.merge(&TypeShell::from_primitive(PrimitiveType::Nil));
+                        shell.merge(TypeShell::Primitive(PrimitiveType::Nil));
                     }
                     return shell;
                 }
@@ -2518,10 +2513,10 @@ pub(crate) fn member_type(
     }
 
     if member.is_method {
-        return TypeShell::from_primitive(PrimitiveType::Function);
+        return TypeShell::Primitive(PrimitiveType::Function);
     }
 
-    TypeShell::unknown()
+    TypeShell::None
 }
 
 /// Direct member names of a local declaration (completion candidates).
@@ -2636,11 +2631,16 @@ fn local_base_type_defs<'a>(
         let Some(doc_type) = syntax.to_node_from_root(&root).and_then(LuaDocType::cast) else {
             continue;
         };
+        if let LuaDocType::Union(union) = doc_type {
+            let members: Vec<_> = union.get_types().collect();
+            for member in members.into_iter().rev() {
+                pending.push(member.get_syntax_id());
+            }
+            continue;
+        }
         if let LuaDocType::Binary(binary) = doc_type
-            && matches!(
-                binary.get_op_token().map(|op| op.get_op()),
-                Some(LuaTypeBinaryOperator::Intersection | LuaTypeBinaryOperator::Union)
-            )
+            && binary.get_op_token().map(|op| op.get_op())
+                == Some(LuaTypeBinaryOperator::Intersection)
             && let Some((left, right)) = binary.get_types()
         {
             pending.push(right.get_syntax_id());
@@ -2648,17 +2648,16 @@ fn local_base_type_defs<'a>(
             continue;
         }
         let shell = lower_doc_type(db, def.file_id, syntax, &def.generic_params);
-        for candidate in &shell.candidates {
-            let name = match candidate {
-                TypeCandidate::Named(name) => name,
-                TypeCandidate::GenericInstance(instance) => &instance.name,
-                _ => continue,
-            };
-            if let Some(base) = resolve_type_def(db, def.file_id, name.clone())
-                && let Some(local_base) = facts.type_def_by_id(&base.id)
-            {
-                defs.push(local_base);
-            }
+
+        let name = match &shell {
+            TypeShell::Named(name) => name,
+            TypeShell::GenericInstance(instance) => &instance.name,
+            _ => continue,
+        };
+        if let Some(base) = resolve_type_def(db, def.file_id, name.clone())
+            && let Some(local_base) = facts.type_def_by_id(&base.id)
+        {
+            defs.push(local_base);
         }
     }
     defs
@@ -2691,9 +2690,12 @@ pub(crate) fn decl_references(
     facts.references_to(decl).collect()
 }
 
-// ──────────────────────────────────────────────
-// L3 semantics: signature returns (with cycle convergence)
-// ──────────────────────────────────────────────
+/// In a return expression list, only a final call or `...` can supply multiple values.
+fn expands_return_value(expr: &LuaExpr) -> bool {
+    matches!(expr, LuaExpr::CallExpr(_))
+        || matches!(expr, LuaExpr::LiteralExpr(literal)
+            if matches!(literal.get_literal(), Some(LuaLiteralToken::Dots(_))))
+}
 
 /// Doc annotations use one shell per return slot. Inferred returns use one shell
 /// containing complete return-row alternatives, so shorter rows retain missing values.
@@ -2741,12 +2743,12 @@ pub(crate) fn signature_returns(
         let max_len = rows.iter().map(|row| row.len()).max().unwrap_or(0);
         let mut slots = Vec::with_capacity(max_len);
         for slot in 0..max_len {
-            let mut shell = TypeShell::unknown();
+            let mut shell = TypeShell::None;
             for row in &rows {
                 if let Some(&type_syntax) = row.get(slot) {
-                    shell.merge(&lower_doc_type(db, file, type_syntax, generics));
+                    shell.merge(lower_doc_type(db, file, type_syntax, generics));
                 } else {
-                    shell.merge(&TypeShell::from_primitive(PrimitiveType::Nil));
+                    shell.merge(TypeShell::Primitive(PrimitiveType::Nil));
                 }
             }
             slots.push(shell);
@@ -2772,7 +2774,7 @@ pub(crate) fn signature_returns(
                 .is_some_and(|owner| owner.get_syntax_id() == closure_syntax)
         })
         .collect();
-    let mut rows = TypeShell::unknown();
+    let mut rows = TypeShell::None;
     for ret in returns {
         let exprs: Vec<_> = ret.get_expr_list().collect();
         let mut slots = Vec::with_capacity(exprs.len());
@@ -2784,7 +2786,7 @@ pub(crate) fn signature_returns(
                 _ => None,
             }
             .unwrap_or_else(|| expr_type_of(db, file, config, expr.get_syntax_id()));
-            let shell = if index + 1 < exprs.len() {
+            let shell = if index + 1 < exprs.len() || !expands_return_value(&expr) {
                 shell.first_result()
             } else {
                 shell
@@ -2794,11 +2796,9 @@ pub(crate) fn signature_returns(
         let row = if slots.len() == 1 {
             slots.pop().expect("len checked")
         } else {
-            TypeShell {
-                candidates: vec![TypeCandidate::Multi(slots)],
-            }
+            TypeShell::Multi(slots)
         };
-        rows.merge(&row);
+        rows.merge(row);
     }
     // When there is no explicit return annotation and the body cannot infer a type, keep member returns from class-field declarations.
     if rows.is_unknown() {
@@ -2806,13 +2806,12 @@ pub(crate) fn signature_returns(
             return expected;
         }
     }
-    // Reaching the end returns no values. Keep this row through forwarded calls;
-    // a single-value read then fills the missing result with nil.
+    // Reaching the end returns no values. Keep this row through forwarded
+    // calls; a single-value read then fills the missing result with nil.
     if !facts.is_meta && closure_can_fall_through(db, file, &closure) {
-        rows.merge(&TypeShell {
-            candidates: vec![TypeCandidate::Multi(Vec::new())],
-        });
+        rows.merge(TypeShell::Multi(Vec::new()));
     }
+
     vec![rows]
 }
 
@@ -2856,13 +2855,12 @@ fn member_expected_returns(
         .filter(|field| matches!(&field.owner, SemanticId::TypeDef(_)))
     {
         let shell = member_type(db, file, config, field.id.clone());
-        for candidate in shell.candidates {
-            if let TypeCandidate::Function(fun) = candidate {
-                if fun.returns_multi.len() > 1 {
-                    return Some(fun.returns_multi.clone());
-                } else {
-                    return Some(vec![fun.returns.clone()]);
-                }
+
+        if let TypeShell::Function(fun) = shell {
+            if fun.returns_multi.len() > 1 {
+                return Some(fun.returns_multi.clone());
+            } else {
+                return Some(vec![fun.returns.clone()]);
             }
         }
     }
@@ -2870,7 +2868,8 @@ fn member_expected_returns(
 }
 
 /// Self return type for `function T:method() return self end`:
-/// first find the type definition associated with the method (`---@class T` comment's owner statement); fall back to the owner table identity if no type is found.
+/// first find the type definition associated with the method (`---@class T` comment's owner statement);
+/// fall back to the owner table identity if no type is found.
 fn method_self_return_shell(facts: &FileFacts, closure_syntax: LuaSyntaxId) -> Option<TypeShell> {
     let member = facts
         .member_by_value_syntax(closure_syntax)
@@ -2886,7 +2885,7 @@ fn method_self_return_shell(facts: &FileFacts, closure_syntax: LuaSyntaxId) -> O
         _ => None,
     };
     if let Some(def) = type_def {
-        return Some(TypeShell::from_name(def.full_name.as_str()));
+        return Some(TypeShell::Named(def.full_name.clone()));
     }
 
     // No type definition: fall back to the owner declaration's initializer identity (usually a table literal).
@@ -2895,7 +2894,7 @@ fn method_self_return_shell(facts: &FileFacts, closure_syntax: LuaSyntaxId) -> O
         _ => return None,
     };
     let value_syntax = owner_decl.value_expr_syntax?;
-    Some(TypeShell::from_table(TableId::from_range(
+    Some(TypeShell::Table(TableId::from_range(
         facts.file_id,
         value_syntax.get_range(),
     )))
@@ -2909,9 +2908,9 @@ pub(crate) fn signature_return(
     config: &Emmyrc,
     closure_syntax: LuaSyntaxId,
 ) -> TypeShell {
-    let mut shell = TypeShell::unknown();
+    let mut shell = TypeShell::None;
     for slot in signature_returns(db, file, config, closure_syntax) {
-        shell.merge(&slot);
+        shell.merge(slot);
     }
     shell
 }
@@ -2925,17 +2924,17 @@ pub(crate) fn param_type(
 ) -> TypeShell {
     let facts = db.file_facts_of(file).expect("Failed to get file facts");
     let Some(sig) = facts.signature_by_closure(closure_syntax) else {
-        return TypeShell::unknown();
+        return TypeShell::None;
     };
     let Some(docs) = &sig.docs else {
-        return TypeShell::unknown();
+        return TypeShell::None;
     };
     let Some(param_name) = sig.param_names.get(param_index) else {
-        return TypeShell::unknown();
+        return TypeShell::None;
     };
     let Some((_, type_syntax)) = docs.param_types.iter().find(|(name, _)| name == param_name)
     else {
-        return TypeShell::unknown();
+        return TypeShell::None;
     };
     lower_doc_type(db, file, *type_syntax, &docs.generic_params)
 }
@@ -2976,10 +2975,6 @@ fn callee_closure_syntax(facts: &FileFacts, callee: LuaExpr) -> Option<LuaSyntax
     }
 }
 
-// ──────────────────────────────────────────────
-// L3 semantics: module exports
-// ──────────────────────────────────────────────
-
 /// Value type exported by a module (type of `return M` / table literal, etc.).
 pub(crate) fn module_export_type(
     db: &SemanticDatabase,
@@ -2996,16 +2991,19 @@ pub(crate) fn module_export_type(
             // Merging the runtime variable name (`Bar`) would produce an
             // unrelated union member and make `require("mod")` appear as
             // `(Bar|{...})` instead of `Foo.Bar`.
-            let declared_type_name = facts
+            let declared = facts
                 .decl_by_id(decl)
                 .and_then(|decl| decl.owner_syntax)
                 .and_then(|owner| facts.type_def_by_owner_syntax(owner))
-                .filter(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum))
-                .map(|def| def.full_name.clone());
-            if let Some(type_name) = declared_type_name {
-                shell = TypeShell::from_name(type_name.as_str());
+                .filter(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum));
+            if let Some(def) = declared {
+                // The flag type names an integer mask. The module exports
+                // the table that holds the constants.
+                if !def.flags.enum_flags {
+                    shell = TypeShell::Named(def.full_name.clone());
+                }
             } else {
-                shell.merge(&TypeShell::from_name(name.as_str()));
+                shell.merge(TypeShell::Named(name.clone()));
             }
             shell
         }
@@ -3014,7 +3012,7 @@ pub(crate) fn module_export_type(
             let decl = global_decl_by_name(db, SmolStr::new(name.as_str()));
             if let Some(decl) = decl {
                 let SemanticId::Decl(decl_key) = &decl else {
-                    return TypeShell::from_name(name.as_str());
+                    return TypeShell::Named(name.clone());
                 };
 
                 let shell = decl_type(db, decl_key.file_id, config, decl);
@@ -3022,18 +3020,18 @@ pub(crate) fn module_export_type(
                     return shell;
                 }
             }
-            TypeShell::from_name(name.as_str())
+            TypeShell::Named(name.clone())
         }
         ModuleExport::Expr { value_syntax } => {
             let tree = db
                 .syntax_tree_of(file_id)
                 .expect("Failed to get syntax tree");
             let Some(expr) = find_expr_by_syntax_id(&tree, value_syntax) else {
-                return TypeShell::unknown();
+                return TypeShell::None;
             };
             expr_type(db, &facts, file_id, config, expr)
         }
-        ModuleExport::None => TypeShell::unknown(),
+        ModuleExport::None => TypeShell::None,
     }
 }
 
@@ -3119,7 +3117,7 @@ pub(crate) fn expr_type_of(
 ) -> TypeShell {
     let key = (file_id, expr_syntax);
     if EXPR_TYPE_IN_PROGRESS.with(|stack| stack.borrow().contains(&key)) {
-        return TypeShell::unknown();
+        return TypeShell::None;
     }
     let _guard = ExprTypeGuard::enter(key);
     let facts = db.file_facts_of(file_id).expect("Failed to get file facts");
@@ -3127,7 +3125,7 @@ pub(crate) fn expr_type_of(
         .syntax_tree_of(file_id)
         .expect("Failed to get syntax tree");
     let Some(expr) = find_expr_by_syntax_id(&tree, &expr_syntax) else {
-        return TypeShell::unknown();
+        return TypeShell::None;
     };
     expr_type(db, &facts, file_id, config, expr)
 }
@@ -3211,24 +3209,22 @@ fn expr_type_node(
         {
             let shell = resolve_name(db, file, literal.get_position())
                 .map(|decl| decl_type(db, file, config, decl))
-                .unwrap_or_else(TypeShell::unknown);
-            if matches!(shell.candidates.as_slice(), [TypeCandidate::Variadic(_)]) {
+                .unwrap_or(TypeShell::None);
+            if matches!(shell, TypeShell::Variadic(_)) {
                 shell
             } else {
-                TypeShell::from_repeat(shell)
+                TypeShell::Repeat(shell.into())
             }
         }
         LuaExpr::LiteralExpr(literal) => literal_type(&literal),
-        LuaExpr::TableExpr(table) => {
-            TypeShell::from_table(TableId::from_range(file, table.get_range()))
-        }
-        LuaExpr::ClosureExpr(_) => TypeShell::from_primitive(PrimitiveType::Function),
+        LuaExpr::TableExpr(table) => TypeShell::Table(TableId::from_range(file, table.get_range())),
+        LuaExpr::ClosureExpr(_) => TypeShell::Primitive(PrimitiveType::Function),
         LuaExpr::NameExpr(name_expr) => {
             let Some(name) = name_expr.get_name_text() else {
-                return TypeShell::unknown();
+                return TypeShell::None;
             };
             if name == "nil" {
-                return TypeShell::from_primitive(PrimitiveType::Nil);
+                return TypeShell::Primitive(PrimitiveType::Nil);
             }
 
             let offset = name_expr.get_position();
@@ -3247,21 +3243,21 @@ fn expr_type_node(
             }
             if let Some(type_def) = global_type_by_name(db, global_name) {
                 if let SemanticId::TypeDef(key) = &type_def {
-                    return TypeShell::from_name(key.full_name.as_str());
+                    return TypeShell::Named(key.full_name.clone());
                 }
             }
-            TypeShell::unknown()
+            TypeShell::None
         }
         LuaExpr::IndexExpr(index_expr) => {
             let Some(prefix) = index_expr.get_prefix_expr() else {
-                return TypeShell::unknown();
+                return TypeShell::None;
             };
             let prefix_shell = expr_type(db, facts, file, config, prefix);
             expr_type_index(db, facts, file, config, index_expr, prefix_shell)
         }
         LuaExpr::CallExpr(call_expr) => {
             let Some(prefix) = call_expr.get_prefix_expr() else {
-                return TypeShell::unknown();
+                return TypeShell::None;
             };
             let prefix_shell = expr_type(db, facts, file, config, prefix.clone());
             expr_type_call(db, facts, file, config, call_expr, prefix, prefix_shell)
@@ -3271,28 +3267,47 @@ fn expr_type_node(
             match op {
                 Some(BinaryOperator::OpOr) | Some(BinaryOperator::OpAnd) => {
                     if let Some((left, right)) = binary.get_exprs() {
+                        // Literal booleans decide the branch statically:
+                        // `true and x` / `false or x` are x; `false and x` /
+                        // `true or x` are boolean. Keeping this at the syntax
+                        // level preserves the coarse primitive type of boolean
+                        // expressions elsewhere.
+                        if let Some(value) = literal_bool_value(&left) {
+                            match (op, value) {
+                                (Some(BinaryOperator::OpAnd), true)
+                                | (Some(BinaryOperator::OpOr), false) => {
+                                    return expr_type(db, facts, file, config, right)
+                                        .first_result();
+                                }
+                                (Some(BinaryOperator::OpAnd), false)
+                                | (Some(BinaryOperator::OpOr), true) => {
+                                    return TypeShell::Primitive(PrimitiveType::Boolean);
+                                }
+                                _ => {}
+                            }
+                        }
+
                         let mut shell = expr_type(db, facts, file, config, left).first_result();
                         if op == Some(BinaryOperator::OpOr) {
                             // or 的左侧只保留真值, 右侧继续参与固定点合并.
-                            shell.candidates.retain_mut(|candidate| match candidate {
-                                TypeCandidate::Primitive(PrimitiveType::Nil)
-                                | TypeCandidate::Literal(
+                            shell.union_retain_mut(|candidate| match candidate {
+                                TypeShell::Primitive(PrimitiveType::Nil)
+                                | TypeShell::Literal(
                                     LiteralShell::Nil | LiteralShell::Boolean(false),
                                 ) => false,
-                                TypeCandidate::Primitive(PrimitiveType::Boolean) => {
-                                    *candidate =
-                                        TypeCandidate::Literal(LiteralShell::Boolean(true));
+                                TypeShell::Primitive(PrimitiveType::Boolean) => {
+                                    *candidate = TypeShell::Literal(LiteralShell::Boolean(true));
                                     true
                                 }
                                 _ => true,
                             });
                         }
-                        shell.merge(&expr_type(db, facts, file, config, right).first_result());
+                        shell.merge(expr_type(db, facts, file, config, right).first_result());
                         return shell;
                     }
-                    TypeShell::unknown()
+                    TypeShell::None
                 }
-                Some(BinaryOperator::OpConcat) => TypeShell::from_primitive(PrimitiveType::String),
+                Some(BinaryOperator::OpConcat) => TypeShell::Primitive(PrimitiveType::String),
                 Some(
                     BinaryOperator::OpLt
                     | BinaryOperator::OpLe
@@ -3300,7 +3315,7 @@ fn expr_type_node(
                     | BinaryOperator::OpGe
                     | BinaryOperator::OpEq
                     | BinaryOperator::OpNe,
-                ) => TypeShell::from_primitive(PrimitiveType::Boolean),
+                ) => TypeShell::Primitive(PrimitiveType::Boolean),
                 Some(
                     BinaryOperator::OpAdd
                     | BinaryOperator::OpSub
@@ -3309,29 +3324,58 @@ fn expr_type_node(
                     | BinaryOperator::OpMod
                     | BinaryOperator::OpDiv,
                 ) => expr_type_arithmetic(db, facts, file, config, LuaExpr::BinaryExpr(binary)),
-                Some(BinaryOperator::OpPow) => TypeShell::from_primitive(PrimitiveType::Number),
-                _ => TypeShell::unknown(),
+                Some(BinaryOperator::OpPow) => TypeShell::Primitive(PrimitiveType::Number),
+                _ => TypeShell::None,
             }
         }
         LuaExpr::UnaryExpr(unary) => {
             let op = unary.get_op_token().map(|token| token.get_op());
             if op == Some(UnaryOperator::OpNot) {
-                TypeShell::from_primitive(PrimitiveType::Boolean)
+                TypeShell::Primitive(PrimitiveType::Boolean)
             } else if op == Some(UnaryOperator::OpUnm) {
                 expr_type_arithmetic(db, facts, file, config, LuaExpr::UnaryExpr(unary))
             } else {
-                unary
+                let operand = unary
                     .get_expr()
                     .map(|expr| expr_type(db, facts, file, config, expr).first_result())
-                    .unwrap_or_else(TypeShell::unknown)
+                    .unwrap_or(TypeShell::None);
+                if op == Some(UnaryOperator::OpBNot) && is_flag_type(db, &operand) {
+                    TypeShell::Primitive(PrimitiveType::Integer)
+                } else {
+                    operand
+                }
             }
         }
         LuaExpr::ParenExpr(paren) => paren
             .get_expr()
             .map(|expr| expr_type(db, facts, file, config, expr).first_result())
-            .unwrap_or_else(TypeShell::unknown),
-        _ => TypeShell::unknown(),
+            .unwrap_or(TypeShell::None),
+        _ => TypeShell::None,
     }
+}
+
+/// Keep a flag parameter numeric when projecting a function's return type.
+fn is_flag_type(db: &SemanticDatabase, ty: &TypeShell) -> bool {
+    let TypeShell::Named(name) = ty else {
+        return false;
+    };
+    let mut name = name.clone();
+    let mut seen = HashSet::new();
+    while seen.insert(name.clone()) {
+        let definitions = find_global_types(db, &name);
+        let Some(def) = definitions.first() else {
+            break;
+        };
+        if def.flags.enum_flags {
+            return true;
+        }
+        let Some(alias) = def.alias_type else { break };
+        let TypeShell::Named(next) = lower_doc_type(db, def.file_id, alias, &[]) else {
+            break;
+        };
+        name = next;
+    }
+    false
 }
 
 /// Evaluate numeric categories and checked constants in one source-bounded walk.
@@ -3354,7 +3398,7 @@ fn expr_type_arithmetic(
         match task {
             Task::Expr(LuaExpr::ParenExpr(paren)) => {
                 let Some(expr) = paren.get_expr() else {
-                    return TypeShell::unknown();
+                    return TypeShell::None;
                 };
                 tasks.push(Task::Expr(expr));
             }
@@ -3364,7 +3408,7 @@ fn expr_type_arithmetic(
                     .is_some_and(|op| op.get_op() == UnaryOperator::OpUnm) =>
             {
                 let Some(expr) = unary.get_expr() else {
-                    return TypeShell::unknown();
+                    return TypeShell::None;
                 };
                 tasks.push(Task::Negate);
                 tasks.push(Task::Expr(expr));
@@ -3383,7 +3427,7 @@ fn expr_type_arithmetic(
                 }) =>
             {
                 let Some((left, right)) = binary.get_exprs() else {
-                    return TypeShell::unknown();
+                    return TypeShell::None;
                 };
                 tasks.push(Task::Binary(
                     binary.get_op_token().expect("guard checked").get_op(),
@@ -3414,16 +3458,16 @@ fn expr_type_arithmetic(
                 let constants = left_constant.zip(right_constant);
                 let constant =
                     constants.and_then(|(left, right)| checked_integer_arithmetic(op, left, right));
-                let integer = |candidate: &TypeCandidate| {
+                let integer = |candidate: &TypeShell| {
                     matches!(
                         candidate,
-                        TypeCandidate::Primitive(PrimitiveType::Integer)
-                            | TypeCandidate::Literal(LiteralShell::Integer(_))
-                    )
+                        TypeShell::Primitive(PrimitiveType::Integer)
+                            | TypeShell::Literal(LiteralShell::Integer(_))
+                    ) || is_flag_type(db, candidate)
                 };
-                let mut shell = TypeShell::unknown();
+                let mut shell = TypeShell::None;
                 if op == BinaryOperator::OpDiv {
-                    shell = TypeShell::from_primitive(if constant.is_some() {
+                    shell = TypeShell::Primitive(if constant.is_some() {
                         PrimitiveType::Integer
                     } else {
                         PrimitiveType::Number
@@ -3434,16 +3478,14 @@ fn expr_type_arithmetic(
                 ) && constants.is_some()
                     && constant.is_none()
                 {
-                    shell = TypeShell::from_primitive(PrimitiveType::Number);
+                    shell = TypeShell::Primitive(PrimitiveType::Number);
                 } else if !left.is_unknown() && !right.is_unknown() {
                     // Map operand pairs so growing candidate sets remain monotone.
-                    if left.candidates.iter().any(integer) && right.candidates.iter().any(integer) {
-                        shell.merge(&TypeShell::from_primitive(PrimitiveType::Integer));
+                    if left.any(integer) && right.any(integer) {
+                        shell.merge(TypeShell::Primitive(PrimitiveType::Integer));
                     }
-                    if left.candidates.iter().any(|ty| !integer(ty))
-                        || right.candidates.iter().any(|ty| !integer(ty))
-                    {
-                        shell.merge(&TypeShell::from_primitive(PrimitiveType::Number));
+                    if left.any(|ty| !integer(ty)) || right.any(|ty| !integer(ty)) {
+                        shell.merge(TypeShell::Primitive(PrimitiveType::Number));
                     }
                 }
                 values.push((shell, constant));
@@ -3452,29 +3494,28 @@ fn expr_type_arithmetic(
                 let (shell, constant) = values.pop().expect("operand evaluated");
                 let negated = constant.and_then(i64::checked_neg);
                 if constant.is_some() && negated.is_none() {
-                    values.push((TypeShell::from_primitive(PrimitiveType::Number), None));
+                    values.push((TypeShell::Primitive(PrimitiveType::Number), None));
                     continue;
                 }
-                let mut result = TypeShell::unknown();
-                for candidate in shell.candidates {
+                let mut result = TypeShell::None;
+                shell.any(|candidate| {
                     let candidate = match candidate {
-                        TypeCandidate::Literal(LiteralShell::Float(bits)) => {
-                            TypeCandidate::Literal(LiteralShell::Float(
-                                (-f64::from_bits(bits)).to_bits(),
-                            ))
-                        }
-                        TypeCandidate::Literal(LiteralShell::Integer(value)) => {
+                        TypeShell::Literal(LiteralShell::Float(bits)) => TypeShell::Literal(
+                            LiteralShell::Float((-f64::from_bits(*bits)).to_bits()),
+                        ),
+                        TypeShell::Literal(LiteralShell::Integer(value)) => {
                             match value.checked_neg() {
-                                Some(value) => TypeCandidate::Literal(LiteralShell::Integer(value)),
-                                None => TypeCandidate::Primitive(PrimitiveType::Number),
+                                Some(value) => TypeShell::Literal(LiteralShell::Integer(value)),
+                                None => TypeShell::Primitive(PrimitiveType::Number),
                             }
                         }
-                        candidate => candidate,
+                        ty if is_flag_type(db, ty) => TypeShell::Primitive(PrimitiveType::Integer),
+                        candidate => candidate.clone(),
                     };
-                    result.merge(&TypeShell {
-                        candidates: vec![candidate],
-                    });
-                }
+                    result.merge(candidate);
+                    false
+                });
+
                 values.push((result, negated));
             }
         }
@@ -3482,7 +3523,7 @@ fn expr_type_arithmetic(
     values
         .pop()
         .map(|(shell, _)| shell)
-        .unwrap_or_else(TypeShell::unknown)
+        .unwrap_or(TypeShell::None)
 }
 
 fn expr_type_index(
@@ -3493,77 +3534,101 @@ fn expr_type_index(
     index_expr: LuaIndexExpr,
     prefix_shell: TypeShell,
 ) -> TypeShell {
+    // A union prefix may carry several identities for the same value (for
+    // example `require` returns a table literal plus the exported name). Resolve
+    // the member against every alternative and merge the results.
+    if let TypeShell::Union(members) = prefix_shell {
+        let mut result = TypeShell::None;
+        for member in members {
+            result.merge(expr_type_index(
+                db,
+                facts,
+                file,
+                config,
+                index_expr.clone(),
+                member,
+            ));
+        }
+        return result;
+    }
+
     let Some(member_use) = facts.member_use(index_expr.get_syntax_id()) else {
-        return TypeShell::unknown();
+        return TypeShell::None;
     };
     if let Some(member_id) = resolve_member_id(db, facts, member_use)
         && let SemanticId::Member(location) = &member_id
     {
-        return member_type(db, location.file_id, config, member_id);
+        let shell = member_type(db, location.file_id, config, member_id);
+        if let TypeShell::GenericInstance(instance) = &prefix_shell
+            && let Some(def) = resolve_type_def(db, file, SmolStr::new(instance.name.as_str()))
+        {
+            let substituted = substitute_generics(&shell, &def.generic_params, &instance.args);
+            if !substituted.is_unknown() {
+                return substituted;
+            }
+        }
+        return shell;
     }
     let name = member_use.key.to_path();
     // 3. If the prefix type is a named class/export name -> cross-file owner members (@field + runtime), then inherited @fields.
-    for candidate in &prefix_shell.candidates {
-        // Generic instantiation `Box<number>`: member types contain `Generic(T)`, substitute with actual args.
-        if let TypeCandidate::GenericInstance(ins) = candidate {
-            if let Some(def) = resolve_type_def(db, file, SmolStr::new(ins.name.as_str())) {
-                if let Some(shell) = member_type_via_owner(db, config, &def.id, &name) {
-                    let substituted = substitute_generics(&shell, &def.generic_params, &ins.args);
-                    if !substituted.is_unknown() {
-                        return substituted;
-                    }
-                }
-            }
-        }
-        // Anonymous table literal: members are collected under a synthetic owner; look them up by that owner.
-        if let TypeCandidate::Table(table_id) = candidate {
-            let owner = SemanticId::member(
-                FileId::new(table_id.file_id),
-                TextRange::new(TextSize::from(table_id.start), TextSize::from(table_id.end)),
-            );
-            if let Some(shell) = member_type_via_owner(db, config, &owner, &name) {
-                return shell;
-            }
-        }
-        if let TypeCandidate::Named(type_name) = candidate {
-            // Cross-file: runtime members under Name(type_name) key + resolved @fields.
-            // Direct class-table writes (`Foo.extra`) can see dot assignments;
-            // instance access through a named type (`other.extra`) only inherits `:` methods,
-            // not arbitrary members from the global class table as instance fields.
-            let prefix_is_class_table = index_expr.get_prefix_expr().is_some_and(|prefix| {
-                matches!(
-                    &prefix,
-                    LuaExpr::NameExpr(name)
-                        if name.get_name_text().as_deref() == Some(type_name.as_str())
-                )
-            });
-            let named_owner = SemanticId::name(type_name.clone());
-            let is_class_instance = resolve_type_def(db, file, type_name.clone())
-                .is_some_and(|def| def.kind == TypeDefKind::Class);
-            if prefix_is_class_table || !is_class_instance {
-                if let Some(shell) = member_type_via_owner(db, config, &named_owner, &name) {
-                    return shell;
-                }
-            } else if let Some(shell) =
-                member_type_via_owner_method(db, config, &named_owner, &name)
-            {
-                return shell;
-            }
-            // Inherited @fields (in-file class definitions).
-            let def = facts
-                .type_def_by_name(type_name.as_str())
-                .or_else(|| facts.type_def_by_full_name(type_name.as_str()));
-            if let Some(def) = def {
-                let mut visited = Vec::new();
-                if let Some(shell) =
-                    type_member(db, facts, file, config, def.id.clone(), &name, &mut visited)
-                {
-                    return shell;
+
+    // Generic instantiation `Box<number>`: member types contain `Generic(T)`, substitute with actual args.
+    if let TypeShell::GenericInstance(ins) = &prefix_shell {
+        if let Some(def) = resolve_type_def(db, file, SmolStr::new(ins.name.as_str())) {
+            if let Some(shell) = member_type_via_owner(db, config, &def.id, &name) {
+                let substituted = substitute_generics(&shell, &def.generic_params, &ins.args);
+                if !substituted.is_unknown() {
+                    return substituted;
                 }
             }
         }
     }
-    TypeShell::unknown()
+    // Anonymous table literal: members are collected under a synthetic owner; look them up by that owner.
+    if let TypeShell::Table(table_id) = &prefix_shell {
+        let owner = SemanticId::member(
+            FileId::new(table_id.file_id),
+            TextRange::new(TextSize::from(table_id.start), TextSize::from(table_id.end)),
+        );
+        if let Some(shell) = member_type_via_owner(db, config, &owner, &name) {
+            return shell;
+        }
+    }
+    if let TypeShell::Named(type_name) = &prefix_shell {
+        // Cross-file: runtime members under Name(type_name) key + resolved @fields.
+        // Direct class-table writes (`Foo.extra`) can see dot assignments;
+        // instance access through a named type (`other.extra`) only inherits `:` methods,
+        // not arbitrary members from the global class table as instance fields.
+        let prefix_is_class_table = index_expr.get_prefix_expr().is_some_and(|prefix| {
+            matches!(
+                &prefix,
+                LuaExpr::NameExpr(name)
+                    if name.get_name_text().as_deref() == Some(type_name.as_str())
+            )
+        });
+        let named_owner = SemanticId::name(type_name.clone());
+        let is_class_instance = resolve_type_def(db, file, type_name.clone())
+            .is_some_and(|def| def.kind == TypeDefKind::Class);
+        if prefix_is_class_table || !is_class_instance {
+            if let Some(shell) = member_type_via_owner(db, config, &named_owner, &name) {
+                return shell;
+            }
+        } else if let Some(shell) = member_type_via_owner_method(db, config, &named_owner, &name) {
+            return shell;
+        }
+        // Inherited @fields (in-file class definitions).
+        let def = facts
+            .type_def_by_name(type_name.as_str())
+            .or_else(|| facts.type_def_by_full_name(type_name.as_str()));
+        if let Some(def) = def {
+            let mut visited = Vec::new();
+            if let Some(shell) =
+                type_member(db, facts, file, config, def.id.clone(), &name, &mut visited)
+            {
+                return shell;
+            }
+        }
+    }
+    TypeShell::None
 }
 
 fn expr_type_call(
@@ -3578,7 +3643,7 @@ fn expr_type_call(
     // require special case: module name -> module file -> module export type.
     if call_expr.is_require()
         && let Some(module_name) = require_module_name(&call_expr)
-        && let Some(module_file_id) = module_file_from(db, config, SmolStr::new(&module_name), file)
+        && let Some(module_file_id) = module_file_from(db, config, &module_name, file)
     {
         let shell = module_export_type(db, module_file_id, config);
         if !shell.is_unknown() {
@@ -3589,35 +3654,29 @@ fn expr_type_call(
         Some(closure_syntax) => {
             let mut slots = signature_returns(db, file, config, closure_syntax);
             if slots.is_empty() {
-                TypeShell::unknown()
+                TypeShell::None
             } else if slots.len() == 1 {
                 slots.pop().expect("len checked")
             } else {
-                TypeShell {
-                    candidates: vec![TypeCandidate::Multi(slots)],
-                }
+                TypeShell::Multi(slots)
             }
         }
         None => {
             // Function-value call: if callee type is fun(...), take its return type (including generic substitution).
-            for candidate in &prefix_shell.candidates {
-                if let TypeCandidate::Function(fun) = candidate {
-                    return if fun.returns_multi.len() > 1 {
-                        TypeShell {
-                            candidates: vec![TypeCandidate::Multi(fun.returns_multi.clone())],
-                        }
-                    } else {
-                        fun.returns.clone()
-                    };
-                }
+
+            if let TypeShell::Function(fun) = prefix_shell {
+                return if fun.returns_multi.len() > 1 {
+                    TypeShell::Multi(fun.returns_multi.clone())
+                } else {
+                    fun.returns.clone()
+                };
             }
-            TypeShell::unknown()
+
+            TypeShell::None
         }
     }
 }
 
-/// Phase 2 member type: union of members by owner key + resolved concrete id key (cross-file).
-/// Each member's type is resolved in its declaring file (`member_type` keyed by file input, so invalidation is file-precise).
 fn member_type_via_owner(
     db: &SemanticDatabase,
     config: &Emmyrc,
@@ -3674,103 +3733,110 @@ fn substitute_generics(
     params: &[DocGenericParam],
     args: &[TypeShell],
 ) -> TypeShell {
-    let mut out = TypeShell::unknown();
-    for candidate in &shell.candidates {
-        match candidate {
-            TypeCandidate::Generic(gname) => {
-                let index = params.iter().position(|p| &p.name == gname);
-                if let Some(index) = index
-                    && let Some(arg) = args.get(index)
-                {
-                    out.merge(arg);
-                } else {
-                    out.merge(&TypeShell {
-                        candidates: vec![candidate.clone()],
-                    });
-                }
+    let mut out = TypeShell::None;
+    match shell {
+        TypeShell::Generic(gname) => {
+            let index = params.iter().position(|p| &p.name == gname);
+            if let Some(index) = index
+                && let Some(arg) = args.get(index)
+            {
+                out.merge(arg.clone());
+            } else {
+                out.merge(shell.clone());
             }
-            TypeCandidate::Array(base) => {
-                out.merge(&TypeShell::from_array(substitute_generics(
-                    base, params, args,
-                )));
-            }
-            TypeCandidate::Variadic(base) => {
-                out.merge(&TypeShell::from_variadic(substitute_generics(
-                    base, params, args,
-                )));
-            }
-            TypeCandidate::Repeat(base) => {
-                out.merge(&TypeShell::from_repeat(substitute_generics(
-                    base, params, args,
-                )));
-            }
-            TypeCandidate::Multi(slots) => {
-                out.merge(&TypeShell {
-                    candidates: vec![TypeCandidate::Multi(
-                        slots
-                            .iter()
-                            .map(|slot| substitute_generics(slot, params, args))
-                            .collect(),
-                    )],
-                });
-            }
-            TypeCandidate::Tuple(types) => {
-                out.merge(&TypeShell::from_tuple(
-                    types
-                        .iter()
-                        .map(|ty| substitute_generics(ty, params, args))
-                        .collect(),
-                ));
-            }
-            TypeCandidate::Function(fun) => {
-                let new_params = fun
-                    .params
-                    .iter()
-                    .map(|p| substitute_generics(p, params, args))
-                    .collect();
-                let new_returns = substitute_generics(&fun.returns, params, args);
-                let new_returns_multi = fun
-                    .returns_multi
-                    .iter()
-                    .map(|r| substitute_generics(r, params, args))
-                    .collect();
-                out.merge(&TypeShell::from_function(
-                    new_params,
-                    fun.param_names.clone(),
-                    new_returns,
-                    new_returns_multi,
-                    fun.generic_params.clone(),
-                    fun.async_state,
-                    fun.is_colon_define,
-                    fun.is_variadic,
-                ));
-            }
-            _ => out.merge(&TypeShell {
-                candidates: vec![candidate.clone()],
-            }),
         }
+        TypeShell::Array(base) => {
+            out.merge(TypeShell::Array(
+                substitute_generics(&base, params, args).into(),
+            ));
+        }
+        TypeShell::Variadic(base) => {
+            out.merge(TypeShell::Variadic(
+                substitute_generics(&base, params, args).into(),
+            ));
+        }
+        TypeShell::Repeat(base) => {
+            out.merge(TypeShell::Repeat(
+                substitute_generics(&base, params, args).into(),
+            ));
+        }
+        TypeShell::Multi(slots) => {
+            out.merge(TypeShell::Multi(
+                slots
+                    .iter()
+                    .map(|slot| substitute_generics(slot, params, args))
+                    .collect(),
+            ));
+        }
+        TypeShell::Union(members) => {
+            // Merged one by one: an argument can itself be a union or unknown.
+            for member in members {
+                out.merge(substitute_generics(member, params, args));
+            }
+        }
+        TypeShell::Tuple(types) => {
+            out.merge(TypeShell::Tuple(
+                types
+                    .iter()
+                    .map(|ty| substitute_generics(ty, params, args))
+                    .collect(),
+            ));
+        }
+        TypeShell::Function(fun) => {
+            let new_params = fun
+                .params
+                .iter()
+                .map(|p| substitute_generics(p, params, args))
+                .collect();
+            let new_returns = substitute_generics(&fun.returns, params, args);
+            let new_returns_multi = fun
+                .returns_multi
+                .iter()
+                .map(|r| substitute_generics(r, params, args))
+                .collect();
+            out.merge(TypeShell::from_function(
+                new_params,
+                fun.param_names.clone(),
+                new_returns,
+                new_returns_multi,
+                fun.generic_params.clone(),
+                fun.async_state,
+                fun.is_colon_define,
+                fun.is_variadic,
+            ));
+        }
+        _ => out.merge(shell.clone()),
     }
+
     out
+}
+
+fn literal_bool_value(expr: &LuaExpr) -> Option<bool> {
+    let LuaExpr::LiteralExpr(literal) = expr else {
+        return None;
+    };
+    match literal.get_literal()? {
+        LuaLiteralToken::Bool(token) => Some(token.is_true()),
+        _ => None,
+    }
 }
 
 fn literal_type(literal: &LuaLiteralExpr) -> TypeShell {
     match literal.get_literal() {
-        Some(LuaLiteralToken::String(_)) => TypeShell::from_primitive(PrimitiveType::String),
+        Some(LuaLiteralToken::String(_)) => TypeShell::Primitive(PrimitiveType::String),
         Some(LuaLiteralToken::Number(number)) => match number.get_number_value() {
             emmylua_parser::NumberResult::Int(_) | emmylua_parser::NumberResult::Uint(_) => {
-                TypeShell::from_primitive(PrimitiveType::Integer)
+                TypeShell::Primitive(PrimitiveType::Integer)
             }
             emmylua_parser::NumberResult::Float(f) => {
-                TypeShell::from_literal(LiteralShell::Float(f.to_bits()))
+                TypeShell::Literal(LiteralShell::Float(f.to_bits()))
             }
-            emmylua_parser::NumberResult::Number => {
-                TypeShell::from_primitive(PrimitiveType::Number)
-            }
+            emmylua_parser::NumberResult::Number => TypeShell::Primitive(PrimitiveType::Number),
         },
-        Some(LuaLiteralToken::Bool(_)) => TypeShell::from_primitive(PrimitiveType::Boolean),
-        Some(LuaLiteralToken::Nil(_)) => TypeShell::from_primitive(PrimitiveType::Nil),
-        Some(LuaLiteralToken::Dots(_)) => TypeShell::unknown(),
-        _ => TypeShell::unknown(),
+        Some(LuaLiteralToken::Bool(_)) => TypeShell::Primitive(PrimitiveType::Boolean),
+        Some(LuaLiteralToken::Nil(_)) => TypeShell::Primitive(PrimitiveType::Nil),
+        Some(LuaLiteralToken::Dots(_)) => TypeShell::None,
+        _ => TypeShell::None,
     }
 }
 

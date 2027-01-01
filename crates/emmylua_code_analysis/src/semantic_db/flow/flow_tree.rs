@@ -451,6 +451,17 @@ impl FlowTree {
             .map(|(_, flow_id)| *flow_id)
     }
 
+    /// Before the first branch, even a later unpositioned merge cannot
+    /// change a straight-line read of a flag table.
+    pub(crate) fn is_straight_line_prefix(&self, offset: TextSize) -> bool {
+        !self.has_complex_control()
+            && !self.has_tag_cast()
+            && self
+                .condition_nodes
+                .first()
+                .is_none_or(|(at, _)| *at > offset)
+    }
+
     /// Whether any flow event that can change the queried value lies in the
     /// position range: conditions, casts, or a branch merge.
     ///

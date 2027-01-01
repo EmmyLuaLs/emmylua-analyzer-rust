@@ -2,6 +2,8 @@ use core::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
+/// Keep the variants fieldless with implicit, contiguous `u16` discriminants:
+/// `try_from_raw` relies on that layout.
 pub enum LuaTokenKind {
     None,
     // KeyWord
@@ -132,6 +134,7 @@ pub enum LuaTokenKind {
     TkTagType,           // type
     TkTagParam,          // param
     TkTagReturn,         // return
+    TkTagRaises,         // raises
     TkTagOverload,       // overload
     TkTagGeneric,        // generic
     TkTagSee,            // see
@@ -187,6 +190,33 @@ pub enum LuaTokenKind {
 impl fmt::Display for LuaTokenKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", self)
+    }
+}
+
+impl LuaTokenKind {
+    const MAX_RAW: u16 = Self::TkDocAttributeUse as u16;
+
+    /// Validated conversion from the un-tagged `u16` discriminant.
+    ///
+    /// Returns `None` for values outside the enum's contiguous discriminant
+    /// range, from `None` through `TkDocAttributeUse`.
+    pub fn try_from_raw(raw: u16) -> Option<Self> {
+        if raw > Self::MAX_RAW {
+            return None;
+        }
+
+        // SAFETY: `Self` is a `#[repr(u16)]` fieldless enum with implicit,
+        // contiguous discriminants from 0 through `MAX_RAW`. The bound above
+        // guarantees that `raw` is a valid discriminant for `Self`.
+        Some(unsafe { std::mem::transmute::<u16, Self>(raw) })
+    }
+}
+
+impl TryFrom<u16> for LuaTokenKind {
+    type Error = u16;
+
+    fn try_from(raw: u16) -> Result<Self, Self::Error> {
+        Self::try_from_raw(raw).ok_or(raw)
     }
 }
 

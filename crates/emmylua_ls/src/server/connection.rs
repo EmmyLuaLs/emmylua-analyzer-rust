@@ -1,43 +1,48 @@
 use lsp_server::{Connection, Message, Response};
 use std::error::Error;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use std::time::Duration;
 
 use super::error::ExitError;
 
 /// Async wrapper for LSP Connection with tokio support
 pub struct AsyncConnection {
     pub(crate) connection: Arc<Connection>,
-    receiver: mpsc::UnboundedReceiver<Message>,
-    _receiver_task: tokio::task::JoinHandle<()>,
+    idle_polls: u8,
 }
 
 impl AsyncConnection {
     /// Create async version from sync Connection
     pub fn from_sync(connection: Connection) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let connection = Arc::new(connection);
-
-        // Spawn blocking task to convert sync receiver to async
-        let connection_clone = connection.clone();
-        let receiver_task = tokio::task::spawn_blocking(move || {
-            for msg in &connection_clone.receiver {
-                if tx.send(msg).is_err() {
-                    break; // Receiver closed
-                }
-            }
-        });
-
         Self {
-            connection,
-            receiver: rx,
-            _receiver_task: receiver_task,
+            connection: Arc::new(connection),
+            idle_polls: 0,
         }
     }
 
-    /// Receive message asynchronously
+    /// Receive a message without leaving Tokio's scheduler.
+    ///
+    /// `lsp-server` only exposes a blocking receiver. Poll it with a short
+    /// adaptive timer instead of dedicating an OS thread to the channel.
     pub async fn recv(&mut self) -> Option<Message> {
-        self.receiver.recv().await
+        loop {
+            match self.connection.receiver.try_recv() {
+                Ok(msg) => {
+                    self.idle_polls = 0;
+                    return Some(msg);
+                }
+                Err(error) if error.is_disconnected() => return None,
+                Err(_) => {
+                    let delay = match self.idle_polls {
+                        0 => Duration::from_millis(1),
+                        1 => Duration::from_millis(2),
+                        _ => Duration::from_millis(5),
+                    };
+                    self.idle_polls = (self.idle_polls + 1).min(2);
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
     }
 
     /// Send message to client
@@ -58,7 +63,7 @@ impl AsyncConnection {
         }
         let resp = Response::new_ok(req.id.clone(), ());
         let _ = self.connection.sender.send(resp.into());
-        match tokio::time::timeout(std::time::Duration::from_secs(30), self.receiver.recv()).await {
+        match tokio::time::timeout(Duration::from_secs(30), self.recv()).await {
             Ok(Some(Message::Notification(n))) if n.method == "exit" => (),
             Ok(Some(msg)) => {
                 return Err(Box::new(ExitError(format!(
@@ -77,5 +82,36 @@ impl AsyncConnection {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lsp_server::Notification;
+
+    #[tokio::test]
+    async fn receives_messages_and_detects_disconnect() {
+        let (server, client) = Connection::memory();
+        let mut connection = AsyncConnection::from_sync(server);
+        client
+            .sender
+            .send(Message::Notification(Notification {
+                method: "test/message".to_string(),
+                params: serde_json::Value::Null,
+            }))
+            .unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(1), connection.recv())
+            .await
+            .expect("message should arrive without a blocking pool");
+        assert!(
+            matches!(message, Some(Message::Notification(notification)) if notification.method == "test/message")
+        );
+
+        drop(client);
+        let disconnected = tokio::time::timeout(Duration::from_secs(1), connection.recv())
+            .await
+            .expect("disconnect should be observed");
+        assert!(disconnected.is_none());
     }
 }

@@ -6,6 +6,7 @@ use hashbrown::{HashMap, HashSet};
 
 use crate::semantic_db::def::{DeclKind, MemberRef, SemanticId, TypeDef, TypeDefKind};
 use crate::semantic_model::infer::unify::{self, TplBindings};
+use crate::semantic_model::infer::{InferGuard, InferResult};
 use crate::semantic_model::type_eval::{substitute_named_refs, with_expanded_alias};
 use crate::{FileId, GenericTplId, InFiled, LuaMemberKey, LuaObjectType, LuaType};
 use crate::{Member, semantic_db::facts::FileFacts};
@@ -92,7 +93,10 @@ pub fn member_info(
     prefix_type: &LuaType,
     key: &LuaMemberKey,
 ) -> Option<MemberInfo> {
-    member_info_impl(model, prefix_type, key)
+    let mut guard = InferGuard::new();
+    member_info_impl(model, prefix_type, key, &mut guard)
+        .ok()
+        .flatten()
 }
 
 fn member_ref_matches_key(
@@ -143,7 +147,10 @@ fn find_type_def_member(
     name_bindings: Option<&HashMap<String, LuaType>>,
     visited: &mut Vec<SemanticId>,
 ) -> Option<MemberInfo> {
-    if visited.contains(&def.id) || visited.len() >= MAX_MEMBER_INHERITANCE_DEPTH {
+    if def.flags.enum_flags
+        || visited.contains(&def.id)
+        || visited.len() >= MAX_MEMBER_INHERITANCE_DEPTH
+    {
         return None;
     }
     visited.push(def.id.clone());
@@ -339,67 +346,69 @@ pub(crate) fn member_info_impl(
     model: &SemanticModel,
     prefix_type: &LuaType,
     key: &LuaMemberKey,
-) -> Option<MemberInfo> {
+    guard: &mut InferGuard,
+) -> InferResult<Option<MemberInfo>> {
     // Single-key direct lookup avoids collecting every member of a type when only one key is needed.
     if let Some(info) = direct_member_info(model, prefix_type, key) {
-        return Some(info);
+        return Ok(Some(info));
     }
     // Intersection members: same-key members from all components are merged; conflicting types (`number & string`) collapse to `never`.
     if let LuaType::Intersection(intersection) = prefix_type {
         let mut types = Vec::new();
         let mut first = None;
         for component in intersection.get_types() {
-            if let Some(info) = member_info(model, component, key) {
-                if !types.contains(&info.typ) {
-                    types.push(info.typ.clone());
-                }
-                if first.is_none() {
-                    first = Some(info);
-                }
+            let Some(info) = member_info_impl(model, component, key, guard)? else {
+                continue;
+            };
+            if !types.contains(&info.typ) {
+                types.push(info.typ.clone());
+            }
+            if first.is_none() {
+                first = Some(info);
             }
         }
         if types.is_empty() {
-            return None;
+            return Ok(None);
         }
         let typ = if types.len() == 1 {
-            types.pop()?
+            types.pop().unwrap_or(LuaType::Never)
         } else {
             LuaType::Never
         };
-        return Some(MemberInfo {
+        return Ok(Some(MemberInfo {
             key: key.clone(),
             typ,
             id: first.as_ref().and_then(|info| info.id.clone()),
             file_id: first.as_ref().and_then(|info| info.file_id),
             is_method: first.as_ref().is_some_and(|info| info.is_method),
-        });
+        }));
     }
     if let Some(info) = member_infos_with_key(model, prefix_type, key)
         .into_iter()
         .find(|info| &info.key == key)
     {
-        return Some(info);
+        return Ok(Some(info));
     }
     // An anonymous table literal can supply missing members through the
     // `__index` function in `setmetatable(t, { __index = function ... end })`:
     // Lua passes the access key to that function, and its return type is the member type.
     if let LuaType::TableConst(table) = prefix_type
-        && let Some(index_info) = table_metatable_index_info(model, table)
+        && let Some(index_info) = table_metatable_index_info_guarded(model, table, guard)?
         && let Some(ret) = match &index_info.typ {
             LuaType::DocFunction(fun) => Some(fun.get_ret().clone()),
             LuaType::Function | LuaType::Signature(_) => None,
             _ => None,
         }
     {
-        return Some(MemberInfo {
+        return Ok(Some(MemberInfo {
             key: key.clone(),
             typ: ret,
             id: None,
             file_id: None,
             is_method: false,
-        });
+        }));
     }
-    None
+    Ok(None)
 }
 
 /// The effective member of the key for a prefix type (first declaration per key).
@@ -547,9 +556,32 @@ pub(crate) fn table_metatable_index_info(
     model: &SemanticModel,
     table: &InFiled<rowan::TextRange>,
 ) -> Option<MemberInfo> {
-    let metatable_ty = metatable_type(model, None, Some(table))?;
-    let key = LuaMemberKey::Name(SmolStr::new("__index"));
-    member_info(model, &metatable_ty, &key)
+    let mut guard = InferGuard::new();
+    table_metatable_index_info_guarded(model, table, &mut guard)
+        .ok()
+        .flatten()
+}
+
+/// Resolves `__index` through a metatable while guarding against metatable cycles.
+///
+/// A table can be its own metatable, or several tables can form a metatable cycle.
+/// Without the guard, `member_info(table, __index)` would recurse back into this
+/// function through `member_info_impl` forever.
+fn table_metatable_index_info_guarded(
+    model: &SemanticModel,
+    table: &InFiled<rowan::TextRange>,
+    guard: &mut InferGuard,
+) -> InferResult<Option<MemberInfo>> {
+    guard.check(table.clone())?;
+    let result = match metatable_type(model, None, Some(table)) {
+        Some(metatable_ty) => {
+            let key = LuaMemberKey::Name(SmolStr::new("__index"));
+            member_info_impl(model, &metatable_ty, &key, guard)
+        }
+        None => Ok(None),
+    };
+    guard.pop();
+    result
 }
 
 /// Finds a member with a `self` return_cast by method name.
@@ -943,7 +975,10 @@ fn collect_type_def_members(
     filter: Option<&LuaMemberKey>,
     mode: MemberCollectMode,
 ) {
-    if visited.contains(&def.id) || visited.len() >= MAX_MEMBER_INHERITANCE_DEPTH {
+    if def.flags.enum_flags
+        || visited.contains(&def.id)
+        || visited.len() >= MAX_MEMBER_INHERITANCE_DEPTH
+    {
         return;
     }
     visited.push(def.id.clone());
@@ -1262,7 +1297,7 @@ mod tests {
                 continue;
             };
             let resolved = model.resolve_member(&index_expr).expect("resolved");
-            match name.text() {
+            match name.get_name_text() {
                 "randomseed" => {
                     assert!(resolved.member_id.is_some(), "math.randomseed 应解析到成员");
                     found_randomseed = true;
