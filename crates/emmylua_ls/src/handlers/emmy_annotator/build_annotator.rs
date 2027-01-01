@@ -4,13 +4,13 @@ use super::{EmmyAnnotator, EmmyAnnotatorType};
 use crate::util::parse_desc;
 use emmylua_code_analysis::{Emmyrc, LuaDocument, SemanticModel, WorkspaceId};
 use emmylua_parser::{
-    LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaDocDescription, LuaForRangeStat, LuaForStat,
-    LuaLocalFuncStat, LuaLocalStat, LuaNameExpr, LuaParamList, LuaVarExpr,
+    LuaAst, LuaAstNode, LuaAstToken, LuaDocDescription, LuaForRangeStat, LuaForStat,
+    LuaLocalFuncStat, LuaLocalStat, LuaNameExpr, LuaParamList,
 };
 use emmylua_parser_desc::DescItemKind;
 use rowan::TextRange;
 
-/// Semantic-based annotator: aggregates declarations and references, and switches between read-only/mutable based on whether the variable is written.
+/// Semantic-based annotator: aggregates declarations and references, and switches between read-only/mutable using the declaration's readonly fact.
 pub fn build_annotators(
     model: &SemanticModel<'_>,
     document: &LuaDocument,
@@ -287,54 +287,100 @@ fn push_decl_annotator(
     readonly_type: EmmyAnnotatorType,
     mut_type: EmmyAnnotatorType,
 ) -> Option<()> {
+    let is_readonly = model
+        .file_facts()
+        .and_then(|facts| facts.decl_by_id(&decl))
+        .is_some_and(|decl| decl.is_readonly());
     let mut annotator = EmmyAnnotator {
-        typ: readonly_type,
+        typ: if is_readonly { readonly_type } else { mut_type },
         ranges: vec![],
     };
 
     use_range_set.insert(decl_range);
     annotator.ranges.push(document.to_lsp_range(decl_range)?);
 
-    let mut is_mut = false;
     for ref_syntax in model.decl_references(&decl) {
         let range = ref_syntax.get_range();
         use_range_set.insert(range);
-        if is_write_reference(model, ref_syntax) {
-            is_mut = true;
-        }
         annotator.ranges.push(document.to_lsp_range(range)?);
-    }
-
-    if is_mut {
-        annotator.typ = mut_type;
     }
 
     result.push(annotator);
     Some(())
 }
 
-fn is_write_reference(model: &SemanticModel<'_>, syntax: emmylua_parser::LuaSyntaxId) -> bool {
-    let Some(tree) = model.syntax_tree() else {
-        return false;
-    };
-    let root = tree.get_red_root();
-    let Some(node) = syntax.to_node_from_root(&root) else {
-        return false;
-    };
-    let Some(name_expr) = LuaNameExpr::cast(node) else {
-        return false;
-    };
-    let Some(parent) = name_expr.syntax().parent() else {
-        return false;
-    };
-    let Some(assign) = LuaAssignStat::cast(parent) else {
-        return false;
-    };
-    let (vars, _) = assign.get_var_and_expr_list();
-    vars.iter().any(|var| {
-        matches!(
-            var,
-            LuaVarExpr::NameExpr(target) if target.get_range() == name_expr.get_range()
-        )
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::test_lib::ProviderVirtualWorkspace;
+
+    #[test]
+    fn decl_annotator_uses_readonly_fact() {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let file_id = ws.def_file(
+            "annotator.lua",
+            r#"local written = 1
+written = 2
+local untouched = 1
+print(untouched)
+local constant <const> = 1
+constant = 2
+---@readonly
+local annotated = 1
+annotated = 2
+"#,
+        );
+        let model = ws.analysis.semantic_model(file_id);
+        let document = ws.analysis.db().document(file_id).expect("document");
+        let emmyrc = ws.get_emmyrc();
+        let annotators = build_annotators(&model, &document, &emmyrc);
+
+        let annotator_at = |line: u32, character: u32| {
+            annotators
+                .iter()
+                .find(|annotator| {
+                    annotator
+                        .ranges
+                        .iter()
+                        .any(|range| range.start.line == line && range.start.character == character)
+                })
+                .unwrap_or_else(|| panic!("no annotator at {line}:{character}"))
+        };
+
+        let written = annotator_at(0, 6);
+        assert_eq!(written.typ, EmmyAnnotatorType::MutLocal);
+        assert!(
+            written
+                .ranges
+                .iter()
+                .any(|range| range.start.line == 1 && range.start.character == 0)
+        );
+
+        let untouched = annotator_at(2, 6);
+        assert_eq!(untouched.typ, EmmyAnnotatorType::ReadOnlyLocal);
+        assert!(
+            untouched
+                .ranges
+                .iter()
+                .any(|range| range.start.line == 3 && range.start.character == 6)
+        );
+
+        // `<const>` and `---@readonly` locals stay read-only even though the file writes them.
+        let constant = annotator_at(4, 6);
+        assert_eq!(constant.typ, EmmyAnnotatorType::ReadOnlyLocal);
+        assert!(
+            constant
+                .ranges
+                .iter()
+                .any(|range| range.start.line == 5 && range.start.character == 0)
+        );
+        let annotated = annotator_at(7, 6);
+        assert_eq!(annotated.typ, EmmyAnnotatorType::ReadOnlyLocal);
+        assert!(
+            annotated
+                .ranges
+                .iter()
+                .any(|range| range.start.line == 8 && range.start.character == 0)
+        );
+    }
 }

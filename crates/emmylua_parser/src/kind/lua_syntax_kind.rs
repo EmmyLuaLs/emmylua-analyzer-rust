@@ -1,5 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
+/// Keep the variants fieldless with implicit, contiguous `u16` discriminants:
+/// `try_from_raw` relies on that layout.
 pub enum LuaSyntaxKind {
     None,
     // source
@@ -73,6 +75,7 @@ pub enum LuaSyntaxKind {
     DocTagType,
     DocTagParam,
     DocTagReturn,
+    DocTagRaises,
     DocTagReturnOverload,
     DocTagGeneric,
     DocTagSee,
@@ -103,7 +106,8 @@ pub enum LuaSyntaxKind {
     // doc Type
     TypeArray,          // baseType []
     TypeUnary,          // keyof type
-    TypeBinary,         // aType | bType, aType & bType, aType extends bType, aType in bType
+    TypeUnion,          // aType | bType | cType (flat, n-ary)
+    TypeBinary,         // aType & bType, aType extends bType, aType in bType
     TypeConditional,    // <conditionType> and <trueType> or <falseType>
     TypeFun,            // fun(<paramList>): returnType
     TypeGeneric,        // name<typeList>
@@ -146,4 +150,31 @@ pub enum LuaSyntaxKind {
 
     // [<|>] [<framework>] <version>, <version> can be '5.1', '5.2', '5.3', '5.4', 'JIT', <framework> can be 'openresty'
     DocVersion,
+}
+
+impl LuaSyntaxKind {
+    const MAX_RAW: u16 = Self::DocVersion as u16;
+
+    /// Validated conversion from the un-tagged `u16` discriminant.
+    ///
+    /// Returns `None` for values outside the enum's contiguous discriminant
+    /// range, from `None` through `DocVersion`.
+    pub fn try_from_raw(raw: u16) -> Option<Self> {
+        if raw > Self::MAX_RAW {
+            return None;
+        }
+
+        // SAFETY: `Self` is a `#[repr(u16)]` fieldless enum with implicit,
+        // contiguous discriminants from 0 through `MAX_RAW`. The bound above
+        // guarantees that `raw` is a valid discriminant for `Self`.
+        Some(unsafe { std::mem::transmute::<u16, Self>(raw) })
+    }
+}
+
+impl TryFrom<u16> for LuaSyntaxKind {
+    type Error = u16;
+
+    fn try_from(raw: u16) -> Result<Self, Self::Error> {
+        Self::try_from_raw(raw).ok_or(raw)
+    }
 }

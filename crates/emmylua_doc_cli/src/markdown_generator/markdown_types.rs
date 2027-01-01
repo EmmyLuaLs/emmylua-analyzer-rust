@@ -15,6 +15,12 @@ pub struct Doc {
     /// Return values of a simple global function, with their rendered types and descriptions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returns: Vec<MemberParam>,
+    /// Correlated alternative return tuples from `---@return_overload`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_overloads: Vec<Vec<MemberParam>>,
+    /// Thrown-error types of a simple global function, with their rendered types and descriptions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raises: Vec<MemberParam>,
     /// Additional signatures from `---@overload` declarations (rendered code blocks).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overloads: Vec<String>,
@@ -23,6 +29,9 @@ pub struct Doc {
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct MemberDoc {
     pub name: String,
+    /// Stable in-page anchor id used by intra-doc links.
+    #[serde(default)]
+    pub anchor: String,
     pub display: String,
     pub property: Property,
     /// Parameters of a function member, with their rendered types and descriptions.
@@ -31,6 +40,12 @@ pub struct MemberDoc {
     /// Return values of a function member, with their rendered types and descriptions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returns: Vec<MemberParam>,
+    /// Correlated alternative return tuples from `---@return_overload`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_overloads: Vec<Vec<MemberParam>>,
+    /// Thrown-error types of a function member, with their rendered types and descriptions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raises: Vec<MemberParam>,
     /// Additional signatures from `---@overload` declarations (rendered code blocks).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overloads: Vec<String>,

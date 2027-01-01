@@ -379,9 +379,20 @@ fn try_render_aligned_statement_group(
                         trailing: trailing_comment,
                     });
                 } else {
+                    let content = render_statement_line_content(ctx, root, syntax_plan, plan)
+                        .unwrap_or_else(|| {
+                            let mut docs = render_layout_node(ctx, root, node, plan);
+                            // The statement renderer already ended the line with its trailing
+                            // comment, which the aligned entry adds again as `trailing`.
+                            if trailing_comment.is_some()
+                                && matches!(docs.last(), Some(DocIR::LineSuffix(_)))
+                            {
+                                docs.pop();
+                            }
+                            docs
+                        });
                     entries.push(AlignEntry::Line {
-                        content: render_statement_line_content(ctx, root, syntax_plan, plan)
-                            .unwrap_or_else(|| render_layout_node(ctx, root, node, plan)),
+                        content,
                         trailing: trailing_comment,
                     });
                 }

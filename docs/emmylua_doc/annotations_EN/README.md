@@ -29,6 +29,7 @@ The following notation symbols are used in annotation syntax descriptions:
 ### Function Annotations
 - [`@param`](./param.md) - Parameter definition
 - [`@return`](./return.md) - Return value definition
+- [`@raises`](./raises.md) - Thrown error documentation
 - `@return_overload` (see [`@return`](./return.md)) - Correlated return tuples
 - [`@overload`](./overload.md) - Function overload
 - [`@async`](./async.md) - Async function marker
@@ -50,6 +51,19 @@ The following notation symbols are used in annotation syntax descriptions:
 - [`@see`](./see.md) - Reference to other symbols
 - [`@source`](./source.md) - Source code reference
 - [`@version`](./version.md) - Version requirements
+
+## Documentation Links
+
+In doc comments you can reference a documented symbol with a Rust-like intra-doc link:
+
+```lua
+--- See [`Widget`], [`Widget.name`] and [`module.function`].
+```
+
+Only the code-span form is recognized. Plain `[Widget]` stays a regular
+Markdown link. The link resolves to types, modules, globals and their members
+in the language server (goto definition, completion, document links) and in
+`emmylua_doc_cli` HTML/Markdown output.
 
 ## Usage Guide
 
@@ -104,6 +118,7 @@ end
 #### Function Related
 - `@param` - Parameter types and descriptions
 - `@return` - Return value types and descriptions
+- `@raises` - Thrown error types and descriptions
 - `@overload` - Multiple calling methods
 - `@async` - Async function marker
 
@@ -125,6 +140,7 @@ end
 | `@field` | Field definition | `---@field name string` |
 | `@param` | Parameter definition | `---@param name string` |
 | `@return` | Return value definition | `---@return boolean` |
+| `@raises` | Thrown error documentation | `---@raises string # invalid input` |
 | `@return_overload` | Correlated return tuples | `---@return_overload true, T` |
 | `@type` | Type declaration | `---@type string` |
 | `@generic` | Generic definition | `---@generic T` |

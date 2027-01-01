@@ -521,6 +521,52 @@ items.<??>
     }
 
     #[gtest]
+    fn test_raises_type_completion() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let items = get_completion_items(
+            &mut ws,
+            r#"
+                ---@class ParseError
+                ---@raises <??>
+                function parse() end
+            "#,
+            CompletionTriggerKind::INVOKED,
+        )?;
+        assert!(
+            items.iter().any(|item| {
+                item.label == "ParseError" && item.kind == Some(CompletionItemKind::CLASS)
+            }),
+            "expected ParseError class completion after @raises: {items:?}"
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_raises_tag_completion_has_documentation() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let items = get_completion_items(&mut ws, r#"---@ra<??>"#, CompletionTriggerKind::INVOKED)?;
+        let raises = items
+            .iter()
+            .find(|item| item.label == "raises")
+            .ok_or("missing `raises` tag completion")
+            .or_fail()?;
+        let documentation = raises
+            .documentation
+            .as_ref()
+            .ok_or("missing `raises` completion documentation")
+            .or_fail()?;
+        let text = match documentation {
+            lsp_types::Documentation::String(text) => text.clone(),
+            lsp_types::Documentation::MarkupContent(content) => content.value.clone(),
+        };
+        assert!(
+            text.contains("`raises`") && !text.contains("tags.raises"),
+            "unexpected `raises` completion documentation: {text}"
+        );
+        Ok(())
+    }
+
+    #[gtest]
     fn test_4() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
         check!(ws.check_completion(
@@ -642,6 +688,471 @@ items.<??>
                 },
             ],
         ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_completion_uses_the_matching_overload() -> Result<()> {
+        for (kind, expected, excluded) in [
+            ("fast", "Opt.Fast", "Bits.Read"),
+            ("read", "Bits.Read", "Opt.Fast"),
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            let src = format!(
+                r#"
+                ---@enum (flags) Mode
+                local Bits = {{ Read = 1 }}
+                ---@enum (flags) State
+                local Opt = {{ Fast = 2 }}
+                ---@overload fun(kind: "fast", flags: State)
+                ---@param kind "read"
+                ---@param flags Mode?
+                local function open(kind, flags) end
+                open("{kind}", <??>)
+            "#
+            );
+            let items =
+                get_completion_items(&mut ws, &src, CompletionTriggerKind::TRIGGER_CHARACTER)?;
+            assert!(items.iter().any(|item| item.label == expected), "{src}");
+            assert!(!items.iter().any(|item| item.label == excluded), "{src}");
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_keep_different_values_with_the_same_label() -> Result<()> {
+        for (ty, arg) in [
+            ("PrintMode|ScanMode", "<??>"),
+            ("(PrintMode|ScanMode)[]", "{ 0<??> }"),
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            ws.def("---@meta\n---@enum (flags) PrintMode\nlocal Print = { Color = 2 }\n---@enum (flags) ScanMode\nlocal Scan = { Color = 4 }");
+            let src = format!("---@param value {ty}\nlocal function use(value) end\nuse({arg})");
+            let items = get_completion_items(&mut ws, &src, CompletionTriggerKind::INVOKED)?;
+            let mut values = items
+                .iter()
+                .filter(|item| item.label == "Color")
+                .filter_map(|item| item.insert_text.as_deref())
+                .collect::<Vec<_>>();
+            values.sort_unstable();
+            assert_eq!(values, ["2", "4"], "{src}");
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_metadata_completion_inserts_numbers() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def("---@meta\n---@enum (flags) AccessMask\nlocal AccessMask = { Read = 1, Write = 4, High = 1 << 63 }");
+        let items = get_completion_items(
+            &mut ws,
+            "---@param mask AccessMask\nlocal function show(mask) end\nshow(<??>)",
+            CompletionTriggerKind::TRIGGER_CHARACTER,
+        )?;
+        assert_eq!(items.len(), 3, "{items:#?}");
+        for (name, value) in [
+            ("Read", "1"),
+            ("Write", "4"),
+            ("High", "0x8000000000000000"),
+        ] {
+            let item = items.iter().find(|item| item.label == name).unwrap();
+            assert_eq!(item.insert_text.as_deref(), Some(value));
+            assert_eq!(item.kind, Some(CompletionItemKind::ENUM_MEMBER));
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_insert_numbers_if_the_runtime_table_is_out_of_scope() -> Result<()> {
+        let local = "---@enum (flags) Mask\nlocal Bits = { Read = 1 }";
+        let global = "---@enum (flags) Mask\nBits = { Read = 1 }";
+        let with_local = |body: &str| ("", format!("{local}\n{body}"));
+        for (definition, setup) in [
+            (local, String::new()),
+            ("---@enum (flags) Mask\nBits = { Read = 1 }\nBits.Read = 4", String::new()),
+            (global, "local Bits = {}".to_owned()),
+            ("", format!("do local _ENV = {{}}\n{global}\nend")),
+            ("", format!("{global}\n_ENV = {{}}")),
+            (
+                "",
+                "---@enum (flags) Mask\nEnums['my-mask'] = { Read = 1 }".into(),
+            ),
+            with_local("local Bits = {}"),
+            with_local("Bits = {}"),
+            ("", format!("{global}\nBits = {{}}")),
+            with_local("local alt = Bits\nalt.Read = 128"),
+            with_local("local alt = Bits\nfunction alt.Read() end"),
+            with_local("local alt\nalt = Bits\nalt.Read = 128"),
+            with_local("local k = 'Read'\nBits[k] = 128"),
+            with_local("local t = { [Bits.Read] = Bits }\nt[1].Read = 128"),
+            with_local("local function get() return { alias = Bits } end\nlocal t = get().alias\nt.Read = 128"),
+            with_local("local function set(...) local t = ... t.Read = 128 end\nset(Bits)"),
+            with_local("Bits[unknown] = 128"),
+            with_local("Bits.reset = function(self) self.Read = 128 end\nBits:reset()"),
+            with_local("local t={x={}}\nlocal function set() t.x.Read=128 end\nt.x=Bits\nset()"),
+            with_local("local t={saved=Bits}\nt.saved.Read=128"),
+            with_local("local t={}\nt.saved=Bits\nt.saved.Read=128"),
+            ("", "local M = {}\nlocal ns = M\n---@enum (flags) Mask\nns.Bits = { Read=1 }\nM.Bits.Read=128".into()),
+            with_local("local t=Bits\nif cond then t={} end\nt.Read=128"),
+            with_local("local t={}\nif cond then t=Bits end\nt.Read=128"),
+            (
+                "",
+                "---@enum (flags) Mask\nlocal Bits = { [1] = 2, Read = 1 }\nlocal alt = Bits\nalt[1] = 128".into(),
+            ),
+            with_local("Bits.Read = 128"),
+            (
+                "",
+                "local E = {}\n---@enum (flags) Mask\nE.Bits = { Read = 1 }\nE.Bits = {}".into(),
+            ),
+            with_local("if cond then Bits = {} end"),
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            if !definition.is_empty() {
+                ws.def_file("flags.lua", definition);
+            }
+            let source =
+                format!("{setup}\n---@param mask Mask\nlocal function use(mask) end\nuse(<??>)");
+            let items = get_completion_items(&mut ws, &source, CompletionTriggerKind::INVOKED)?;
+            let item = items
+                .iter()
+                .find(|item| item.label == "Read")
+                .unwrap_or_else(|| panic!("{source}: {items:?}"));
+            assert_eq!(item.insert_text.as_deref(), Some("1"), "{source}");
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_insert_numbers_when_a_later_write_can_run_first() -> Result<()> {
+        for body in [
+            "local function f() use(<??>) end\nBits={Read=4}\nf()",
+            "for i=1,2 do use(<??>) Bits.Read=4 end",
+            "for i=1,2 do use(<??>) Bits.Read=4 end\nBits.Read=1",
+            "local t={inner={saved=Bits}}\nt.inner.saved.Read=4\nuse(<??>)",
+            "local t={saved=Bits}\nlocal k='saved'\nt[k].Read=4\nuse(<??>)",
+            "local t={saved={}}\nlocal function f() t.saved.Read=4 end\nlocal k='saved'\nt[k]=Bits\nf()\nuse(<??>)",
+            "for i=1,2 do use(<??>) Bits={Read=4} end",
+            "local function set(t) t.Read=4 end\nset(Bits)\nuse(<??>)",
+            "for _, v in ipairs({Bits}) do v.Read=4 end\nuse(<??>)",
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            let src = format!(
+                "---@enum (flags) Mode\nlocal Bits={{Read=1}}\n---@param m Mode\nlocal function use(m) end\n{body}"
+            );
+            let items =
+                get_completion_items(&mut ws, &src, CompletionTriggerKind::TRIGGER_CHARACTER)?;
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.label == "Read" && item.insert_text.as_deref() == Some("1")),
+                "{body}"
+            );
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_global_completion_respects_environment_writes() -> Result<()> {
+        for (setup, label) in [
+            ("_G.Bits.Read=4", "Read"),
+            ("local _ENV = {Bits={}}", "Read"),
+            ("local _G={Bits={}}; _G.Bits.Read=4", "Bits.Read"),
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            let items = get_completion_items(
+                &mut ws,
+                &format!(
+                    "---@enum (flags) Mode\nBits = {{Read=1}}\n{setup}\n---@type Mode\nlocal mode=<??>"
+                ),
+                CompletionTriggerKind::INVOKED,
+            )?;
+            assert!(
+                items.iter().any(|item| item.label == label),
+                "{setup}: {label}"
+            );
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_dotted_completion_uses_the_runtime_path() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def("---@meta\nEnums = {}\n---@enum (flags) Segments\nEnums.Segments = { Front = 1 }");
+        let items = get_completion_items(
+            &mut ws,
+            "---@param mask Segments\nlocal function show(mask) end\nshow(<??>)",
+            CompletionTriggerKind::TRIGGER_CHARACTER,
+        )?;
+        assert_eq!(items.len(), 1, "{items:#?}");
+        assert_eq!(items[0].label, "Enums.Segments.Front");
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_completion_keeps_only_string_alternatives_inside_quotes() -> Result<()> {
+        for arg in [r#""<??>""#, "[[<??>]]"] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            let source = format!(
+                r#"---@enum (flags) Mode
+local Bits = {{ ["read-only"] = 1, Write = 2 }}
+---@param mode Mode | "auto"
+local function use(mode) end
+use({arg})"#
+            );
+            let items = get_completion_items(&mut ws, &source, CompletionTriggerKind::INVOKED)?;
+            assert!(items.iter().any(|item| item.label == "auto"), "{arg}");
+            assert!(
+                !items.iter().any(|item| item.label.starts_with("Bits")),
+                "{arg}"
+            );
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_table_completion_uses_the_matching_overload() -> Result<()> {
+        for (field, expected, excluded) in [
+            ("<??>", "other", "first"),
+            ("mask = <??>", "Opt.Fast", "Bits.Read"),
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            let src = format!(
+                r#"
+                ---@enum (flags) Mode
+                local Bits = {{ Read = 1 }}
+                ---@enum (flags) State
+                local Opt = {{ Fast = 2 }}
+                local t = {{}}
+                ---@overload fun(kind: "fast", opts: {{other: boolean, mask: State}})
+                ---@param kind "read"
+                ---@param opts {{first: boolean, mask: Mode}}
+                function t.run(kind, opts) end
+                t.run("fast", {{ {field} }})
+            "#
+            );
+            let items = get_completion_items(&mut ws, &src, CompletionTriggerKind::INVOKED)?;
+            let has = |key: &str| items.iter().any(|item| item.label.starts_with(key));
+            assert!(has(expected) && !has(excluded), "{src}");
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_member_completion_in_table_arguments() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let source = r#"
+            ---@enum (flags) Mode
+            local Bits = {None=0, Read=1, Write=4}
+            local t = {}
+            ---@param opts {mask: Mode}
+            function t:set(opts) end
+            t.set(t, {mask = Bits.R<??>})
+        "#;
+        let items =
+            get_completion_items(&mut ws, source, CompletionTriggerKind::TRIGGER_CHARACTER)?;
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["Read"]);
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_dot_completion_only_inserts_identifiers() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let items = get_completion_items(
+            &mut ws,
+            r#"
+            ---@enum (flags) Mode
+            local Bits = { ["read-only"] = 1, ["end"] = 2, [8] = 4, Read = 1 }
+            return Bits.<??>
+            "#,
+            CompletionTriggerKind::TRIGGER_CHARACTER,
+        )?;
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["Read"]);
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_completion_uses_bracket_syntax_for_non_identifiers() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let items = get_completion_items(
+            &mut ws,
+            r#"
+            ---@enum (flags) Mode
+            local Bits = { [ "read-only" ] = 1, ["end"] = 2, ['a"b'] = 4, [ 7 ] = 8, ['\0271'] = 16, ["é"] = 32, ["\xff"] = 64, [-1] = 128, [("\xfe")] = 256 }
+            ---@param mode Mode
+            local function use(mode) end
+            use(<??>)
+            "#,
+            CompletionTriggerKind::TRIGGER_CHARACTER,
+        )?;
+        let mut labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        labels.sort_unstable();
+        assert_eq!(
+            labels,
+            [
+                r#"Bits["\0271"]"#,
+                r#"Bits["\xff"]"#,
+                r#"Bits["a\"b"]"#,
+                r#"Bits["end"]"#,
+                r#"Bits["read-only"]"#,
+                r#"Bits["é"]"#,
+                r#"Bits[("\xfe")]"#,
+                "Bits[-1]",
+                "Bits[7]"
+            ]
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_insert_the_value_for_computed_keys() -> Result<()> {
+        for key in ["key", "1.5"] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            let source = format!(
+                r#"
+                local key = 'Write'
+                ---@enum (flags) Mode
+                local Bits = {{ [{key}] = 4 }}
+                ---@param mode Mode
+                local function use(mode) end
+                use(<??>)
+            "#
+            );
+            let items = get_completion_items(&mut ws, &source, CompletionTriggerKind::INVOKED)?;
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].insert_text.as_deref(), Some("4"), "{key}");
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn incomplete_flag_metadata_never_inserts_a_local_table() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "defs.lua",
+            "---@meta\n---@enum (flags) Mode\nlocal Bits = { Read=1, Write=unknown() }",
+        );
+        let items = get_completion_items(
+            &mut ws,
+            "---@param m Mode\nlocal function use(m) end\nuse(<??>)",
+            CompletionTriggerKind::INVOKED,
+        )?;
+        assert!(!items.iter().any(|item| item.label.starts_with("Bits.")));
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_use_the_table_target_in_parallel_declarations() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let items = get_completion_items(
+            &mut ws,
+            r#"
+            ---@enum (flags) Mode
+            local a, Bits = 7, { Read = 1 }
+            ---@param m Mode
+            local function set(m) end
+            set(<??>)
+        "#,
+            CompletionTriggerKind::TRIGGER_CHARACTER,
+        )?;
+        assert_eq!(items[0].label, "Bits.Read");
+        Ok(())
+    }
+
+    #[gtest]
+    fn flag_constants_offer_the_named_enum_after_assignment_and_in_comparisons() -> Result<()> {
+        for tail in [
+            "---@type Mode\nlocal x=1\nx=4\nx = <??>",
+            "local x=Bits.Read\nif x == <??> then end",
+            "local x=Bits.Read\nif x==<??> then end",
+            "local x=Bits.Read\nif x~=<??> then end",
+            "local x=condition and Bits.Read or Bits.Write\nif x == <??>0 then end",
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            let items = get_completion_items(
+                &mut ws,
+                &format!("---@enum (flags) Mode\nlocal Bits = {{ Read=1, Write=4 }}\n{tail}"),
+                CompletionTriggerKind::TRIGGER_CHARACTER,
+            )?;
+            for label in ["Bits.Read", "Bits.Write"] {
+                assert_eq!(
+                    items.iter().filter(|item| item.label == label).count(),
+                    1,
+                    "{tail}: {label}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_complete_without_spaces_and_through_aliases() -> Result<()> {
+        for operand in [
+            "Bits.Read|",
+            "Bits.Read |",
+            "Bits.Read| ",
+            "m | 1 | ",
+            "m|",
+            "read() | ",
+        ] {
+            for trigger in [
+                CompletionTriggerKind::TRIGGER_CHARACTER,
+                CompletionTriggerKind::INVOKED,
+            ] {
+                let mut ws = ProviderVirtualWorkspace::new();
+                let items = get_completion_items(
+                    &mut ws,
+                    &format!(
+                        r#"
+                    ---@enum (flags) Mode
+                    local Bits = {{ Read = 1, Write = 4 }}
+                    ---@alias Also Mode
+                    ---@return Mode, boolean
+                    local function read() return 1, true end
+                    ---@param m Also
+                    local function run(m)
+                        local result = {operand}<??>
+                    end
+                "#
+                    ),
+                    trigger,
+                )?;
+                for name in ["Bits.Read", "Bits.Write"] {
+                    assert!(
+                        items.iter().any(|item| item.label == name),
+                        "{operand}: {name}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn flags_offer_members_after_bitwise_or() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(
+            ws.check_completion_with_kind(
+                r#"
+                ---@enum (flags) Segment
+                local Seg = { A = 1, C = 4 }
+                ---@type Segment
+                local mask = Seg.A
+                mask = 4
+                local result = mask |<??> 8
+            "#,
+                ["Seg.A", "Seg.C"]
+                    .into_iter()
+                    .map(|label| VirtualCompletionItem {
+                        label: label.to_string(),
+                        kind: CompletionItemKind::ENUM_MEMBER,
+                        ..Default::default()
+                    })
+                    .collect(),
+                CompletionTriggerKind::TRIGGER_CHARACTER,
+            )
+        );
         Ok(())
     }
 
@@ -3168,6 +3679,195 @@ items.<??>
                 ..Default::default()
             }],
         ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_intra_doc_link_completion() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "widget.lua",
+            "---@class Widget
+---@field name string",
+        );
+        check!(ws.check_completion(
+            r#"
+                --- See [`Wid<??>`].
+            "#,
+            vec![
+                VirtualCompletionItem {
+                    label: "Widget".to_string(),
+                    kind: CompletionItemKind::CLASS,
+                    ..Default::default()
+                },
+                VirtualCompletionItem {
+                    label: "virtual_0".to_string(),
+                    kind: CompletionItemKind::FILE,
+                    ..Default::default()
+                },
+                VirtualCompletionItem {
+                    label: "widget".to_string(),
+                    kind: CompletionItemKind::FILE,
+                    ..Default::default()
+                },
+            ],
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_intra_doc_link_member_completion() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "types.lua",
+            "---@class Widget
+---@field name string",
+        );
+        ws.def_file(
+            "fio.lua",
+            r#"
+local fio = {}
+function fio.open() end
+return fio
+"#,
+        );
+        ws.def_file(
+            "globals.lua",
+            r#"
+g_config = {}
+function g_config.get() end
+"#,
+        );
+
+        for (block, expected) in [
+            (
+                r#"
+                    --- See [`Widget.n<??>`].
+                "#,
+                vec![VirtualCompletionItem {
+                    label: "name".to_string(),
+                    kind: CompletionItemKind::VARIABLE,
+                    ..Default::default()
+                }],
+            ),
+            (
+                r#"
+                    --- See [`fio.<??>`].
+                "#,
+                vec![VirtualCompletionItem {
+                    label: "open".to_string(),
+                    kind: CompletionItemKind::FUNCTION,
+                    label_detail: Some("()".to_string()),
+                }],
+            ),
+            (
+                r#"
+                    --- See [`g_config.<??>`].
+                "#,
+                vec![VirtualCompletionItem {
+                    label: "get".to_string(),
+                    kind: CompletionItemKind::FUNCTION,
+                    label_detail: Some("()".to_string()),
+                }],
+            ),
+        ] {
+            check!(ws.check_completion(block, expected), "block: {block}");
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn cross_file_enum_definition_members_complete() -> Result<()> {
+        for (helper, definition) in [
+            ("", "---@enum Choice\nchoice = { first = 13 }\n"),
+            (
+                "---@generic T\n---@param entries T\n---@return T\nfunction makeEnum(entries) end\n",
+                "---@enum Choice\nchoice = makeEnum { first = 13 }\n",
+            ),
+            (
+                "function makeEnum(entries) end\n",
+                "---@enum Choice\nchoice = makeEnum { first = 13 }\n",
+            ),
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            if !helper.is_empty() {
+                ws.def_file("helper.lua", helper);
+            }
+            ws.def_file("defs.lua", definition);
+            let items =
+                get_completion_items(&mut ws, "choice.<??>", CompletionTriggerKind::INVOKED)?;
+            let item = items
+                .iter()
+                .find(|item| item.label == "first")
+                .unwrap_or_else(|| panic!("{definition}: {items:?}"));
+            assert_eq!(item.kind, Some(CompletionItemKind::CONSTANT));
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn member_assigned_enum_and_class_definition_members_complete() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        for (source, expected) in [
+            (
+                r#"local registry = {}
+---@enum Choice
+registry.Choice = {
+    first = 13,
+}
+registry.Choice.<??>
+"#,
+                "first",
+            ),
+            (
+                r#"local registry = {}
+---@class Entry
+registry.Entry = {
+    name = "entry",
+}
+registry.Entry.<??>
+"#,
+                "name",
+            ),
+        ] {
+            let items = get_completion_items(&mut ws, source, CompletionTriggerKind::INVOKED)?;
+            assert!(
+                items.iter().any(|item| item.label == expected),
+                "{source}: {items:?}"
+            );
+        }
+        for (definition, source, expected) in [
+            (
+                r#"local registry = {}
+---@enum Choice
+registry.Choice = {
+    first = 13,
+}
+return registry
+"#,
+                "local registry = require('defs')\nregistry.Choice.<??>\n",
+                "first",
+            ),
+            (
+                r#"local registry = {}
+---@class Entry
+registry.Entry = {
+    name = "entry",
+}
+return registry
+"#,
+                "local registry = require('defs')\nregistry.Entry.<??>\n",
+                "name",
+            ),
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            ws.def_file("defs.lua", definition);
+            let items = get_completion_items(&mut ws, source, CompletionTriggerKind::INVOKED)?;
+            assert!(
+                items.iter().any(|item| item.label == expected),
+                "{source}: {items:?}"
+            );
+        }
         Ok(())
     }
 }

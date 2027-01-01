@@ -69,6 +69,7 @@ pub enum LuaAst {
     LuaDocTagType(LuaDocTagType),
     LuaDocTagParam(LuaDocTagParam),
     LuaDocTagReturn(LuaDocTagReturn),
+    LuaDocTagRaises(LuaDocTagRaises),
     LuaDocTagReturnOverload(LuaDocTagReturnOverload),
     LuaDocTagOverload(LuaDocTagOverload),
     LuaDocTagField(LuaDocTagField),
@@ -103,6 +104,7 @@ pub enum LuaAst {
     LuaDocFuncType(LuaDocFuncType),
     LuaDocObjectType(LuaDocObjectType),
     LuaDocBinaryType(LuaDocBinaryType),
+    LuaDocUnionType(LuaDocUnionType),
     LuaDocUnaryType(LuaDocUnaryType),
     LuaDocConditionalType(LuaDocConditionalType),
     LuaDocTupleType(LuaDocTupleType),
@@ -162,6 +164,7 @@ impl LuaAstNode for LuaAst {
             LuaAst::LuaDocTagType(node) => node.syntax(),
             LuaAst::LuaDocTagParam(node) => node.syntax(),
             LuaAst::LuaDocTagReturn(node) => node.syntax(),
+            LuaAst::LuaDocTagRaises(node) => node.syntax(),
             LuaAst::LuaDocTagReturnOverload(node) => node.syntax(),
             LuaAst::LuaDocTagOverload(node) => node.syntax(),
             LuaAst::LuaDocTagField(node) => node.syntax(),
@@ -193,6 +196,7 @@ impl LuaAstNode for LuaAst {
             LuaAst::LuaDocFuncType(node) => node.syntax(),
             LuaAst::LuaDocObjectType(node) => node.syntax(),
             LuaAst::LuaDocBinaryType(node) => node.syntax(),
+            LuaAst::LuaDocUnionType(node) => node.syntax(),
             LuaAst::LuaDocUnaryType(node) => node.syntax(),
             LuaAst::LuaDocConditionalType(node) => node.syntax(),
             LuaAst::LuaDocTupleType(node) => node.syntax(),
@@ -265,6 +269,7 @@ impl LuaAstNode for LuaAst {
                 | LuaSyntaxKind::DocTagType
                 | LuaSyntaxKind::DocTagParam
                 | LuaSyntaxKind::DocTagReturn
+                | LuaSyntaxKind::DocTagRaises
                 | LuaSyntaxKind::DocTagReturnOverload
                 | LuaSyntaxKind::DocTagOverload
                 | LuaSyntaxKind::DocTagField
@@ -293,6 +298,7 @@ impl LuaAstNode for LuaAst {
                 | LuaSyntaxKind::TypeArray
                 | LuaSyntaxKind::TypeFun
                 | LuaSyntaxKind::TypeObject
+                | LuaSyntaxKind::TypeUnion
                 | LuaSyntaxKind::TypeBinary
                 | LuaSyntaxKind::TypeUnary
                 | LuaSyntaxKind::TypeConditional
@@ -386,6 +392,9 @@ impl LuaAstNode for LuaAst {
             LuaSyntaxKind::DocTagReturn => {
                 LuaDocTagReturn::cast(syntax).map(LuaAst::LuaDocTagReturn)
             }
+            LuaSyntaxKind::DocTagRaises => {
+                LuaDocTagRaises::cast(syntax).map(LuaAst::LuaDocTagRaises)
+            }
             LuaSyntaxKind::DocTagReturnOverload => {
                 LuaDocTagReturnOverload::cast(syntax).map(LuaAst::LuaDocTagReturnOverload)
             }
@@ -449,6 +458,7 @@ impl LuaAstNode for LuaAst {
             LuaSyntaxKind::TypeObject => {
                 LuaDocObjectType::cast(syntax).map(LuaAst::LuaDocObjectType)
             }
+            LuaSyntaxKind::TypeUnion => LuaDocUnionType::cast(syntax).map(LuaAst::LuaDocUnionType),
             LuaSyntaxKind::TypeBinary => {
                 LuaDocBinaryType::cast(syntax).map(LuaAst::LuaDocBinaryType)
             }

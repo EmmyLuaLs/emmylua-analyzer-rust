@@ -415,4 +415,109 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[gtest]
+    fn test_end_hints_for_long_functions_and_ifs() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let mut emmyrc = ws.get_emmyrc();
+        emmyrc.hint.end_hint = true;
+        emmyrc.hint.end_hint_min_lines = 2;
+        emmyrc.hint.param_hint = false;
+        emmyrc.hint.local_hint = false;
+        emmyrc.hint.index_hint = false;
+        emmyrc.hint.override_hint = false;
+        emmyrc.hint.meta_call_hint = false;
+        ws.update_emmyrc(emmyrc);
+        check!(ws.check_inlay_hint(
+            r#"local function demo(a)
+    if a then
+        print(a)
+    end
+end"#,
+            vec![
+                VirtualInlayHint {
+                    label: "-- local function demo".to_string(),
+                    line: 4,
+                    pos: 3,
+                    ref_file: None,
+                },
+                VirtualInlayHint {
+                    label: "-- if a".to_string(),
+                    line: 3,
+                    pos: 7,
+                    ref_file: None,
+                },
+            ]
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_end_hints_respect_min_lines_and_line_end() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let mut emmyrc = ws.get_emmyrc();
+        emmyrc.hint.end_hint = true;
+        emmyrc.hint.end_hint_min_lines = 6;
+        emmyrc.hint.param_hint = false;
+        emmyrc.hint.local_hint = false;
+        emmyrc.hint.index_hint = false;
+        emmyrc.hint.override_hint = false;
+        emmyrc.hint.meta_call_hint = false;
+        ws.update_emmyrc(emmyrc);
+        check!(ws.check_inlay_hint(
+            r#"local function short(a)
+    if a then
+        print(a)
+    end
+end"#,
+            vec![]
+        ));
+
+        let mut ws = ProviderVirtualWorkspace::new();
+        let mut emmyrc = ws.get_emmyrc();
+        emmyrc.hint.end_hint = true;
+        emmyrc.hint.end_hint_min_lines = 2;
+        emmyrc.hint.param_hint = false;
+        emmyrc.hint.local_hint = false;
+        emmyrc.hint.index_hint = false;
+        emmyrc.hint.override_hint = false;
+        emmyrc.hint.meta_call_hint = false;
+        ws.update_emmyrc(emmyrc);
+        check!(ws.check_inlay_hint(
+            r#"local f = (function()
+    local x = 1
+    return x
+end)()"#,
+            vec![]
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_param_hint_off_still_shows_enum_hint() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let mut emmyrc = ws.get_emmyrc();
+        emmyrc.hint.param_hint = false;
+        emmyrc.hint.enum_param_hint = true;
+        emmyrc.hint.local_hint = false;
+        emmyrc.hint.end_hint = false;
+        ws.update_emmyrc(emmyrc);
+        ws.def(
+            r#"---@enum Status
+Status = { Done = 1 }
+---@param a Status
+function test(a)
+end"#,
+        );
+        check!(ws.check_inlay_hint(
+            "test(1)",
+            vec![VirtualInlayHint {
+                label: "Status.Done".to_string(),
+                line: 0,
+                pos: 6,
+                ref_file: None,
+            }]
+        ));
+        Ok(())
+    }
 }

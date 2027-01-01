@@ -46,7 +46,7 @@ fn complete_provider(builder: &mut CompletionBuilder) -> Option<ProviderDecision
     Some(ProviderDecision::Continue)
 }
 
-fn dedup_new_items(builder: &mut CompletionBuilder, before: usize) {
+pub(super) fn dedup_new_items(builder: &mut CompletionBuilder, before: usize) {
     let items = builder.get_completion_items_mut();
     let mut seen = Vec::new();
     let mut keep = Vec::new();
@@ -55,7 +55,10 @@ fn dedup_new_items(builder: &mut CompletionBuilder, before: usize) {
             keep.push(true);
             continue;
         }
-        let key = (item.label.clone(), item.kind);
+        // Two flag enums can offer the same member name with different values.
+        let mask =
+            (item.kind == Some(CompletionItemKind::ENUM_MEMBER)).then(|| item.insert_text.clone());
+        let key = (item.label.clone(), item.kind, mask);
         if seen.contains(&key) {
             keep.push(false);
         } else {
@@ -242,6 +245,16 @@ fn infer_call_arg_list(
             }
         }
     }
+    if types.len() > 1
+        && types
+            .iter()
+            .any(|ty| builder.semantic_model.display_flag_enum(ty).is_some())
+        && let Some(expected) = builder
+            .semantic_model
+            .expected_argument_type(&call_expr, param_idx)
+    {
+        return Some(vec![expected]);
+    }
     (!types.is_empty()).then_some(types)
 }
 
@@ -278,16 +291,11 @@ fn substitute_tpl_constraints(
                 constraint,
             )))
         }
-        LuaType::Union(union) => {
-            let components = union
-                .into_vec()
+        LuaType::Union(union) => LuaType::union(
+            union
                 .iter()
-                .map(|component| substitute_tpl_constraints(component.clone(), generics))
-                .collect();
-            LuaType::Union(Rc::new(emmylua_code_analysis::LuaUnionType::from_vec(
-                components,
-            )))
-        }
+                .map(|component| substitute_tpl_constraints(component.clone(), generics)),
+        ),
         other => other,
     }
 }
@@ -379,16 +387,11 @@ fn substitute_tpl_in_type(ty: &LuaType, bindings: &[(String, LuaType)]) -> LuaTy
             .find(|(name, _)| name == str_tpl.get_name())
             .map(|(_, bound)| bound.clone())
             .unwrap_or_else(|| ty.clone()),
-        LuaType::Union(union) => {
-            let components = union
-                .into_vec()
+        LuaType::Union(union) => LuaType::union(
+            union
                 .iter()
-                .map(|component| substitute_tpl_in_type(component, bindings))
-                .collect();
-            LuaType::Union(Rc::new(emmylua_code_analysis::LuaUnionType::from_vec(
-                components,
-            )))
-        }
+                .map(|component| substitute_tpl_in_type(component, bindings)),
+        ),
         LuaType::Array(array) => {
             let base = substitute_tpl_in_type(array.get_base(), bindings);
             LuaType::Array(Rc::new(
@@ -585,7 +588,7 @@ fn dispatch_type_visited(
                 ProviderDecision::Continue
             }
         }
-        LuaType::Ref(type_id) | LuaType::Def(type_id) => {
+        LuaType::Ref(type_id) | LuaType::Def(type_id) | LuaType::FlagConst(type_id, _) => {
             if let Some(def) = builder.semantic_model.type_def_of(type_id) {
                 if def.kind == emmylua_code_analysis::TypeDefKind::Alias
                     && let Some(target) = builder.semantic_model.alias_target(&def)
@@ -602,7 +605,11 @@ fn dispatch_type_visited(
             add_named_type_completion(builder, type_id)
         }
         LuaType::Union(union) => {
-            for component in union.into_vec().iter() {
+            if let Some(flags) = builder.semantic_model.display_flag_enum(typ) {
+                add_named_type_completion(builder, &flags.id);
+                return ProviderDecision::Continue;
+            }
+            for component in union.iter() {
                 match component {
                     LuaType::DocStringConst(s) | LuaType::StringConst(s) => {
                         add_string_completion(builder, s.as_str());
@@ -662,6 +669,49 @@ fn add_named_type_completion(
         return ProviderDecision::Continue;
     }
 
+    let in_string = matches!(
+        builder.trigger_token.kind().into(),
+        LuaTokenKind::TkString | LuaTokenKind::TkLongString
+    );
+    if def.flags.enum_flags {
+        if in_string {
+            return ProviderDecision::Continue;
+        }
+        let Some(flags) = builder
+            .semantic_model
+            .flag_enum(&LuaType::Ref(type_id.clone()))
+        else {
+            // Ordinary enum completion cannot prove the runtime table is visible.
+            return ProviderDecision::Continue;
+        };
+        let table = flags.runtime_name_at(&builder.semantic_model, builder.position_offset);
+        for member in &flags.members {
+            let (label, insert_text) = match table {
+                Some(table) => (member.access(&builder.semantic_model, table), None),
+                None => {
+                    // The positive magnitude of i64::MIN parses as a Lua float.
+                    let literal = if member.value == i64::MIN {
+                        format!("{:#x}", member.value)
+                    } else {
+                        member.value.to_string()
+                    };
+                    (member.key.to_path(), Some(literal))
+                }
+            };
+            builder.add_completion_item(CompletionItem {
+                label,
+                kind: Some(CompletionItemKind::ENUM_MEMBER),
+                label_details: Some(lsp_types::CompletionItemLabelDetails {
+                    detail: insert_text.as_ref().map(|literal| format!(" = {literal}")),
+                    description: Some(flags.name.clone()),
+                }),
+                insert_text,
+                ..Default::default()
+            });
+        }
+        return ProviderDecision::Stop;
+    }
+
     let Some(facts) = builder.semantic_model.file_facts_of(def.file_id) else {
         return ProviderDecision::Continue;
     };
@@ -681,10 +731,6 @@ fn add_named_type_completion(
         .collect();
     members.sort();
 
-    let in_string = matches!(
-        builder.trigger_token.kind().into(),
-        LuaTokenKind::TkString | LuaTokenKind::TkLongString
-    );
     let key_enum = enum_is_key_def(builder, &def);
     for name in members {
         let label = if in_string || key_enum {
