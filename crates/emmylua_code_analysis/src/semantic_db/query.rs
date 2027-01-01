@@ -149,7 +149,13 @@ pub(crate) fn resolve_type_def_locations(
     if !defs.is_empty() {
         return defs;
     }
-    find_global_types(db, &bare_name)
+    let defs = find_global_types(db, &bare_name);
+    // The unqualified spelling is a convenience for user annotations. Do not
+    // add a competing global alias when a project already defines this name.
+    if defs.is_empty() && bare_name == "FormatString" {
+        return find_global_types(db, "std.FormatString");
+    }
+    defs
 }
 
 /// Resolve a named type in the current file scope (mirrors the old `find_type_decl` order):

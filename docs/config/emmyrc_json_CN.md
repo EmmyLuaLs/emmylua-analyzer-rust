@@ -335,6 +335,7 @@ EmmyLua Analyzer Rust 推荐把配置写在项目根目录的 `.emmyrc.json` 中
 - `unresolved-require`
 - `require-module-not-visible`
 - `enum-value-mismatch`
+- `invalid-format-string`
 - `read-only`
 - `global-in-non-module`
 - `attribute-param-type-mismatch`

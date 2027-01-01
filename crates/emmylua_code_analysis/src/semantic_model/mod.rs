@@ -14,6 +14,7 @@ pub mod type_eval;
 mod access;
 mod builtin;
 mod doc_types;
+mod format_binding;
 mod prelude;
 mod signature;
 mod types;

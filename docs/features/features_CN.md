@@ -68,6 +68,30 @@ EmmyLua 提供了业界领先的智能代码补全功能，不仅支持基础的
 </tr>
 </table>
 
+### Lua 格式字符串
+
+在传给 `string.format` 的字符串字面量里输入 `%`，即可查看当前 Lua 版本支持的转换符、说明和示例。在支持代码片段的客户端中，选择 `%.2f` 后可以直接修改小数位数。也可以继续输入宽度或精度（例如 `%08.3`）来筛选建议。用 `%%` 表示百分号。
+
+拼接格式字符串时，例如 `string.format(prefix .. "Load %.2f" .. suffix, value)`，也可以在字面量中使用补全。由于其他片段可能包含转换符，影响转换符与实参的对应关系，只有整个格式字符串是单个字面量时才会提供悬停预览和格式诊断。
+
+`invalid-format-string` 诊断会根据配置的 Lua 版本检查 `string.format` 的格式字符串字面量，报告无效转换符、缺少实参和类型不匹配（例如将 `"again"` 传给 `%d`）。部分 Lua 构建仅支持不带修饰符的 `%a` 和 `%A`。
+
+使用内置类型别名 `FormatString` 标注参数，可以为自己的函数启用相同的检查。该参数之后的实参依次对应各个转换符。如果项目已定义同名的 `FormatString`，请使用 `std.FormatString` 启用格式字符串支持。项目中原有类型的含义不变。
+
+```lua
+---@param level string
+---@param fmt FormatString
+---@param ... any
+local function log(level, fmt, ...)
+    print(level, string.format(fmt, ...))
+end
+
+log("info", "%s at %.2f%%", "Download", 81.375)
+log("warn", "Retry %d", "again") -- invalid-format-string
+```
+
+将鼠标悬停在第一个格式字符串上即可预览 `Download at 81.38%`。预览只使用已知值，不会执行 Lua 代码。运行时才能确定的值（例如 `progress`）会显示为 `⟨progress · %.2f⟩`。
+
 ### 🛣️ 路径补全系统
 
 | 功能 | 描述 | 示例 |

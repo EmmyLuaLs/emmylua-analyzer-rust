@@ -120,9 +120,9 @@ function string.find(s, pattern, init, plain) end
 ---
 --- Returns a formatted version of its variable number of arguments following
 --- the description given in its first argument (which must be a string). The
---- format string follows the same rules as the ISO C function `sprintf`. The
---- only differences are that the options/modifiers `*`, `h`, `L`, `l`, `n`, and
---- `p` are not supported and that there is an extra option, `q`.
+--- format string follows ISO C `sprintf` rules. Lua omits `*`, `h`, `L`, `l`
+--- and `n`, and adds the `q` option. LuaJIT and Lua 5.4 or later support
+--- `%p` for formatting a value as a pointer.
 ---
 --- The `q` option formats booleans, nil, numbers, and strings in a way that the
 --- result is a valid constant in Lua source code. Booleans and nil are written
@@ -150,7 +150,7 @@ function string.find(s, pattern, init, plain) end
 --- converted to one following the same rules of `tostring`. If the option
 --- has any modifier (flags, width, length), the string argument should not
 --- contain embedded zeros.
---- @param fmt string
+--- @param fmt std.FormatString
 --- @param ... any
 --- @return string
 --- @nodiscard
@@ -392,3 +392,8 @@ function string.unpack(fmt, s, pos) end
 --- @param s string
 --- @return string
 function string.upper(s) end
+
+---
+--- A format string using the conventions of `string.format`. The analyzer
+--- checks its conversion specifiers against the following arguments.
+--- @alias std.FormatString string

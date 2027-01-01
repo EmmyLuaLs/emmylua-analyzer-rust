@@ -193,7 +193,7 @@ function buf:put(data, ...) end
 
 --- 将格式化后的参数追加到缓冲区。格式字符串支持与 `string.format()` 相同的选
 --- 项。
---- @param format string
+--- @param format std.FormatString
 --- @param ...    any
 --- @return string.buffer
 function buf:putf(format, ...) end

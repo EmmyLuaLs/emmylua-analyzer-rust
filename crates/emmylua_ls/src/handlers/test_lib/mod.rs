@@ -235,6 +235,7 @@ impl ProviderVirtualWorkspace {
             file_id,
             position,
             trigger_kind,
+            false,
             CancellationToken::new(),
         )
         .ok_or("failed to get completion")
@@ -277,6 +278,7 @@ impl ProviderVirtualWorkspace {
             file_id,
             position,
             CompletionTriggerKind::INVOKED,
+            false,
             CancellationToken::new(),
         )
         .ok_or("failed to get completion")

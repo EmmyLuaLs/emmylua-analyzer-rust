@@ -1,5 +1,6 @@
 mod build_hover;
 pub(crate) mod desc;
+mod format_string;
 mod keyword_hover;
 pub(crate) mod render;
 
@@ -93,7 +94,8 @@ pub fn hover(analysis: &EmmyLuaAnalysis, file_id: FileId, position: Position) ->
             Some(Hover {
                 contents: HoverContents::Markup(MarkupContent {
                     kind: lsp_types::MarkupKind::Markdown,
-                    value: literal.text().to_string(),
+                    value: format_string::preview(&model, &literal)
+                        .unwrap_or_else(|| literal.text().to_string()),
                 }),
                 range: document.to_lsp_range(literal.text_range()),
             })

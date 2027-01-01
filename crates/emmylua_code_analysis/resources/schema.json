@@ -410,6 +410,11 @@
           "const": "enum-value-mismatch"
         },
         {
+          "description": "Invalid format specifier, missing argument, or incompatible argument type",
+          "type": "string",
+          "const": "invalid-format-string"
+        },
+        {
           "description": "preferred-local-alias",
           "type": "string",
           "const": "preferred-local-alias"

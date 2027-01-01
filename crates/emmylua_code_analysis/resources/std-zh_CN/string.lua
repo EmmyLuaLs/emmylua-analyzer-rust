@@ -90,8 +90,8 @@ function string.dump(func, strip) end
 function string.find(s, pattern, init, plain) end
 
 --- 按第一个参数（必须是字符串）中的描述，对后续可变数量的参数进行格式化，并返回格式化后的字符串。
---- 格式字符串遵循 ISO C 的 `sprintf` 的规则，区别在于：不支持选项/修饰符 `*`、`h`、`L`、`l`、`n`、`p`，
---- 且额外支持一个 `q` 选项。
+--- 格式字符串遵循 ISO C 的 `sprintf` 规则。Lua 不支持 `*`、`h`、`L`、`l` 和 `n`，并额外提供 `q` 选项。
+--- Lua 5.4 及更高版本和 LuaJIT 支持使用 `%p` 将值格式化为指针。
 ---
 --- `q` 选项会以“可被 Lua 源码当作常量读回”的形式格式化布尔值、nil、数字和字符串：
 --- 布尔值与 nil 会直接写作 `true`、`false`、`nil`；浮点数会用十六进制表示以保留全部精度；
@@ -112,7 +112,7 @@ function string.find(s, pattern, init, plain) end
 ---
 --- 选项 `s` 需要一个字符串；若参数不是字符串，则按与 `tostring` 相同的规则转换为字符串。
 --- 如果 `s` 选项带有任何修饰符（标志、宽度、长度），则字符串参数不应包含嵌入的零字节。
---- @param fmt string
+--- @param fmt std.FormatString
 --- @param ... any
 --- @return string
 --- @nodiscard
@@ -297,3 +297,7 @@ function string.unpack(fmt, s, pos) end
 --- @param s string
 --- @return string
 function string.upper(s) end
+
+--- 遵循 `string.format` 规则的格式字符串。分析器会检查其中的转换说明符
+--- 是否与后续实参匹配。
+--- @alias std.FormatString string

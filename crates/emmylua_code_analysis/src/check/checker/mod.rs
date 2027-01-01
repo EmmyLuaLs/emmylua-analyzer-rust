@@ -20,6 +20,7 @@ pub mod duplicate_index;
 pub mod duplicate_require;
 pub mod duplicate_type;
 pub mod enum_value_mismatch;
+pub mod format_string;
 pub mod generic_constraint_mismatch;
 pub mod global_non_module;
 pub mod incomplete_signature_doc;
@@ -319,6 +320,7 @@ pub fn check_file(semantic_model: &SemanticModel<'_>, config: Arc<CheckConfig>) 
     run_checked::<cast_type_mismatch::CastTypeMismatchChecker>(&mut context, semantic_model);
     run_checked::<call_non_callable::CallNonCallableChecker>(&mut context, semantic_model);
     run_checked::<enum_value_mismatch::EnumValueMismatchChecker>(&mut context, semantic_model);
+    run_checked::<format_string::FormatStringChecker>(&mut context, semantic_model);
     run_checked::<attribute_check::AttributeCheckChecker>(&mut context, semantic_model);
     run_checked::<need_check_nil::NeedCheckNilChecker>(&mut context, semantic_model);
     run_checked::<unresolved_require::UnresolvedRequireChecker>(&mut context, semantic_model);

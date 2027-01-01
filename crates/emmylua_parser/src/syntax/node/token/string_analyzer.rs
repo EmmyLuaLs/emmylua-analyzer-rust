@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{
     LuaKind, LuaSyntaxToken,
     kind::LuaTokenKind,
@@ -6,15 +8,60 @@ use crate::{
 
 pub fn string_token_value(token: &LuaSyntaxToken) -> Result<String, LuaParseError> {
     match token.kind() {
-        LuaKind::Token(LuaTokenKind::TkString) => normal_string_value(token),
-        LuaKind::Token(LuaTokenKind::TkLongString) => long_string_value(token),
+        LuaKind::Token(LuaTokenKind::TkString) => normal_string(
+            token,
+            token.text(),
+            String::with_capacity(token.text().len()),
+        ),
+        LuaKind::Token(LuaTokenKind::TkLongString) => long_string_value(token, token.text()),
         _ => unreachable!(),
     }
 }
 
-fn long_string_value(token: &LuaSyntaxToken) -> Result<String, LuaParseError> {
+/// Lua string bytes for consumers that need exact byte lengths. Semantic
+/// keys keep the existing one-character-per-numeric-escape representation.
+pub fn string_token_bytes(token: &LuaSyntaxToken) -> Result<Vec<u8>, LuaParseError> {
+    let text = normalize_newlines(token.text());
+    match token.kind() {
+        LuaKind::Token(LuaTokenKind::TkString) => {
+            normal_string(token, &text, Vec::with_capacity(text.len()))
+        }
+        LuaKind::Token(LuaTokenKind::TkLongString) => {
+            long_string_value(token, &text).map(String::into_bytes)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Decode a quoted string up to a byte offset in the token, while typing.
+pub fn string_token_prefix_bytes(token: &LuaSyntaxToken, end: usize) -> Option<Vec<u8>> {
+    if token.kind() != LuaKind::Token(LuaTokenKind::TkString) {
+        return None;
+    }
+    let text = normalize_newlines(token.text().get(..end)?);
+    normal_string(token, &text, Vec::with_capacity(text.len())).ok()
+}
+
+// Normalize physical newlines before decoding, leaving explicit \r escapes intact.
+fn normalize_newlines(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '\r' | '\n') {
+            chars.next_if(|&next| matches!(next, '\r' | '\n') && next != c);
+            result.push('\n');
+        } else {
+            result.push(c);
+        }
+    }
+    Cow::Owned(result)
+}
+
+fn long_string_value(token: &LuaSyntaxToken, text: &str) -> Result<String, LuaParseError> {
     let range = token.text_range();
-    let text = token.text();
     if text.len() < 4 {
         return Err(LuaParseError::new(
             LuaParseErrorKind::SyntaxError,
@@ -95,13 +142,40 @@ fn long_string_value(token: &LuaSyntaxToken) -> Result<String, LuaParseError> {
     Ok(content.to_string())
 }
 
-fn normal_string_value(token: &LuaSyntaxToken) -> Result<String, LuaParseError> {
-    let text = token.text();
-    if text.len() < 2 {
-        return Ok(String::new());
+trait StringOutput {
+    fn push(&mut self, c: char);
+    fn push_byte(&mut self, byte: u8);
+}
+
+impl StringOutput for String {
+    fn push(&mut self, c: char) {
+        self.push(c);
     }
 
-    let mut result = String::with_capacity(text.len() - 2);
+    fn push_byte(&mut self, byte: u8) {
+        self.push(char::from(byte));
+    }
+}
+
+impl StringOutput for Vec<u8> {
+    fn push(&mut self, c: char) {
+        self.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        self.push(byte);
+    }
+}
+
+fn normal_string<T: StringOutput>(
+    token: &LuaSyntaxToken,
+    text: &str,
+    mut result: T,
+) -> Result<T, LuaParseError> {
+    if text.len() < 2 {
+        return Ok(result);
+    }
+
     let mut chars = text.chars().peekable();
     let delimiter = chars.next().unwrap();
 
@@ -122,7 +196,7 @@ fn normal_string_value(token: &LuaSyntaxToken) -> Result<String, LuaParseError> 
                             let hex = chars.by_ref().take(2).collect::<String>();
                             if hex.len() == 2 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
                                 if let Ok(value) = u8::from_str_radix(&hex, 16) {
-                                    result.push(value as char);
+                                    result.push_byte(value);
                                 }
                             } else {
                                 return Err(LuaParseError::new(
@@ -168,7 +242,7 @@ fn normal_string_value(token: &LuaSyntaxToken) -> Result<String, LuaParseError> 
                                 }
                             }
                             if let Ok(value) = dec.parse::<u8>() {
-                                result.push(value as char);
+                                result.push_byte(value);
                             }
                         }
                         '\\' | '\'' | '\"' => result.push(next_char),

@@ -1,9 +1,10 @@
 #[cfg(test)]
 mod tests {
-    use emmylua_code_analysis::{DocSyntax, Emmyrc, EmmyrcFilenameConvention};
+    use emmylua_code_analysis::{DocSyntax, Emmyrc, EmmyrcFilenameConvention, EmmyrcLuaVersion};
     use googletest::prelude::*;
     use lsp_types::{
         CompletionItem, CompletionItemKind, CompletionResponse, CompletionTriggerKind,
+        InsertTextFormat, Position, Range, TextEdit,
     };
     use tokio_util::sync::CancellationToken;
 
@@ -12,27 +13,288 @@ mod tests {
         test_lib::{ProviderVirtualWorkspace, VirtualCompletionItem, check},
     };
 
+    fn get_completion_response(
+        ws: &mut ProviderVirtualWorkspace,
+        block_str: &str,
+        trigger_kind: CompletionTriggerKind,
+        snippet_support: bool,
+    ) -> Result<CompletionResponse> {
+        let (content, position) = ProviderVirtualWorkspace::handle_file_content(block_str)?;
+        let file_id = ws.def(&content);
+        completion(
+            &ws.analysis,
+            file_id,
+            position,
+            trigger_kind,
+            snippet_support,
+            CancellationToken::new(),
+        )
+        .ok_or("failed to get completion")
+        .or_fail()
+    }
+
     fn get_completion_items(
         ws: &mut ProviderVirtualWorkspace,
         block_str: &str,
         trigger_kind: CompletionTriggerKind,
     ) -> Result<Vec<CompletionItem>> {
-        let (content, position) = ProviderVirtualWorkspace::handle_file_content(block_str)?;
-        let file_id = ws.def(&content);
-        let result = completion(
-            &ws.analysis,
-            file_id,
-            position,
-            trigger_kind,
-            CancellationToken::new(),
-        )
-        .ok_or("failed to get completion")
-        .or_fail()?;
-
+        let result = get_completion_response(ws, block_str, trigger_kind, false)?;
         Ok(match result {
             CompletionResponse::Array(items) => items,
             CompletionResponse::List(list) => list.items,
         })
+    }
+
+    fn format_edit(
+        line: u32,
+        start: u32,
+        end: u32,
+        text: &str,
+    ) -> Option<lsp_types::CompletionTextEdit> {
+        Some(lsp_types::CompletionTextEdit::Edit(TextEdit {
+            range: Range::new(Position::new(line, start), Position::new(line, end)),
+            new_text: text.into(),
+        }))
+    }
+
+    #[gtest]
+    fn format_string_project_alias_keeps_literal_suggestions() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        let items = get_completion_items(
+            &mut ws,
+            r#"
+            ---@alias FormatString "plain" | "rich"
+            ---@param mode FormatString
+            local function show(mode) end
+            show("<??>")
+        "#,
+            CompletionTriggerKind::INVOKED,
+        )?;
+        let mut labels: Vec<_> = items.into_iter().map(|item| item.label).collect();
+        labels.sort();
+        assert_eq!(labels, ["plain", "rich"]);
+        Ok(())
+    }
+
+    #[gtest]
+    fn format_string_completion_on_assigned_member() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        let items = get_completion_items(
+            &mut ws,
+            r#"
+            local log = {}
+            ---@param fmt FormatString
+            log.write = function(fmt, ...) end
+            log.write("%<??>", 5)
+        "#,
+            CompletionTriggerKind::TRIGGER_CHARACTER,
+        )?;
+        assert!(items.iter().any(|item| item.label == "%d"));
+        Ok(())
+    }
+
+    #[gtest]
+    fn format_string_conversions_and_precision_snippet() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        let source = r#"string.format("load %<??> kg", 3.14159)"#;
+        let trigger = CompletionTriggerKind::TRIGGER_CHARACTER;
+        let items = get_completion_items(&mut ws, source, trigger)?;
+        for item in &items {
+            let detail = item.detail.as_deref().or_fail()?;
+            assert!(!detail.is_empty() && !detail.starts_with("completion.format."));
+        }
+        for conversion in "aAcdiouxXeEfgGqsp%".chars() {
+            let label = format!("%{conversion}");
+            let item = items.iter().find(|item| item.label == label).or_fail()?;
+            assert!(
+                matches!(&item.documentation, Some(lsp_types::Documentation::String(example)) if example.contains(&label))
+            );
+        }
+        let CompletionResponse::List(snippets) =
+            get_completion_response(&mut ws, source, trigger, true)?
+        else {
+            return fail!("expected format completions");
+        };
+        for (items, format, text) in [
+            (&items, None, "%.2f"),
+            (
+                &snippets.items,
+                Some(InsertTextFormat::SNIPPET),
+                "%.${1:2}f",
+            ),
+        ] {
+            let item = items.iter().find(|i| i.label == "%.2f").or_fail()?;
+            assert_eq!(item.insert_text_format, format);
+            assert_eq!(item.text_edit, format_edit(0, 20, 21, text));
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn format_string_custom_parameter_keeps_partial_specifier() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        let source = r#"---@param level string
+---@param fmt FormatString
+---@param ... any
+local function log(level, fmt, ...) end
+log("info", "π/\n%08.3<??> ms", 2.3)"#;
+        let items = get_completion_items(&mut ws, source, CompletionTriggerKind::INVOKED)?;
+        for (label, example) in [
+            ("%08.3f", r#"string.format("%08.3f", 12.3456) → "0012.346""#),
+            ("%08.3a", r#"string.format("%08.3a", 3.5)"#),
+        ] {
+            let item = items.iter().find(|item| item.label == label).or_fail()?;
+            assert_eq!(item.text_edit, format_edit(4, 17, 22, label));
+            assert_eq!(
+                item.documentation,
+                Some(lsp_types::Documentation::String(example.into()))
+            );
+        }
+        assert!(!items.iter().any(|item| item.label.ends_with(['q', '%'])));
+        Ok(())
+    }
+
+    #[gtest]
+    fn format_string_concat_replaces_only_the_active_specifier() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        let source = r#"---@param level string
+---@param fmt FormatString
+---@param ... any
+local function log(level, fmt, ...) end
+log("info", prefix .. ("π/\n%.3<??> ms") .. suffix, 2.3)"#;
+        let trigger = CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS;
+        let items = get_completion_items(&mut ws, source, trigger)?;
+        let item = items.iter().find(|item| item.label == "%.3f").or_fail()?;
+        assert_eq!(item.text_edit, format_edit(4, 28, 31, "%.3f"));
+        Ok(())
+    }
+
+    #[gtest]
+    fn format_string_invoked_completion_edits_existing_directive() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        let manual = CompletionTriggerKind::INVOKED;
+        let typed = CompletionTriggerKind::TRIGGER_CHARACTER;
+        for (pattern, trigger, label, end) in [
+            ("%<??>d kg", manual, "%.2f", 17),
+            ("%0<??>8d kg", manual, "%0f", 19),
+            ("%.2<??>f kg", manual, "%.2e", 19),
+            ("%<??>% kg", manual, "%s", 17),
+            ("%<??>days", typed, "%d", 16),
+        ] {
+            let source = format!(r#"string.format("{pattern}", 3)"#);
+            let items = get_completion_items(&mut ws, &source, trigger)?;
+            let item = items.iter().find(|item| item.label == label).or_fail()?;
+            assert_eq!(item.text_edit, format_edit(0, 15, end, label), "{source}");
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn format_string_allows_path_completion_outside_a_directive() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        let mut config = ws.get_emmyrc();
+        config.resource.paths = vec![env!("CARGO_MANIFEST_DIR").to_owned()];
+        ws.update_emmyrc(config);
+        for reason in [
+            CompletionTriggerKind::TRIGGER_CHARACTER,
+            CompletionTriggerKind::INVOKED,
+        ] {
+            let items = get_completion_items(
+                &mut ws,
+                r#"string.format("src/<??>icon_%s.png", "ok")"#,
+                reason,
+            )?;
+            assert!(items.iter().any(|item| item.label == "lib.rs"));
+            assert!(!items.iter().any(|item| item.label == "%d"));
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn format_string_retriggers_through_width_then_stops() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        let mut config = ws.get_emmyrc();
+        config.resource.paths = vec![env!("CARGO_MANIFEST_DIR").to_owned()];
+        ws.update_emmyrc(config);
+        let trigger = CompletionTriggerKind::TRIGGER_CHARACTER;
+        let retrigger = CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS;
+        for (source, reason, expected) in [
+            (r#"string.format("src/%<??>", 3)"#, trigger, "%d"),
+            (r#"string.format("src/%08<??>", 3)"#, retrigger, "%08d"),
+        ] {
+            let CompletionResponse::List(list) =
+                get_completion_response(&mut ws, source, reason, false)?
+            else {
+                return fail!("expected a list for {source}");
+            };
+            assert!(list.is_incomplete);
+            assert!(list.items.iter().any(|item| item.label == expected));
+        }
+        let done = get_completion_items(&mut ws, r#"string.format("src/%08d<??>", 3)"#, retrigger)?;
+        assert!(done.is_empty());
+
+        let mut config = ws.get_emmyrc();
+        config.runtime.version = EmmyrcLuaVersion::LuaJIT;
+        ws.update_emmyrc(config);
+        let supported =
+            get_completion_items(&mut ws, r#"string.format("src/%00000<??>", 3)"#, retrigger)?;
+        assert!(supported.iter().any(|item| item.label == "%00000d"));
+        for reason in [retrigger, CompletionTriggerKind::INVOKED] {
+            let extended =
+                get_completion_items(&mut ws, r#"string.format("src/%000000<??>", 3)"#, reason)?;
+            assert!(extended.is_empty());
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn format_string_trigger_respects_escapes_and_argument_position() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        let trigger = CompletionTriggerKind::TRIGGER_CHARACTER;
+        for source in [
+            r#"string.format("%%<??>")"#,
+            r#"string.format("\37%<??>")"#,
+            r#"string.format("\x25%<??>\n")"#,
+            r#"string.format("\u{25}%<??>")"#,
+            r#"string.format("%" .. "%<??>")"#,
+            r#"string.format((prefix .. "\37") .. ("" .. "%<??>"))"#,
+            r#"string.format([[%]] .. [[%<??>]])"#,
+            r#"string.format("%s", "%<??>")"#,
+            r#"string.format("%s", prefix .. "%<??>")"#,
+            r#"string.format(prefix .. helper("%<??>"))"#,
+            r#"string.format(prefix .. ("%<??>" or fallback))"#,
+            r#"print("%<??>")"#,
+            r#"print(prefix .. "%<??>")"#,
+            r#"local x = 3 %<??> 2"#,
+        ] {
+            assert!(
+                get_completion_items(&mut ws, source, trigger)?.is_empty(),
+                "{source}"
+            );
+        }
+        for source in [
+            r#"string.format([=[%%%<??>]=])"#,
+            r#"string.format("\37%%<??>")"#,
+            r#"string.format("\\37%<??>")"#,
+            r#"string.format([[\37%<??>]])"#,
+            r#"string.format("%" .. "%" .. "%<??>")"#,
+            r#"string.format("%" .. prefix .. "%<??>")"#,
+            r#"string.format(prefix.."load %<??>"..suffix, x)"#,
+            r#"local lib = string
+            local result = (lib.format)(prefix .. "load %<??>" .. suffix, x)"#,
+            r#"---@alias Pattern FormatString
+            ---@param fmt Pattern
+            local function write(fmt, ...) end
+            write(prefix .. "load %<??>" .. suffix, x)"#,
+            r#"string.format(("%<??>" .. suffix), 3)"#,
+            r#"("%<??>"):format(3)"#,
+            r#"(prefix .. "%<??>"):format(3)"#,
+            r#"string.format("%<??>"#,
+        ] {
+            let items = get_completion_items(&mut ws, source, trigger)?;
+            assert!(items.iter().any(|item| item.label == "%d"), "{source}");
+        }
+        Ok(())
     }
 
     #[gtest]

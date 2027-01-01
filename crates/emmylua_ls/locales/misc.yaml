@@ -1,4 +1,12 @@
 _version: 2
+hover.formatPreview:
+  en: Format preview
+  zh_CN: 格式化预览
+  zh_HK: 格式化預覽
+hover.formatLuaJit21:
+  en: LuaJIT 2.1+ supports more than five flags per conversion.
+  zh_CN: LuaJIT 2.1 及以上版本支持在单个格式说明符中使用超过五个标志。
+  zh_HK: LuaJIT 2.1 及以上版本支援在單個格式說明符中使用超過五個旗標。
 completion.index %{label}:
   en: index %{label}
   zh_CN: 索引 %{label}

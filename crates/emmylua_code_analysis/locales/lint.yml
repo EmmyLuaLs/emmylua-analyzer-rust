@@ -319,3 +319,19 @@ Cannot use `...` outside a vararg function.:
   en: "the string template type `%{name}` does not match any type declaration"
   zh_CN: "字符串模板类型 `%{name}` 与任何类型声明不匹配"
   zh_HK: "字串模板類型 `%{name}` 與任何類型聲明不匹配"
+"Invalid format specifier `%{specifier}`. Use `%%` for a percent sign.":
+  en: "Invalid format specifier `%{specifier}`. Use `%%` for a percent sign."
+  zh_CN: "无效的格式说明符 `%{specifier}`。请使用 `%%` 表示百分号。"
+  zh_HK: "無效的格式說明符 `%{specifier}`。請使用 `%%` 表示百分號。"
+"Missing argument for format specifier `%{specifier}`.":
+  en: "Missing argument for format specifier `%{specifier}`."
+  zh_CN: "格式说明符 `%{specifier}` 缺少参数。"
+  zh_HK: "格式說明符 `%{specifier}` 缺少參數。"
+"Format specifier `%{specifier}` cannot format a string containing a zero byte.":
+  en: "Format specifier `%{specifier}` cannot format a string containing a zero byte."
+  zh_CN: "格式说明符 `%{specifier}` 不能用于包含零字节的字符串。"
+  zh_HK: "格式說明符 `%{specifier}` 不能用於包含零位元組的字串。"
+"Format specifier `%{specifier}` expects `%{expected}`, found `%{actual}`.":
+  en: "Format specifier `%{specifier}` expects `%{expected}`, found `%{actual}`."
+  zh_CN: "格式说明符 `%{specifier}` 期望 `%{expected}`，实际为 `%{actual}`。"
+  zh_HK: "格式說明符 `%{specifier}` 預期 `%{expected}`，實際為 `%{actual}`。"

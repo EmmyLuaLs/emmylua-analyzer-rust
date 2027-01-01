@@ -1674,7 +1674,7 @@ fn condition_branch_unreachable(
 
 /// Whether the path before an assignment node is reachable (used to drop assignments in unreachable branches).
 /// Note: this only checks control-flow reachability; it does not treat "the variable type itself is never" as unreachable.
-fn assignment_antecedent_reachable(
+pub(super) fn assignment_antecedent_reachable(
     model: &SemanticModel,
     tree: &FlowTree,
     flow_id: FlowId,
@@ -1706,7 +1706,7 @@ fn assignment_antecedent_reachable(
 
 /// Search reachable antecedents. A query can supply an answer for a path and stop following it.
 /// Uses an explicit work stack to avoid deep CFG chains consuming the native call stack.
-fn branch_path_reachable<S: Clone + Eq + std::hash::Hash>(
+pub(super) fn branch_path_reachable<S: Clone + Eq + std::hash::Hash>(
     model: &SemanticModel,
     tree: &FlowTree,
     start: Option<&FlowAntecedent>,
@@ -3665,7 +3665,7 @@ fn flow_assign_stat(
     LuaAssignStat::cast(assign_ptr.to_node(&chunk)?.syntax().clone())
 }
 
-fn assignment_target_index(
+pub(super) fn assignment_target_index(
     model: &SemanticModel,
     vars: &[emmylua_parser::LuaVarExpr],
     decl: &SemanticId,
@@ -3915,7 +3915,7 @@ fn resolve_callable_closure(
 
 /// Callee expression -> the closure that defines it, for plain (`f()`), field
 /// (`M.f()`) and method (`M:f()`) calls.
-fn resolve_callee_closure(
+pub(super) fn resolve_callee_closure(
     model: &SemanticModel,
     callee: &LuaExpr,
 ) -> Option<(FileId, emmylua_parser::LuaSyntaxId)> {
