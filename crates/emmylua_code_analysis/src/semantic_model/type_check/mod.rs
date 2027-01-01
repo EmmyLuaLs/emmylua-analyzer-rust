@@ -32,7 +32,9 @@ pub(crate) use simple_type::table_index_accepts;
 
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::type_eval::{expand_alias_branches, expand_alias_head};
-use crate::{GenericTplId, InFiled, LuaMemberKey, LuaObjectType, LuaType, SemanticId, TypeDef, TypeDefKind};
+use crate::{
+    GenericTplId, InFiled, LuaMemberKey, LuaObjectType, LuaType, SemanticId, TypeDef, TypeDefKind,
+};
 use std::collections::HashSet;
 
 pub type TypeCheckResult = Result<(), TypeCheckFailReason>;
