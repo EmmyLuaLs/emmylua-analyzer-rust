@@ -278,7 +278,14 @@ impl TypeShell {
                 }
                 type_shell_from_union_members(kept)
             }
-            other => other,
+            // A shell of one candidate is filtered like a member of a union.
+            mut other => {
+                if f(&mut other) {
+                    other
+                } else {
+                    TypeShell::None
+                }
+            }
         };
     }
 

@@ -1400,9 +1400,7 @@ fn logical_binary_type(
 ) -> LuaType {
     match op {
         BinaryOperator::OpAnd => {
-            if matches!(left, LuaType::Unknown) {
-                LuaType::Nil
-            } else if left.is_always_falsy() {
+            if left.is_always_falsy() {
                 left
             } else if left.is_always_truthy() {
                 right

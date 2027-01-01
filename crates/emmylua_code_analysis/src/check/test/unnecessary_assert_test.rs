@@ -82,6 +82,16 @@ mod test {
         ));
     }
 
+    /// An unknown left operand is no nil, beside a table of values too.
+    #[test]
+    fn test_unknown_and_table_is_not_impossible() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UnnecessaryAssert,
+            "return function(z) assert(z and { 'a' }) end"
+        ));
+    }
+
     #[test]
     fn test_impossible_assert() {
         let mut ws = VirtualWorkspace::new();

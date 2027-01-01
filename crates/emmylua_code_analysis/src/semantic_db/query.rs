@@ -4,7 +4,7 @@
 
 use super::facts;
 use hashbrown::{HashMap, HashSet};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -3055,6 +3055,13 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The lowest place in `EXPR_TYPE_IN_PROGRESS` that a query met again, which answers "unknown".
+    /// All from there up is on the cycle: an operand unknown there is still converging, not a type
+    /// the shell cannot tell.
+    static CYCLE_FROM: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
 struct ExprTypeGuard {
     key: (FileId, LuaSyntaxId),
 }
@@ -3116,7 +3123,10 @@ pub(crate) fn expr_type_of(
     expr_syntax: LuaSyntaxId,
 ) -> TypeShell {
     let key = (file_id, expr_syntax);
-    if EXPR_TYPE_IN_PROGRESS.with(|stack| stack.borrow().contains(&key)) {
+    if let Some(met) =
+        EXPR_TYPE_IN_PROGRESS.with(|stack| stack.borrow().iter().position(|it| *it == key))
+    {
+        CYCLE_FROM.set(CYCLE_FROM.get().min(met));
         return TypeShell::None;
     }
     let _guard = ExprTypeGuard::enter(key);
@@ -3287,22 +3297,28 @@ fn expr_type_node(
                             }
                         }
 
-                        let mut shell = expr_type(db, facts, file, config, left).first_result();
-                        if op == Some(BinaryOperator::OpOr) {
-                            // or 的左侧只保留真值, 右侧继续参与固定点合并.
-                            shell.union_retain_mut(|candidate| match candidate {
-                                TypeShell::Primitive(PrimitiveType::Nil)
-                                | TypeShell::Literal(
-                                    LiteralShell::Nil | LiteralShell::Boolean(false),
-                                ) => false,
-                                TypeShell::Primitive(PrimitiveType::Boolean) => {
-                                    *candidate = TypeShell::Literal(LiteralShell::Boolean(true));
-                                    true
-                                }
-                                _ => true,
-                            });
+                        // An operand's shell, and whether the shell cannot tell its type. Unknown in
+                        // a cycle is not that: it adds nothing, which lets
+                        // `t.n = t.n and t.n + 1 or 1` converge.
+                        let operand = |expr| {
+                            let met_before = CYCLE_FROM.replace(usize::MAX);
+                            let shell = expr_type(db, facts, file, config, expr).first_result();
+                            let met = CYCLE_FROM.get();
+                            CYCLE_FROM.set(met.min(met_before));
+                            let in_cycle =
+                                EXPR_TYPE_IN_PROGRESS.with(|stack| met < stack.borrow().len());
+                            let untold = shell.is_unknown() && !in_cycle;
+                            (shell, untold)
+                        };
+                        let plain_left = is_plain_read(&left);
+                        let (mut shell, left_untold) = operand(left);
+                        let (right, right_untold) = operand(right);
+                        // Then the shell cannot tell what the expression gives: the VM decides.
+                        if right_untold || left_untold && !plain_left {
+                            return TypeShell::None;
                         }
-                        shell.merge(expr_type(db, facts, file, config, right).first_result());
+                        retain_logical_left(&mut shell, op == Some(BinaryOperator::OpOr));
+                        shell.merge(right);
                         return shell;
                     }
                     TypeShell::None
@@ -3376,6 +3392,38 @@ fn is_flag_type(db: &SemanticDatabase, ty: &TypeShell) -> bool {
         name = next;
     }
     false
+}
+
+/// A name or index read. As the left operand of `and`/`or` it adds nothing when its type is unknown
+/// (`z or 1` is an integer).
+fn is_plain_read(expr: &LuaExpr) -> bool {
+    match expr {
+        LuaExpr::NameExpr(_) | LuaExpr::IndexExpr(_) => true,
+        LuaExpr::ParenExpr(paren) => paren.get_expr().is_some_and(|inner| is_plain_read(&inner)),
+        _ => false,
+    }
+}
+
+/// Keep the values of the left operand that a logical operator passes on: the truthy ones for
+/// `or`, the falsy ones for `and`. Candidates whose truthiness the shell cannot tell (named
+/// types, generics) stay.
+fn retain_logical_left(left: &mut TypeShell, truthy: bool) {
+    left.union_retain_mut(|candidate| match candidate {
+        TypeShell::Primitive(PrimitiveType::Boolean) => {
+            *candidate = TypeShell::Literal(LiteralShell::Boolean(truthy));
+            true
+        }
+        TypeShell::Primitive(PrimitiveType::Nil)
+        | TypeShell::Literal(LiteralShell::Nil | LiteralShell::Boolean(false)) => !truthy,
+        TypeShell::Primitive(_)
+        | TypeShell::Literal(_)
+        | TypeShell::Table(_)
+        | TypeShell::Array(_)
+        | TypeShell::Tuple(_)
+        | TypeShell::Function(_)
+        | TypeShell::StrTpl(_) => truthy,
+        _ => true,
+    });
 }
 
 /// Evaluate numeric categories and checked constants in one source-bounded walk.
