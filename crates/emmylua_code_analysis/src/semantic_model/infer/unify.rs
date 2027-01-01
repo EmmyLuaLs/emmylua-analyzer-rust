@@ -30,7 +30,7 @@ pub fn unify_bindings(param: &LuaType, arg: &LuaType, bindings: &mut TplBindings
             }
             let tpl_id = tpl.get_tpl_id();
             match bindings.get(&tpl_id) {
-                Some(existing) => existing == arg,
+                Some(existing) => existing == arg || existing.same_integer_value(arg),
                 None => {
                     bindings.insert(tpl_id, arg.clone());
                     true
@@ -250,13 +250,7 @@ pub fn unify_bindings(param: &LuaType, arg: &LuaType, bindings: &mut TplBindings
             (VariadicType::Multi(_), _) => false,
         },
         // Fallback: matching param/arg types are ok; unknown/any actual args are ok.
-        _ => {
-            if matches!(arg, Unknown | Any) {
-                true
-            } else {
-                param == arg
-            }
-        }
+        _ => matches!(arg, Unknown | Any) || param == arg || param.same_integer_value(arg),
     }
 }
 

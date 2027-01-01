@@ -154,7 +154,9 @@ This template is a good starting point for most Lua projects:
     "localHint": true,
     "overrideHint": true,
     "metaCallHint": true,
-    "enumParamHint": false
+    "enumParamHint": false,
+    "endHint": true,
+    "endHintMinLines": 25
   },
   "hover": {
     "enable": true,
@@ -223,7 +225,7 @@ This template is a good starting point for most Lua projects:
 | `workspace` | Roots, libraries, ignore rules | `library`, `workspaceRoots`, `ignoreGlobs` |
 | `strict` | Stricter typing and visibility rules | `arrayIndex`, `requireExportGlobal` |
 | `format` | External formatter integration | `externalTool`, `externalToolRangeFormat` |
-| `hint` | Inlay hints | `paramHint`, `localHint`, `enumParamHint` |
+| `hint` | Inlay hints | `paramHint`, `localHint`, `enumParamHint`, `endHint` |
 | `hover` | Hover information | `enable`, `customDetail` |
 | `references` | Reference search behavior | `fuzzySearch`, `shortStringSearch` |
 
@@ -500,6 +502,8 @@ External tool object:
 | `hint` | `overrideHint` | `true` | Override hints |
 | `hint` | `metaCallHint` | `true` | Hints for metatable `__call` dispatch |
 | `hint` | `enumParamHint` | `false` | Enum literal hints |
+| `hint` | `endHint` | `true` | Show the closing construct after `end` for long blocks |
+| `hint` | `endHintMinLines` | `25` | Minimum line count before showing an `end` hint |
 | `hover` | `enable` | `true` | Enable hover docs |
 | `hover` | `customDetail` | `null` | Custom hover detail level, typically `1` to `255` |
 | `inlineValues` | `enable` | `true` | Show inline values during debugging |

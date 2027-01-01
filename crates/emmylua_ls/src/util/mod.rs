@@ -3,7 +3,7 @@ mod desc;
 mod module_name_convert;
 mod time_cancel_token;
 
-pub use catch_unwind::catch_unwind;
+pub use catch_unwind::{catch_unwind, describe_panic};
 pub use desc::*;
 #[allow(unused)]
 pub use module_name_convert::{

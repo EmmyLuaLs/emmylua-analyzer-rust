@@ -1,48 +1,35 @@
 use std::collections::HashMap;
 
-use emmylua_code_analysis::{
-    DbIndex, FileId, LuaDecl, LuaDeclId, LuaDeclarationTree, LuaDocument, LuaType, LuaTypeOwner,
-};
+use emmylua_code_analysis::{Decl, LuaDocument, LuaType, SemanticId, SemanticModel};
 use emmylua_parser::{LuaAstNode, LuaChunk, LuaSyntaxId, LuaSyntaxNode, LuaSyntaxToken};
 use lsp_types::{DocumentSymbol, SymbolKind};
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 
-pub struct DocumentSymbolBuilder<'a> {
-    db: &'a DbIndex,
-    decl_tree: &'a LuaDeclarationTree,
-    document: &'a LuaDocument<'a>,
+pub struct DocumentSymbolBuilder<'a, 'db> {
+    model: &'a SemanticModel<'db>,
+    document: &'a LuaDocument<'db>,
     document_symbols: HashMap<LuaSyntaxId, Box<LuaSymbol>>,
 }
 
-impl<'a> DocumentSymbolBuilder<'a> {
-    pub fn new(
-        db: &'a DbIndex,
-        decl_tree: &'a LuaDeclarationTree,
-        document: &'a LuaDocument,
-    ) -> Self {
+impl<'a, 'db> DocumentSymbolBuilder<'a, 'db> {
+    pub fn new(model: &'a SemanticModel<'db>, document: &'a LuaDocument<'db>) -> Self {
         Self {
-            db,
-            decl_tree,
+            model,
             document,
             document_symbols: HashMap::new(),
         }
     }
 
-    pub fn get_file_id(&self) -> FileId {
-        self.document.get_file_id()
+    pub fn decl_by_offset(&self, offset: TextSize) -> Option<SemanticId> {
+        self.model.decl_by_offset(offset)
     }
 
-    pub fn get_decl(&self, id: &LuaDeclId) -> Option<&LuaDecl> {
-        self.decl_tree.get_decl(id)
+    pub fn decl_by_id(&self, id: &SemanticId) -> Option<&'db Decl> {
+        self.model.decls()?.iter().find(|decl| &decl.id == id)
     }
 
-    pub fn get_type(&self, id: LuaTypeOwner) -> LuaType {
-        self.db
-            .get_type_index()
-            .get_type_cache(&id)
-            .map(|cache| cache.as_type())
-            .unwrap_or(&LuaType::Unknown)
-            .clone()
+    pub fn type_of_decl(&self, id: &SemanticId) -> LuaType {
+        self.model.type_of_decl(id).unwrap_or(LuaType::Unknown)
     }
 
     pub fn add_node_symbol(
@@ -123,8 +110,28 @@ impl<'a> DocumentSymbolBuilder<'a> {
     #[allow(deprecated)]
     pub fn build(self, root: &LuaChunk) -> DocumentSymbol {
         let id = root.get_syntax_id();
-        let lua_symbol = self.document_symbols.get(&id).unwrap();
-        let lsp_range = self.document.to_lsp_range(lua_symbol.range).unwrap();
+        let Some(lua_symbol) = self.document_symbols.get(&id) else {
+            return DocumentSymbol {
+                name: String::new(),
+                detail: None,
+                kind: SymbolKind::FILE,
+                range: self
+                    .document
+                    .to_lsp_range(root.get_range())
+                    .unwrap_or_default(),
+                selection_range: self
+                    .document
+                    .to_lsp_range(root.get_range())
+                    .unwrap_or_default(),
+                children: None,
+                tags: None,
+                deprecated: None,
+            };
+        };
+        let lsp_range = self
+            .document
+            .to_lsp_range(lua_symbol.range)
+            .unwrap_or_default();
         let lsp_selection_range = lua_symbol
             .selection_range
             .and_then(|range| self.document.to_lsp_range(range))
@@ -188,54 +195,46 @@ impl<'a> DocumentSymbolBuilder<'a> {
     }
 
     pub fn get_symbol_kind_and_detail(&self, ty: Option<&LuaType>) -> (SymbolKind, Option<String>) {
-        if ty.is_none() {
+        let Some(ty) = ty else {
+            return (SymbolKind::VARIABLE, None);
+        };
+        if matches!(ty, LuaType::Unknown | LuaType::Any) {
             return (SymbolKind::VARIABLE, None);
         }
 
-        let ty = ty.unwrap();
-
         if ty.is_def() {
             return (SymbolKind::CLASS, None);
-        } else if ty.is_string() {
+        }
+        if ty.is_string() {
             return (SymbolKind::STRING, None);
-        } else if ty.is_table() {
+        }
+        if ty.is_table() {
             return (SymbolKind::OBJECT, None);
-        } else if ty.is_number() {
+        }
+        if ty.is_number() {
             return match ty {
                 LuaType::IntegerConst(i) => (SymbolKind::NUMBER, Some(i.to_string())),
                 LuaType::FloatConst(f) => (SymbolKind::NUMBER, Some(f.to_string())),
                 _ => (SymbolKind::NUMBER, None),
             };
-        } else if ty.is_function() {
+        }
+        if ty.is_function() {
             return match ty {
-                LuaType::DocFunction(f) => {
-                    let params = f.get_params();
-                    let mut param_names = Vec::new();
-                    for param in params {
-                        param_names.push(param.0.to_string());
-                    }
-
-                    let detail = format!("({})", param_names.join(", "));
-                    (SymbolKind::FUNCTION, Some(detail))
-                }
-                LuaType::Signature(s) => {
-                    let signature = self.db.get_signature_index().get(s);
-                    if let Some(signature) = signature {
-                        let params = signature.get_type_params();
-                        let mut param_names = Vec::new();
-                        for param in params {
-                            param_names.push(param.0.to_string());
-                        }
-
-                        let detail = format!("({})", param_names.join(", "));
-                        return (SymbolKind::FUNCTION, Some(detail));
-                    } else {
-                        return (SymbolKind::FUNCTION, None);
-                    }
+                LuaType::DocFunction(fun) => {
+                    let params = fun
+                        .get_params()
+                        .iter()
+                        .map(|(name, _)| name.to_string())
+                        .collect::<Vec<_>>();
+                    (
+                        SymbolKind::FUNCTION,
+                        Some(format!("({})", params.join(", "))),
+                    )
                 }
                 _ => (SymbolKind::FUNCTION, None),
             };
-        } else if ty.is_boolean() {
+        }
+        if ty.is_boolean() {
             return (SymbolKind::BOOLEAN, None);
         }
 

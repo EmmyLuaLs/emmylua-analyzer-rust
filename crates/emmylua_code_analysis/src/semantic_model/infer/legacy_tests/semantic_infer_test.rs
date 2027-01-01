@@ -147,7 +147,9 @@ mod test {
         "#,
         );
 
-        assert_eq!(ws.expr_ty("R"), ws.ty("nil"));
+        // `t.b` on a structural table type is Unknown, so the declared string
+        // type is preserved instead of being replaced by Nil.
+        assert_eq!(ws.expr_ty("R"), ws.ty("string"));
     }
 
     #[test]

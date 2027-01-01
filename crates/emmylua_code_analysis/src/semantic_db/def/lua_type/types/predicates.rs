@@ -1,4 +1,5 @@
 use super::{LuaType, LuaTypeNode, LuaUnionType, VariadicType};
+use crate::semantic_db::types::exact_integer;
 
 #[allow(unused)]
 impl LuaType {
@@ -51,10 +52,38 @@ impl LuaType {
         )
     }
 
+    /// An exact Lua integer, including a named flag or a folded flag expression.
+    pub fn as_integer_const(&self) -> Option<i64> {
+        match self {
+            Self::IntegerConst(n) | Self::DocIntegerConst(n) | Self::FlagConst(_, n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Include exactly representable floats for operator evaluation only.
+    /// Assignment compatibility still distinguishes floats from integers.
+    pub(crate) fn as_integral_value(&self) -> Option<i64> {
+        match self {
+            Self::FloatConst(value) => exact_integer(*value),
+            _ => self.as_integer_const(),
+        }
+    }
+
+    /// Literal guards and structural matching compare Lua values across enum and literal types.
+    pub(crate) fn same_integer_value(&self, other: &Self) -> bool {
+        (matches!(self, Self::FlagConst(..)) || matches!(other, Self::FlagConst(..)))
+            && self
+                .as_integer_const()
+                .is_some_and(|n| other.as_integer_const() == Some(n))
+    }
+
     pub fn is_integer(&self) -> bool {
         matches!(
             self,
-            LuaType::IntegerConst(_) | LuaType::Integer | LuaType::DocIntegerConst(_)
+            LuaType::FlagConst(..)
+                | LuaType::IntegerConst(_)
+                | LuaType::Integer
+                | LuaType::DocIntegerConst(_)
         )
     }
 
@@ -64,6 +93,7 @@ impl LuaType {
             LuaType::Number
                 | LuaType::Integer
                 | LuaType::IntegerConst(_)
+                | LuaType::FlagConst(..)
                 | LuaType::DocIntegerConst(_)
                 | LuaType::FloatConst(_)
         )
@@ -200,6 +230,7 @@ impl LuaType {
             LuaType::BooleanConst(_)
                 | LuaType::StringConst(_)
                 | LuaType::IntegerConst(_)
+                | LuaType::FlagConst(..)
                 | LuaType::FloatConst(_)
                 | LuaType::TableConst(_)
                 | LuaType::DocStringConst(_)

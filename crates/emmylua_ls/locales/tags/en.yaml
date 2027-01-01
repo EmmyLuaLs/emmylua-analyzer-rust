@@ -60,6 +60,15 @@ tags.return: |
     return "Hello"
   end
   ```
+tags.raises: |
+  The `raises` tag is used to document the error types a function may throw.
+  Example:
+  ```lua
+  ---@raises string # when the input is empty
+  function myFunction(input)
+    if input == "" then error("empty input") end
+  end
+  ```
 tags.generic: |
   The `generic` tag is used to document generic types.
   Example:

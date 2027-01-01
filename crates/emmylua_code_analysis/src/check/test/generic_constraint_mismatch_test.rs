@@ -842,4 +842,149 @@ mod test {
         "#
         ));
     }
+
+    #[test]
+    fn test_setmetatable_self_require_module_no_constraint_mismatch() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.enable_check(DiagnosticCode::GenericConstraintMismatch);
+        let file_id = ws.def_file(
+            "fiber.lua",
+            r#"
+            local fiber = require('fiber')
+
+            ---@class fiber
+            ---@field create fun()
+
+            setmetatable(fiber, {__serialize = function(self)
+                local res = table.copy(self)
+                res._internal = nil
+                return setmetatable(res, {})
+            end})
+
+            local fiber_api = fiber
+            ---@cast fiber_api fiber
+            return fiber_api
+            "#,
+        );
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file_id, CancellationToken::new())
+            .unwrap_or_default();
+        let code = Some(NumberOrString::String(
+            DiagnosticCode::GenericConstraintMismatch
+                .get_name()
+                .to_string(),
+        ));
+        assert!(
+            diagnostics.iter().all(|diagnostic| diagnostic.code != code),
+            "unexpected generic constraint mismatch: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_setmetatable_missing_member_nil_no_constraint_mismatch() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::GenericConstraintMismatch,
+            r#"
+            ---@class box.info
+            ---@type box.info
+            local box
+            local vclock = box.vclock
+            vclock[0] = nil
+            setmetatable(vclock, {__serialize = 'map'})
+            "#
+        ));
+    }
+
+    #[test]
+    fn test_setmetatable_explicit_nil_still_reports_constraint_mismatch() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::GenericConstraintMismatch,
+            r#"
+            setmetatable(nil, {})
+            "#
+        ));
+    }
+
+    #[test]
+    fn test_mixed_unresolved_constraint_union_still_checks_resolved_member() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::GenericConstraintMismatch,
+            r#"
+            ---@class Base<T extends Missing | number>
+            local b
+
+            ---@type Base<string>
+            local x
+            "#
+        ));
+    }
+
+    #[test]
+    fn test_explicit_generic_param_arg_still_reports_constraint_mismatch() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::GenericConstraintMismatch,
+            r#"
+            ---@class Box<T extends number>
+            local Box
+
+            ---@generic T: string
+            ---@param b Box<T>
+            local function f(b) end
+            "#
+        ));
+    }
+
+    #[test]
+    fn test_reassigned_missing_member_local_still_reports_constraint_mismatch() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::GenericConstraintMismatch,
+            r#"
+            ---@class box.info
+            ---@type box.info
+            local box
+            local vclock = box.vclock
+            vclock = nil
+            setmetatable(vclock, {__serialize = 'map'})
+            "#
+        ));
+    }
+
+    #[test]
+    fn test_same_generic_param_explicit_nil_still_reports_constraint_mismatch() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::GenericConstraintMismatch,
+            r#"
+            ---@class box.info
+            ---@type box.info
+            local box
+            local vclock = box.vclock
+
+            ---@generic T: table
+            ---@param a T
+            ---@param b T
+            local function f(a, b) end
+            f(vclock, nil)
+            "#
+        ));
+    }
+
+    #[test]
+    fn test_missing_member_on_table_literal_is_unknown_not_constraint_mismatch() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::GenericConstraintMismatch,
+            r#"
+            local t = { a = 1 }
+            local missing = t.vclock
+            setmetatable(missing, {__serialize = 'map'})
+            "#
+        ));
+    }
 }

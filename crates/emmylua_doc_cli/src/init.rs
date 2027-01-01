@@ -103,7 +103,7 @@ pub fn load_workspace(
     let mut analysis = EmmyLuaAnalysis::new();
     analysis.update_config(Arc::new(emmyrc));
     analysis.init_std_lib(None);
-    let workspace_folders = build_workspace_folders(&workspace_folders, &analysis.emmyrc);
+    let workspace_folders = build_workspace_folders(&workspace_folders, analysis.emmyrc());
     for workspace in &workspace_folders {
         if workspace.is_library {
             analysis.add_library_workspace(workspace);
@@ -114,7 +114,7 @@ pub fn load_workspace(
 
     let file_infos = collect_workspace_files(
         &workspace_folders,
-        &analysis.emmyrc,
+        analysis.emmyrc(),
         include_pattern,
         exclude_pattern,
     );

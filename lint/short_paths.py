@@ -231,12 +231,18 @@ def _use_names(tree: str, out: set[str]) -> None:
 
 
 def _the_use_statements(masked_lines: list[str], start: int, end: int, indent: int) -> list[str]:
-    """The `use` declarations written at `indent` between two 1-based lines, whole statements joined."""
+    """The `use` declarations written **at exactly `indent`** between two 1-based lines, statements joined.
+
+    **Exactly**, not "at least". The check used to be `line[:indent].strip()`, which is vacuous at zero: with the
+    file scope's body indent being zero, a `use` inside a function or an inner module counted as the file root's
+    own import, and a name imported only there silenced the rule for every path above it. Measured after the fix:
+    162 occurrences in 25 files the rule had been unable to see.
+    """
     statements = []
     no = start
     while no <= end:
         line = masked_lines[no - 1]
-        if line[:indent].strip() or not USE.match(line):
+        if len(line) - len(line.lstrip(" \t")) != indent or not USE.match(line):
             no += 1
             continue
         text = []
