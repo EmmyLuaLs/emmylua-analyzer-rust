@@ -3,7 +3,7 @@ use super::prelude::*;
 use crate::LuaTypeIdentifier;
 use crate::semantic_db::TypeDefList;
 use crate::semantic_model::type_eval::substitute_named_refs;
-use emmylua_parser::{LuaForStat, LuaTableExpr};
+use emmylua_parser::{LuaForStat, LuaTableExpr, LuaTableField};
 
 impl<'db> SemanticModel<'db> {
     pub(crate) fn type_evaluation_errors(&self) -> Vec<Option<LuaTypeDeclId>> {
