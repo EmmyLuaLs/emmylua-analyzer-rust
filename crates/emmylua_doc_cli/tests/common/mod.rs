@@ -35,6 +35,22 @@ pub fn generate_html_fixture(fixture_name: &str, source: &str) -> PathBuf {
     generate_fixture_with_format(fixture_name, source, Format::Html)
 }
 
+/// Reads the generated HTML search index as a list of JSON entries.
+pub fn read_search_index(out: &Path) -> Vec<serde_json::Value> {
+    let path = out.join("static").join("search-index.js");
+    let js = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read search index {}: {err}", path.display()));
+    let json = js
+        .strip_prefix("window.SEARCH_INDEX =")
+        .unwrap_or_else(|| panic!("unexpected search index format: {js}"))
+        .trim()
+        .strip_suffix(';')
+        .unwrap_or_else(|| panic!("unexpected search index format: {js}"))
+        .trim();
+    serde_json::from_str(json)
+        .unwrap_or_else(|err| panic!("parse search index {}: {err}", path.display()))
+}
+
 /// Generates a JSON fixture and returns the generated `doc.json` contents.
 pub fn generate_json_fixture(fixture_name: &str, source: &str) -> serde_json::Value {
     let out = generate_fixture_with_format(fixture_name, source, Format::Json);
@@ -88,11 +104,21 @@ pub fn json_member_names_sorted(value: &serde_json::Value) -> Vec<String> {
 }
 
 fn generate_fixture_with_format(fixture_name: &str, source: &str, format: Format) -> PathBuf {
+    generate_fixture_files_with_format(fixture_name, &[("mod.lua", source)], format)
+}
+
+pub fn generate_fixture_files_with_format(
+    fixture_name: &str,
+    files: &[(&str, &str)],
+    format: Format,
+) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(fixture_name);
     // The fixture directory does not exist on the first run.
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create fixture dir");
-    std::fs::write(dir.join("mod.lua"), source).expect("write fixture");
+    for (name, source) in files {
+        std::fs::write(dir.join(name), source).expect("write fixture");
+    }
 
     let out = dir.join("out");
     let args = CmdArgs {

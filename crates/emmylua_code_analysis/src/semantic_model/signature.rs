@@ -1,6 +1,6 @@
 use crate::semantic_model::infer::vm::expand_callable_types_in_model;
 use crate::semantic_model::type_check::TypeCheckFailReason;
-use crate::types::TypeCandidate;
+use crate::types::TypeShell;
 use crate::{IndexInfo, OperatorDef};
 
 use super::prelude::*;
@@ -12,6 +12,18 @@ fn needs_rich_doc_type(ty: &LuaType) -> bool {
         LuaType::Union(union) => union
             .iter()
             .all(|part| matches!(part, LuaType::Table | LuaType::Nil)),
+        _ => false,
+    }
+}
+
+fn has_generic_result(shell: &TypeShell) -> bool {
+    match shell {
+        TypeShell::Generic(_) => true,
+        TypeShell::Multi(slots) | TypeShell::Tuple(slots) => slots.iter().any(has_generic_result),
+        TypeShell::Variadic(base) | TypeShell::Repeat(base) | TypeShell::Array(base) => {
+            has_generic_result(base)
+        }
+        TypeShell::GenericInstance(instance) => instance.args.iter().any(has_generic_result),
         _ => false,
     }
 }
@@ -337,10 +349,7 @@ impl<'db> SemanticModel<'db> {
                 && docs.return_overloads.is_empty()
                 && docs.overloads.is_empty()
                 && docs.return_cast.is_none()
-        }) && return_shells
-            .iter()
-            .flat_map(|shell| shell.first_result().candidates)
-            .any(|candidate| matches!(candidate, TypeCandidate::Generic(_)))
+        }) && return_shells.iter().any(has_generic_result)
         {
             let inferred = infer::closure_return_lua(&self.model_for(file_id), closure_syntax);
             if !matches!(inferred, LuaType::Unknown | LuaType::Any) {
@@ -760,7 +769,7 @@ impl<'db> SemanticModel<'db> {
         match &doc_ty {
             LuaType::DocFunction(fun) => docs_out.push(fun.as_ref().clone()),
             LuaType::Union(union) => {
-                for ty in union.into_vec() {
+                for ty in union.iter() {
                     if let LuaType::DocFunction(fun) = ty {
                         docs_out.push(fun.as_ref().clone());
                     }

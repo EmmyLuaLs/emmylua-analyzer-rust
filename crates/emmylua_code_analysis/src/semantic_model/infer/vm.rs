@@ -7,6 +7,8 @@
 //! Values = `LuaType` + optional owner (for member lookup). Cross-file member/declaration
 //! resolution is delegated to semantic queries.
 
+use crate::semantic_db;
+use crate::semantic_model;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -26,7 +28,7 @@ use crate::semantic_db::types::PrimitiveType;
 use crate::semantic_model::doc_types::DocTypeScope;
 use crate::semantic_model::flow::{ExprCastMode, type_of_expr_with_cast};
 use crate::semantic_model::member::{
-    MemberInfo, table_const_class_type, table_metatable_index_info, table_metatable_type,
+    MemberInfo, metatable_type, table_const_class_type, table_metatable_index_info,
 };
 use crate::semantic_model::type_eval::{
     class_generic_map, eval_conditionals, expand_alias_generic, expand_alias_head,
@@ -35,8 +37,7 @@ use crate::semantic_model::type_eval::{
 use crate::{
     AsyncState, FileId, GenericTpl, GenericTplId, InFiled, LuaAliasCallKind, LuaArrayType,
     LuaFunctionType, LuaGenericType, LuaMemberKey, LuaObjectType, LuaTupleStatus, LuaTupleType,
-    LuaType, LuaTypeDeclId, LuaTypeNode, LuaUnionType, TypeDef, TypeDefKind, TypeScope,
-    VariadicType,
+    LuaType, LuaTypeDeclId, LuaTypeNode, TypeDef, TypeDefKind, TypeScope, VariadicType,
 };
 
 use super::callable::CallableCandidateSet;
@@ -83,7 +84,7 @@ pub enum Instr {
         offset: rowan::TextSize,
     },
     /// Pop owner (and dynamic key, if any), then push the member value.
-    IndexMember(IndexKey),
+    IndexMember(IndexKey, LuaSyntaxId),
     /// Pop callee + n args -> call inference (unify and substitute return).
     Call {
         arg_count: usize,
@@ -134,7 +135,7 @@ impl Value {
 enum CTask {
     Expr(LuaExpr),
     AdjustToOne,
-    Index(IndexKey),
+    Index(IndexKey, LuaSyntaxId),
     Call {
         arg_count: usize,
         colon_call: bool,
@@ -165,7 +166,7 @@ pub fn compile(expr: LuaExpr, file_id: FileId, out: &mut Vec<Instr>) {
         match task {
             CTask::Expr(expr) => compile_expr(&expr, file_id, out, &mut stack),
             CTask::AdjustToOne => out.push(Instr::AdjustToOne),
-            CTask::Index(key) => out.push(Instr::IndexMember(key)),
+            CTask::Index(key, site) => out.push(Instr::IndexMember(key, site)),
             CTask::Call {
                 arg_count,
                 colon_call,
@@ -284,13 +285,19 @@ fn compile_expr(expr: &LuaExpr, file_id: FileId, out: &mut Vec<Instr>, stack: &m
             if let Some(prefix) = index_expr.get_prefix_expr() {
                 if let Some(LuaIndexKey::Expr(key_expr)) = index_key {
                     // Dynamic key: prefix, key, IndexMember(dynamic).
-                    stack.push(CTask::Index(IndexKey::Dynamic(key_expr.get_syntax_id())));
+                    stack.push(CTask::Index(
+                        IndexKey::Dynamic(key_expr.get_syntax_id()),
+                        index_expr.get_syntax_id(),
+                    ));
                     stack.push(CTask::Expr(key_expr));
                     stack.push(CTask::Expr(prefix));
                 } else {
                     // Preserve the unknown-member fallback for incomplete Lua syntax.
                     let key = key.unwrap_or_else(|| LuaMemberKey::Name(SmolStr::new("")));
-                    stack.push(CTask::Index(IndexKey::Static(key)));
+                    stack.push(CTask::Index(
+                        IndexKey::Static(key),
+                        index_expr.get_syntax_id(),
+                    ));
                     stack.push(CTask::Expr(prefix));
                 }
             } else {
@@ -489,7 +496,7 @@ impl<'a> InferVm<'a> {
                 let value = self.load_name(&name, offset);
                 self.stack.push(value);
             }
-            Instr::IndexMember(IndexKey::Dynamic(syntax)) => {
+            Instr::IndexMember(IndexKey::Dynamic(syntax), site) => {
                 debug_assert!(
                     self.stack.len() >= 2,
                     "dynamic index needs an owner and key"
@@ -508,9 +515,9 @@ impl<'a> InferVm<'a> {
                 }
                 key_value.ty = key_value.ty.get_result_slot_type(0).unwrap_or(LuaType::Nil);
                 let value = self.index_member_dynamic(owner_value, key_value);
-                self.stack.push(value);
+                self.push_indexed_value(value, site);
             }
-            Instr::IndexMember(IndexKey::Static(key)) => {
+            Instr::IndexMember(IndexKey::Static(key), site) => {
                 debug_assert!(!self.stack.is_empty(), "static index needs an owner");
                 let owner_value = self.stack.pop().unwrap_or(Value::plain(LuaType::Unknown));
                 if let LuaMemberKey::Integer(_) = &key
@@ -525,7 +532,7 @@ impl<'a> InferVm<'a> {
                     self.stack.push(Value::plain(ty));
                 } else {
                     let value = self.index_member(owner_value, &key);
-                    self.stack.push(value);
+                    self.push_indexed_value(value, site);
                 }
             }
             Instr::Call {
@@ -592,7 +599,13 @@ impl<'a> InferVm<'a> {
                         }
                     }
                 }
-                let ty = binary_type(self.model, op, &left.ty, &right.ty);
+                let ty = binary_type(
+                    self.model,
+                    op,
+                    &left.ty,
+                    &right.ty,
+                    left_syntax.zip(right_syntax),
+                );
                 self.stack.push(Value::plain(ty));
             }
             Instr::Result => {}
@@ -781,7 +794,7 @@ impl<'a> InferVm<'a> {
             return Some(bound.clone());
         }
         // Environment not filled -> compile the wrapping call and back-infer arg types.
-        let bound = closure_param_vm(self.model, closure_syntax, index);
+        let bound = closure_param_in(self.model, closure_syntax, index, self.computing.clone());
         if !matches!(bound, LuaType::Unknown) {
             self.closure_params
                 .insert((closure_syntax, index), bound.clone());
@@ -815,7 +828,7 @@ impl<'a> InferVm<'a> {
             LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
                 self.index_member(owner, &LuaMemberKey::Name(SmolStr::new(s.as_str())))
             }
-            LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
+            LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) | LuaType::FlagConst(_, i) => {
                 if let LuaType::Array(array) = &owner.ty {
                     let base = array.get_base().clone();
                     return Value::plain(if self.model.strict_array_index() {
@@ -830,7 +843,7 @@ impl<'a> InferVm<'a> {
                 let mut types = Vec::new();
                 let mut any_string = false;
                 let mut any_numeric = false;
-                for component in union.into_vec() {
+                for component in union.iter() {
                     match component {
                         LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
                             any_string = true;
@@ -844,9 +857,12 @@ impl<'a> InferVm<'a> {
                                 }
                             }
                         }
-                        LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
+                        LuaType::IntegerConst(i)
+                        | LuaType::DocIntegerConst(i)
+                        | LuaType::FlagConst(_, i) => {
                             any_numeric = true;
-                            let value = self.index_member(owner.clone(), &LuaMemberKey::Integer(i));
+                            let value =
+                                self.index_member(owner.clone(), &LuaMemberKey::Integer(*i));
                             if !matches!(value.ty, LuaType::Unknown) && !types.contains(&value.ty) {
                                 types.push(value.ty);
                             }
@@ -879,6 +895,9 @@ impl<'a> InferVm<'a> {
                 Value::plain(LuaType::Unknown)
             }
             LuaType::Ref(_) | LuaType::Def(_) => {
+                if self.model.flag_enum(&key.ty).is_some() {
+                    return self.index_member_dynamic(owner, Value::plain(LuaType::Integer));
+                }
                 if is_enum_like_dynamic_key(self.model, &key.ty) {
                     // Enum member used as a key: resolve owner fields by each enum member name.
                     let Some(def) = self.model.type_def_of(match &key.ty {
@@ -938,9 +957,9 @@ impl<'a> InferVm<'a> {
                 }
                 if let LuaType::Union(union) = &owner.ty {
                     let mut types = Vec::new();
-                    for component in union.into_vec() {
+                    for component in union.iter() {
                         let component_owner = Value {
-                            ty: component,
+                            ty: component.clone(),
                             owner: owner.owner.clone(),
                             closure_syntax: None,
                             receiver: owner.receiver.clone(),
@@ -1034,28 +1053,6 @@ impl<'a> InferVm<'a> {
         Value::plain(self.table_missing_index_type(table))
     }
 
-    /// Whether an anonymous table literal already has a known member shape.
-    /// An empty `{}` with no fields/runtime members is treated as "unknown shape"; missing
-    /// keys return Unknown instead of a definite Nil so not-yet-initialized members are not
-    /// treated as missing (issue 600).
-    fn table_literal_has_members(model: &SemanticModel<'_>, ty: &LuaType) -> bool {
-        let LuaType::TableConst(table) = ty else {
-            return true;
-        };
-        let table_owner = SemanticId::member(table.file_id, table.value);
-        if !model.members_of_owner(&table_owner).is_empty() {
-            return true;
-        }
-        if let Some(decl) = model
-            .file_facts_of(table.file_id)
-            .and_then(|facts| facts.decl_by_value_range(table.value))
-            && !model.members_of_owner(&decl.id).is_empty()
-        {
-            return true;
-        }
-        false
-    }
-
     /// Find a generic param's constraint type by name in the current file's signatures
     /// (`---@generic T: Base` -> `Base`).
     fn generic_constraint_by_name(&self, name: &str) -> Option<LuaType> {
@@ -1070,6 +1067,14 @@ impl<'a> InferVm<'a> {
             );
         }
         None
+    }
+
+    fn push_indexed_value(&mut self, mut value: Value, site: LuaSyntaxId) {
+        // A folded mask must use the value at the read, not the definition.
+        if matches!(value.ty, LuaType::FlagConst(..)) {
+            value.ty = self.model.type_of_expr_at(site, site.get_range().start());
+        }
+        self.stack.push(value);
     }
 
     fn index_member(&mut self, owner: Value, key: &LuaMemberKey) -> Value {
@@ -1118,7 +1123,7 @@ impl<'a> InferVm<'a> {
             && let Some(decl) = facts.decl_by_id(&SemanticId::Decl(decl_key.clone()))
             && matches!(decl.kind, DeclKind::Global)
         {
-            let name_owner = SemanticId::Name(decl.name.clone().into());
+            let name_owner = SemanticId::Name(decl.name.clone());
             if !owners.contains(&name_owner) {
                 owners.push(name_owner);
             }
@@ -1350,7 +1355,7 @@ impl<'a> InferVm<'a> {
             && let Some(facts) = self.model.file_facts_of(decl_key.file_id)
             && let Some(decl) = facts.decl_by_id(&SemanticId::Decl(decl_key.clone()))
         {
-            let name_owner = SemanticId::Name(decl.name.clone().into());
+            let name_owner = SemanticId::Name(decl.name.clone());
             let members = self.model.members_of_owner(&name_owner);
             let member = match key {
                 LuaMemberKey::Name(name) => members.into_iter().find(|m| &m.name == name),
@@ -1390,18 +1395,11 @@ impl<'a> InferVm<'a> {
                 receiver: receiver_ty,
             };
         }
-        // Named table literals / declared class instances return nil for missing keys (Lua
-        // member-index semantics), not Unknown; `t.missing` / `other.extra` should not
-        // degrade to "cannot infer". For empty table literals with no known member shape,
-        // still return Unknown because whether such fields are missing cannot be decided
-        // from the type side, and nil would treat not-yet-initialized members as definitely
-        // missing (issue 600).
-        let missing_is_known = match &owner.ty {
-            LuaType::TableConst(_) => Self::table_literal_has_members(self.model, &owner.ty),
-            LuaType::Ref(_) | LuaType::Def(_) | LuaType::Object(_) => true,
-            _ => false,
-        };
-        if missing_is_known {
+        // Only named types have a closed member surface where a missing key is
+        // definitely `nil`. Table literals and structural table types are open:
+        // their fields may be added later or the inferred shape may be incomplete,
+        // so a missing key is `Unknown`, not the worst-case `nil`.
+        if self.model.has_closed_member_surface(&owner.ty) {
             return Value::plain(LuaType::Nil);
         }
         Value::plain(LuaType::Unknown)
@@ -1647,9 +1645,9 @@ impl<'a> InferVm<'a> {
                     let n = args
                         .first()
                         .and_then(|arg| match arg.ty {
-                            LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
-                                Some(i as usize)
-                            }
+                            LuaType::IntegerConst(i)
+                            | LuaType::DocIntegerConst(i)
+                            | LuaType::FlagConst(_, i) => Some(i as usize),
                             _ => None,
                         })
                         .unwrap_or(1)
@@ -2190,7 +2188,7 @@ impl<'a> InferVm<'a> {
             }
         }
         if self.model.file_facts().is_some_and(|facts| !facts.is_meta)
-            && crate::semantic_db::query::closure_can_fall_through(
+            && semantic_db::query::closure_can_fall_through(
                 self.model.db(),
                 self.model.file_id(),
                 &closure,
@@ -2201,9 +2199,9 @@ impl<'a> InferVm<'a> {
         if types.is_empty() {
             LuaType::Unknown
         } else if types.len() == 1 {
-            types.pop().expect("len checked")
+            super::return_value_type(types.pop().expect("len checked"))
         } else {
-            LuaType::from_vec(types)
+            super::return_value_type(LuaType::from_vec(types))
         }
     }
 
@@ -2530,7 +2528,7 @@ impl<'a> InferVm<'a> {
         model: &SemanticModel,
         table: &InFiled<rowan::TextRange>,
     ) -> Option<LuaFunctionType> {
-        let metatable_ty = table_metatable_type(model, table)?;
+        let metatable_ty = metatable_type(model, None, Some(table))?;
         let call_info =
             model.member_info(&metatable_ty, &LuaMemberKey::Name(SmolStr::new("__call")))?;
         let call_file = call_info.file_id?;
@@ -2750,22 +2748,6 @@ impl<'a> InferVm<'a> {
         ))
     }
 
-    /// Multi-return projection: a single return keeps its type; multiple / variadic returns
-    /// are packed as `Variadic::Multi`.
-    fn return_types_lua(&self, returns: &[LuaSyntaxId], scope: &DocTypeScope) -> LuaType {
-        if returns.is_empty() {
-            return LuaType::Unknown;
-        }
-        let mut types = returns
-            .iter()
-            .map(|syntax| self.model.project_doc_type_in_scope(*syntax, scope))
-            .collect::<Vec<_>>();
-        if types.len() == 1 {
-            return types.pop().unwrap_or(LuaType::Unknown);
-        }
-        LuaType::Variadic(Rc::new(VariadicType::Multi(types)))
-    }
-
     /// `---@return_overload` multi-return slot merge (union across rows, missing slots
     /// filled with nil).
     fn return_overload_types_lua(
@@ -2775,7 +2757,9 @@ impl<'a> InferVm<'a> {
         bindings: Option<&unify::TplBindings>,
     ) -> LuaType {
         if docs.return_overload_rows.is_empty() {
-            return self.return_types_lua(&docs.returns, scope);
+            return self
+                .model
+                .project_return_types_in_scope(&docs.returns, scope);
         }
 
         fn flatten_row_types(
@@ -2874,9 +2858,9 @@ impl<'a> InferVm<'a> {
                 };
                 match ty {
                     LuaType::Union(union) => {
-                        for member in union.into_vec() {
-                            if !components.contains(&member) {
-                                components.push(member);
+                        for member in union.iter() {
+                            if !components.contains(member) {
+                                components.push(member.clone());
                             }
                         }
                     }
@@ -2887,11 +2871,7 @@ impl<'a> InferVm<'a> {
                     }
                 }
             }
-            if components.len() == 1 {
-                slots.push(components.pop().expect("len checked"));
-            } else {
-                slots.push(LuaType::Union(Rc::new(LuaUnionType::from_vec(components))));
-            }
+            slots.push(LuaType::union(components));
         }
 
         if has_variadic {
@@ -2909,9 +2889,9 @@ impl<'a> InferVm<'a> {
                 if let Some(base) = tail {
                     match base {
                         LuaType::Union(union) => {
-                            for member in union.into_vec() {
-                                if !tail_components.contains(&member) {
-                                    tail_components.push(member);
+                            for member in union.iter() {
+                                if !tail_components.contains(member) {
+                                    tail_components.push(member.clone());
                                 }
                             }
                         }
@@ -2925,11 +2905,7 @@ impl<'a> InferVm<'a> {
                     tail_components.push(LuaType::Nil);
                 }
             }
-            let tail_ty = if tail_components.len() == 1 {
-                tail_components.pop().expect("len checked")
-            } else {
-                LuaType::Union(Rc::new(LuaUnionType::from_vec(tail_components)))
-            };
+            let tail_ty = LuaType::union(tail_components);
             slots.push(LuaType::Variadic(Rc::new(VariadicType::Base(tail_ty))));
         }
 
@@ -3328,6 +3304,7 @@ fn constructor_return_instance(class_ty: &LuaType, generics: &[GenericTpl]) -> L
 pub(crate) fn widen_const(ty: &LuaType) -> LuaType {
     match ty {
         LuaType::StringConst(_) | LuaType::DocStringConst(_) => LuaType::String,
+        LuaType::FlagConst(id, _) => LuaType::Ref(id.clone()),
         LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_) => LuaType::Integer,
         _ => ty.clone(),
     }
@@ -3507,13 +3484,7 @@ pub(crate) fn replace_self_type(ty: &LuaType, self_ty: &LuaType) -> LuaType {
                 })
                 .collect(),
         ))),
-        Union(union) => Union(Rc::new(LuaUnionType::from_vec(
-            union
-                .into_vec()
-                .iter()
-                .map(|t| replace_self_type(t, self_ty))
-                .collect(),
-        ))),
+        Union(union) => LuaType::union(union.iter().map(|t| replace_self_type(t, self_ty))),
         Intersection(intersection) => Intersection(Rc::new(LuaIntersectionType::new(
             intersection
                 .get_types()
@@ -3597,13 +3568,9 @@ fn resolve_function_ret_defaults(ty: &LuaType, fun: &LuaFunctionType) -> LuaType
             }
             ty.clone()
         }
-        LuaType::Union(union) => LuaType::Union(Rc::new(LuaUnionType::from_vec(
-            union
-                .into_vec()
-                .iter()
-                .map(|t| resolve_function_ret_defaults(t, fun))
-                .collect(),
-        ))),
+        LuaType::Union(union) => {
+            LuaType::union(union.iter().map(|t| resolve_function_ret_defaults(t, fun)))
+        }
         LuaType::Variadic(variadic) => {
             let resolved = match variadic.as_ref() {
                 VariadicType::Base(base) => {
@@ -3640,7 +3607,7 @@ fn primitive_accepts_const(param: &LuaType, arg: &LuaType) -> bool {
         ) | (
             LuaType::Boolean,
             LuaType::BooleanConst(_) | LuaType::DocBooleanConst(_)
-        )
+        ) | (LuaType::Integer | LuaType::Number, LuaType::FlagConst(..))
     )
 }
 
@@ -3701,6 +3668,37 @@ pub(crate) fn unify_call_bindings(
     bindings: &mut unify::TplBindings,
 ) -> bool {
     use LuaType::*;
+    if let Some(value) = arg.as_integer_const() {
+        if let Some(expected) = param.as_integer_const()
+            && (matches!(arg, FlagConst(..)) || matches!(param, FlagConst(..)))
+        {
+            return expected == value;
+        }
+        if let Some(flags) = model.display_flag_enum(param) {
+            return flags.contains(value);
+        }
+    }
+    // Concrete masks use the same subset check as assignments. Unifying
+    // unions by position or accepting just one arm loses invalid alternatives.
+    if let (Array(expected), Array(actual)) = (param, arg)
+        && !param.contain_tpl()
+        && model.has_flag_branch(actual.get_base())
+    {
+        return model.type_check_subtype(actual.get_base(), expected.get_base());
+    }
+    if matches!(arg, Ref(_) | Def(_) | Generic(_) | Union(_)) {
+        if (model.has_flag_branch(param) || model.display_flag_enum(param).is_some())
+            && !param.contain_tpl()
+        {
+            return model.type_check_subtype(arg, param);
+        }
+        if matches!(param, Integer | Number | Union(_))
+            && !param.contain_tpl()
+            && expand_alias_head(model, arg).is_some_and(|ty| model.has_flag_branch(&ty))
+        {
+            return model.type_check_subtype(arg, param);
+        }
+    }
     match param {
         Unknown | Any => true,
         TplRef(tpl) => {
@@ -4116,7 +4114,11 @@ pub(crate) fn unify_call_bindings(
     }
 }
 
-pub(crate) fn score_param_match(param_ty: &LuaType, arg_ty: &LuaType) -> i32 {
+pub(crate) fn score_param_match(
+    model: &SemanticModel,
+    param_ty: &LuaType,
+    arg_ty: &LuaType,
+) -> i32 {
     use LuaType::*;
     match (param_ty, arg_ty) {
         (DocFunction(_), DocFunction(_)) => 100,
@@ -4126,12 +4128,25 @@ pub(crate) fn score_param_match(param_ty: &LuaType, arg_ty: &LuaType) -> i32 {
         (IntegerConst(a), DocIntegerConst(b)) if a == b => 200,
         (DocIntegerConst(a), IntegerConst(b)) if a == b => 200,
         (DocIntegerConst(a), DocIntegerConst(b)) if a == b => 200,
+        (a, b) if a.same_integer_value(b) => 200,
         (StringConst(a), StringConst(b)) if a == b => 200,
         (StringConst(a), DocStringConst(b)) if a == b => 200,
         (DocStringConst(a), StringConst(b)) if a == b => 200,
         (DocStringConst(a), DocStringConst(b)) if a == b => 200,
         (Variadic(_), _) => 2,
         (a, b) if a == b => 80,
+        // A compatible mask is more specific than integer. Prefer an exact
+        // enum match, including through aliases, over a wider flag type.
+        (Ref(_) | Def(_), _)
+            if let Some(target) = model.display_flag_enum(param_ty)
+                && let Some(source) = model.display_flag_enum(arg_ty) =>
+        {
+            if target.id == source.id {
+                80
+            } else {
+                60
+            }
+        }
         _ => 20,
     }
 }
@@ -4220,11 +4235,23 @@ fn callback_fun_from_param(model: &SemanticModel, ty: &LuaType) -> Option<LuaFun
 }
 
 /// Closure param type: compile the "call that wraps this closure" and run it, then read the
-/// param environment.
+/// param environment. This starts a fresh evaluation: from inside one, use `closure_param_in`.
 pub fn closure_param_vm(
     model: &SemanticModel,
     closure_syntax: LuaSyntaxId,
     param_index: usize,
+) -> LuaType {
+    closure_param_in(model, closure_syntax, param_index, HashSet::new())
+}
+
+/// `closure_param_vm` inside an evaluation: `computing` carries over, as the wrapping call can
+/// read the very member this parameter is being asked for. The nested run gets its own copy:
+/// a guard covers what is being evaluated now, so what it adds ends with it.
+fn closure_param_in(
+    model: &SemanticModel,
+    closure_syntax: LuaSyntaxId,
+    param_index: usize,
+    computing: HashSet<SemanticId>,
 ) -> LuaType {
     let Some(tree) = model.syntax_tree() else {
         return LuaType::Unknown;
@@ -4247,6 +4274,7 @@ pub fn closure_param_vm(
     compile(LuaExpr::CallExpr(call_expr), model.file_id(), &mut code);
     code.push(Instr::Result);
     let mut vm = InferVm::new(model, &code);
+    vm.computing = computing;
     let _ = vm.run();
     vm.closure_params
         .get(&(closure_syntax, param_index))
@@ -4369,10 +4397,12 @@ fn type_fully_covered_by(model: &SemanticModel, ty: &LuaType, target: &LuaType) 
             | LuaType::DocStringConst(_)
             | LuaType::IntegerConst(_)
             | LuaType::DocIntegerConst(_)
+            | LuaType::FlagConst(..)
     ) {
+        let same = |value: &LuaType| value == target || value.same_integer_value(target);
         return match ty {
-            LuaType::Union(union) => union.into_vec().iter().all(|c| c == target),
-            other => other == target,
+            LuaType::Union(union) => union.iter().all(same),
+            other => same(other),
         };
     }
 
@@ -4447,6 +4477,7 @@ pub(crate) fn binary_type(
     op: BinaryOperator,
     left: &LuaType,
     right: &LuaType,
+    operands: Option<(LuaSyntaxId, LuaSyntaxId)>,
 ) -> LuaType {
     use BinaryOperator::*;
     // Operator-overload dispatch: check the left operand first, then the right operand.
@@ -4499,7 +4530,8 @@ pub(crate) fn binary_type(
                             | LuaType::DocIntegerConst(_)
                             | LuaType::StringConst(_)
                             | LuaType::DocStringConst(_)
-                    ) && matches!(left_truthy, LuaType::Ref(_) | LuaType::Def(_));
+                    ) && matches!(left_truthy, LuaType::Ref(_) | LuaType::Def(_))
+                        && model.display_flag_enum(&left_truthy).is_none();
                 if type_fully_covered_by(model, &right, &left_truthy) || right_is_enum_literal {
                     left_truthy
                 } else {
@@ -4509,12 +4541,59 @@ pub(crate) fn binary_type(
                 }
             }
         }
+        OpBOr | OpBAnd | OpBXor | OpShl | OpShr
+            if model.display_flag_enum(left).is_some()
+                || model.display_flag_enum(&right).is_some() =>
+        {
+            let operand = |ty: &LuaType, id: Option<LuaSyntaxId>| {
+                if !matches!(
+                    ty,
+                    LuaType::FlagConst(..) | LuaType::Ref(_) | LuaType::Def(_)
+                ) && let Some(expr) = id
+                    .and_then(|id| id.to_node(model.syntax_tree()?))
+                    .and_then(LuaExpr::cast)
+                {
+                    model.mask_operand(&expr, ty.clone())
+                } else {
+                    ty.clone()
+                }
+            };
+            let left = &operand(left, operands.map(|pair| pair.0));
+            let right = operand(&right, operands.map(|pair| pair.1));
+            let integer =
+                |ty: &LuaType| ty.as_integral_value().is_some() || integer_operand(model, ty);
+            if !integer(left) || !integer(&right) {
+                return LuaType::Unknown;
+            }
+            let value = left
+                .as_integral_value()
+                .zip(right.as_integral_value())
+                .and_then(|(a, b)| semantic_model::flags::bitwise(op, a, b));
+            if matches!(op, OpBOr | OpBAnd | OpBXor)
+                && let Some(flags) = model.bitwise_flag_mask(op, left, &right)
+            {
+                return match value {
+                    Some(n) => LuaType::FlagConst(flags.id.clone(), n),
+                    None => LuaType::Ref(flags.id.clone()),
+                };
+            }
+            value.map(LuaType::IntegerConst).unwrap_or(LuaType::Integer)
+        }
         OpConcat => LuaType::String,
         OpLt | OpLe | OpGt | OpGe | OpEq | OpNe => {
+            // A flag local can change before the next iteration. Its initializer
+            // alone cannot prove that a loop condition is constant.
+            if (matches!(left, LuaType::FlagConst(..)) || matches!(right, LuaType::FlagConst(..)))
+                && model
+                    .flow_tree()
+                    .is_some_and(|tree| tree.has_complex_control())
+            {
+                return LuaType::Boolean;
+            }
             // Integer-const comparison folding: `1 < 2` stays BooleanConst (consistent with
             // the old path).
             if let (Some(left_i), Some(right_i)) =
-                (integer_const_value(left), integer_const_value(&right))
+                (left.as_integer_const(), right.as_integer_const())
             {
                 let result = match op {
                     OpLt => left_i < right_i,
@@ -4539,15 +4618,14 @@ pub(crate) fn binary_type(
             // Integer-const folding: `1 + 1` stays IntegerConst (consistent with deep-chain
             // tests and the old path).
             if let (Some(left_i), Some(right_i)) =
-                (integer_const_value(left), integer_const_value(&right))
+                (left.as_integer_const(), right.as_integer_const())
             {
-                let value =
-                    crate::semantic_db::types::checked_integer_arithmetic(op, left_i, right_i);
+                let value = semantic_db::types::checked_integer_arithmetic(op, left_i, right_i);
                 return value.map(LuaType::IntegerConst).unwrap_or(LuaType::Number);
             }
             // Addition like `integer + 1` (one side is the integer base type, the other is an
             // integer literal) still stays integer.
-            if integer_operand(left) && integer_operand(&right) {
+            if integer_operand(model, left) && integer_operand(model, &right) {
                 LuaType::Integer
             } else {
                 LuaType::Number
@@ -4558,16 +4636,16 @@ pub(crate) fn binary_type(
                 LuaType::Any
             } else if matches!(op, OpDiv)
                 && let (Some(left), Some(right)) =
-                    (integer_const_value(left), integer_const_value(&right))
+                    (left.as_integer_const(), right.as_integer_const())
                 && right != 0
             {
                 // Lua `/` converts both operands to floating-point before division.
-                crate::semantic_db::types::checked_integer_arithmetic(op, left, right)
+                semantic_db::types::checked_integer_arithmetic(op, left, right)
                     .map(LuaType::IntegerConst)
                     .unwrap_or(LuaType::Number)
             } else if matches!(op, OpIDiv | OpMod)
-                && integer_operand(left)
-                && integer_operand(&right)
+                && integer_operand(model, left)
+                && integer_operand(model, &right)
             {
                 LuaType::Integer
             } else {
@@ -4794,13 +4872,11 @@ pub(crate) fn bind_signature_generics(ty: &LuaType, generics: &[GenericTpl]) -> 
                     .collect(),
             )))
         }
-        LuaType::Union(union) => LuaType::Union(Rc::new(LuaUnionType::from_vec(
+        LuaType::Union(union) => LuaType::union(
             union
-                .into_vec()
                 .iter()
-                .map(|component| bind_signature_generics(component, generics))
-                .collect(),
-        ))),
+                .map(|component| bind_signature_generics(component, generics)),
+        ),
         LuaType::Array(array) => LuaType::Array(Rc::new(LuaArrayType::from_base_type(
             bind_signature_generics(array.get_base(), generics),
         ))),
@@ -4864,17 +4940,16 @@ pub(crate) fn bind_signature_generics(ty: &LuaType, generics: &[GenericTpl]) -> 
     }
 }
 
-fn integer_const_value(ty: &LuaType) -> Option<i64> {
+/// Whether an arithmetic operand yields an integer. A nil member does not count: arithmetic on nil
+/// raises, so `integer? - 1` that yields a value yields an integer (`need-check-nil` reports the nil).
+fn integer_operand(model: &SemanticModel, ty: &LuaType) -> bool {
+    let is_integer = |ty: &LuaType| ty.is_integer() || model.display_flag_enum(ty).is_some();
     match ty {
-        LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => Some(*i),
-        _ => None,
-    }
-}
-
-fn integer_operand(ty: &LuaType) -> bool {
-    match ty {
-        LuaType::Union(union) => union.iter().all(LuaType::is_integer),
-        _ => ty.is_integer(),
+        LuaType::Union(union) => {
+            let mut values = union.iter().filter(|ty| !ty.is_nil()).peekable();
+            values.peek().is_some() && values.all(is_integer)
+        }
+        _ => is_integer(ty),
     }
 }
 
@@ -4889,20 +4964,33 @@ fn is_enum_like_dynamic_key(model: &SemanticModel, ty: &LuaType) -> bool {
 }
 
 /// Unary operation (including operator overloads unm/len).
-fn unary_type(
+pub(crate) fn unary_type(
     model: &SemanticModel,
     op: emmylua_parser::UnaryOperator,
     operand: &LuaType,
 ) -> LuaType {
     use emmylua_parser::UnaryOperator::*;
     if op == OpLen {
-        return length_type(model, operand).unwrap_or_else(|| operand.clone());
+        return length_type(model, operand).unwrap_or_else(|| raised_on_nil(operand));
+    }
+    if op == OpBNot
+        && let Some(flags) = model.display_flag_enum(operand)
+    {
+        if let Some(value) = operand.as_integral_value() {
+            return LuaType::IntegerConst(!value);
+        }
+        // A complement sets every bit outside a partial mask. It can still
+        // be used as the right-hand operand of a clearing operation.
+        if flags.mask != -1 {
+            return LuaType::Integer;
+        }
     }
     if op == OpUnm {
         if let Some(ty) = model.operator_type("unm", operand) {
             return ty;
         }
         match operand {
+            LuaType::FlagConst(_, n) => return LuaType::IntegerConst(n.wrapping_neg()),
             LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
                 return value
                     .checked_neg()
@@ -4910,21 +4998,37 @@ fn unary_type(
                     .unwrap_or(LuaType::Number);
             }
             LuaType::FloatConst(value) => return LuaType::FloatConst(-value),
+            _ if model.display_flag_enum(operand).is_some() => return LuaType::Integer,
             _ => {}
         }
+        return raised_on_nil(operand);
     }
     operand.clone()
+}
+
+/// The operand of `#` or `-` where the result is not resolved further. Both raise on nil, so a
+/// result is never nil (`need-check-nil` reports the operand, undefined-field a missing member):
+/// a nullable union loses its nil, a bare nil leaves nothing known.
+fn raised_on_nil(operand: &LuaType) -> LuaType {
+    match operand {
+        LuaType::Union(_) | LuaType::Nil if operand.is_nullable() => {
+            remove_nil_from_type(operand.clone())
+        }
+        _ => operand.clone(),
+    }
 }
 
 /// Resolve only the outer operand shape. Expanding array elements or restarting
 /// the recursive alias evaluator here can lose flow bounds or grow aliases forever.
 fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
-    let operand = crate::semantic_model::type_eval::expand_alias_branches(model, operand)?;
+    let operand = semantic_model::type_eval::expand_alias_branches(model, operand)?;
     let mut pending = vec![operand];
     let mut results = Vec::new();
     while let Some(ty) = pending.pop() {
         if let LuaType::Union(union) = ty {
-            pending.extend(union.into_vec());
+            pending.extend(union.iter().cloned());
+        } else if ty.is_nil() {
+            // `#nil` raises: a nullable operand's length is the length of the rest (need-check-nil reports it).
         } else if ty.is_table() || ty.is_object() || ty.is_string() {
             results.push(LuaType::Integer);
         } else {
@@ -4999,11 +5103,7 @@ fn remove_false_from_type(ty: LuaType) -> LuaType {
                     other => Some(other),
                 })
                 .collect::<Vec<_>>();
-            match types.len() {
-                0 => LuaType::Never,
-                1 => types.into_iter().next().unwrap_or(LuaType::Never),
-                _ => LuaType::Union(Rc::new(LuaUnionType::from_vec(types))),
-            }
+            LuaType::union(types)
         }
         // Mirror `remove_nil_from_type`: for `assert(f())` the first value of a
         // multi-return is the one whose falsy result aborts the call.
@@ -5039,12 +5139,12 @@ fn merge(a: LuaType, b: LuaType) -> LuaType {
     }
     let mut types = Vec::new();
     match &a {
-        LuaType::Union(union) => types.extend(union.into_vec()),
+        LuaType::Union(union) => types.extend(union.iter().cloned()),
         _ => types.push(a),
     }
     match &b {
-        LuaType::Union(union) => types.extend(union.into_vec()),
+        LuaType::Union(union) => types.extend(union.iter().cloned()),
         _ => types.push(b),
     }
-    LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
+    LuaType::union(types)
 }

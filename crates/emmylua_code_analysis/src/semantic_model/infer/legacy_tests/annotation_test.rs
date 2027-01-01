@@ -420,6 +420,22 @@ mod test {
     }
 
     #[test]
+    fn test_table_argument_not_accepted_for_primitive_union_param() {
+        let mut ws = VirtualWorkspace::new();
+        let source = r#"
+            ---@param x? number
+            ---@return string
+            function needs_number(x) return "" end
+            RESULT = needs_number({})
+        "#;
+        ws.def(source);
+
+        let ty = ws.expr_ty("RESULT");
+        assert_eq!(ws.humanize_type(ty), "unknown");
+        assert!(!ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, source,));
+    }
+
+    #[test]
     fn test_optional_union_parameter_keeps_generic_binding() {
         let mut ws = VirtualWorkspace::new();
 

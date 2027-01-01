@@ -12,7 +12,7 @@ use crate::{
     GenericParam, GenericTplId, LuaAliasCallType, LuaArrayType, LuaConditionalType,
     LuaFunctionType, LuaGenericType, LuaInstanceType, LuaIntersectionType, LuaMappedType,
     LuaMultiLineUnion, LuaObjectType, LuaStringTplType, LuaTupleStatus, LuaTupleType, LuaType,
-    LuaUnionType, VariadicType,
+    VariadicType,
 };
 
 pub type TplBindings = HashMap<GenericTplId, LuaType>;
@@ -30,7 +30,7 @@ pub fn unify_bindings(param: &LuaType, arg: &LuaType, bindings: &mut TplBindings
             }
             let tpl_id = tpl.get_tpl_id();
             match bindings.get(&tpl_id) {
-                Some(existing) => existing == arg,
+                Some(existing) => existing == arg || existing.same_integer_value(arg),
                 None => {
                     bindings.insert(tpl_id, arg.clone());
                     true
@@ -250,13 +250,7 @@ pub fn unify_bindings(param: &LuaType, arg: &LuaType, bindings: &mut TplBindings
             (VariadicType::Multi(_), _) => false,
         },
         // Fallback: matching param/arg types are ok; unknown/any actual args are ok.
-        _ => {
-            if matches!(arg, Unknown | Any) {
-                true
-            } else {
-                param == arg
-            }
-        }
+        _ => matches!(arg, Unknown | Any) || param == arg || param.same_integer_value(arg),
     }
 }
 
@@ -309,14 +303,7 @@ pub fn substitute(ty: &LuaType, bindings: &TplBindings) -> LuaType {
                 Some(fun.get_generic_params().to_vec()),
             )))
         }
-        Union(union) => {
-            let types = union
-                .into_vec()
-                .iter()
-                .map(|t| substitute(t, bindings))
-                .collect();
-            Union(Rc::new(LuaUnionType::from_vec(types)))
-        }
+        Union(union) => LuaType::union(union.iter().map(|t| substitute(t, bindings))),
         Generic(generic) => Generic(Rc::new(LuaGenericType::new(
             generic.get_base_type_id(),
             generic

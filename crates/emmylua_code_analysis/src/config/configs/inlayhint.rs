@@ -59,6 +59,22 @@ pub struct EmmyrcInlayHint {
     #[serde(default = "default_false")]
     #[schemars(extend("x-vscode-setting" = true))]
     pub enum_param_hint: bool,
+    /// Show a hint after `end` identifying a long function / if / loop block.
+    ///
+    /// Example:
+    ///
+    /// ```lua
+    /// if ready then
+    ///     -- many lines...
+    /// end -- `if ready`
+    /// ```
+    #[serde(default = "default_true")]
+    #[schemars(extend("x-vscode-setting" = true))]
+    pub end_hint: bool,
+    /// Minimum number of lines before an `end` hint is shown.
+    #[serde(default = "default_end_hint_min_lines")]
+    #[schemars(extend("x-vscode-setting" = true))]
+    pub end_hint_min_lines: usize,
 }
 
 impl Default for EmmyrcInlayHint {
@@ -71,6 +87,8 @@ impl Default for EmmyrcInlayHint {
             override_hint: default_true(),
             meta_call_hint: default_true(),
             enum_param_hint: default_false(),
+            end_hint: default_true(),
+            end_hint_min_lines: default_end_hint_min_lines(),
         }
     }
 }
@@ -81,4 +99,8 @@ fn default_true() -> bool {
 
 fn default_false() -> bool {
     false
+}
+
+fn default_end_hint_min_lines() -> usize {
+    25
 }
