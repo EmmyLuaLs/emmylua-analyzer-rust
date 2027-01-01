@@ -462,7 +462,7 @@ pub(super) fn substitute_class_generics_in_function(
         fun.is_variadic(),
         fun.get_params()
             .iter()
-            .map(|(name, ty)| (name.clone(), ty.as_ref().map(&substitute)))
+            .map(|(name, ty)| (name.clone(), ty.as_ref().map(substitute)))
             .collect(),
         substitute(fun.get_ret()),
         Some(fun.get_generic_params().to_vec()),

@@ -11,7 +11,7 @@ use crate::semantic_model::type_eval::{
     bind_class_doc_tpls, bind_class_generic_names, class_generic_definition, class_generic_map,
     substitute_named_refs, with_expanded_alias,
 };
-use crate::{FileId, GenericTplId, InFiled, LuaMemberKey, LuaObjectType, LuaType, LuaTypeDeclId};
+use crate::{FileId, InFiled, LuaMemberKey, LuaObjectType, LuaType, LuaTypeDeclId};
 use crate::{Member, semantic_db::facts::FileFacts};
 use smol_str::SmolStr;
 
