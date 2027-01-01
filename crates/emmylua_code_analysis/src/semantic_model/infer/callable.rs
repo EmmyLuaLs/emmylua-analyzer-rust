@@ -3,9 +3,7 @@
 use super::vm::{InferVm, expand_callable_types_in_model};
 use crate::semantic_model::infer::overload;
 use crate::semantic_model::infer::unify::TplBindings;
-use crate::semantic_model::type_eval::{
-    class_generic_map, substitute_named_refs, substitute_named_refs_in_function,
-};
+use crate::semantic_model::type_eval::{class_generic_map, substitute_named_refs_in_function};
 use crate::semantic_model::{SemanticModel, member};
 use crate::{DeclKind, FileId, LuaFunctionType, LuaMemberKey, LuaType, SemanticId};
 #[derive(Debug, Clone, Default)]
