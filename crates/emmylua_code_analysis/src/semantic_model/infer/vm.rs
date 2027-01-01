@@ -45,7 +45,7 @@ use super::overload::{
     CallArg, call_operator_self_type, match_call_candidate, pcall_callback_ret, pcall_return_type,
     select_callable, select_callable_partial,
 };
-use super::unify;
+use super::{return_value_type, unify};
 use crate::semantic_model::SemanticModel;
 use crate::{
     LuaAliasCallType, LuaConditionalType, LuaInstanceType, LuaIntersectionType, LuaMappedType,
@@ -2199,9 +2199,9 @@ impl<'a> InferVm<'a> {
         if types.is_empty() {
             LuaType::Unknown
         } else if types.len() == 1 {
-            super::return_value_type(types.pop().expect("len checked"))
+            return_value_type(types.pop().expect("len checked"))
         } else {
-            super::return_value_type(LuaType::from_vec(types))
+            return_value_type(LuaType::from_vec(types))
         }
     }
 
