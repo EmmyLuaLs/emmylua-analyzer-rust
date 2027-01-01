@@ -1,33 +1,14 @@
-use emmylua_code_analysis::LuaDeclId;
-use emmylua_parser::{
-    LuaAstNode, LuaClosureExpr, LuaIndexKey, LuaSyntaxId, LuaSyntaxKind, LuaTableExpr,
-};
+use emmylua_parser::{LuaAstNode, LuaClosureExpr, LuaSyntaxId, LuaSyntaxKind, LuaTableExpr};
 use lsp_types::SymbolKind;
 
 use super::builder::{DocumentSymbolBuilder, LuaSymbol};
 
-pub fn build_closure_expr_symbol(
-    builder: &mut DocumentSymbolBuilder,
-    closure: LuaClosureExpr,
-    parent_id: LuaSyntaxId,
-) -> Option<LuaSyntaxId> {
-    let parent_kind = closure.syntax().parent().map(|parent| parent.kind().into());
-    let convert_parent_to_function = matches!(
-        parent_kind,
-        Some(LuaSyntaxKind::TableFieldAssign | LuaSyntaxKind::TableFieldValue)
-    );
-    let needs_own_symbol = match parent_kind {
-        Some(LuaSyntaxKind::LocalFuncStat | LuaSyntaxKind::FuncStat) => false,
-        Some(_) if convert_parent_to_function => false,
-        _ => true,
-    };
-
+pub fn closure_param_detail(closure: &LuaClosureExpr) -> Option<String> {
     let param_list = closure.get_params_list()?;
-    let params: Vec<_> = param_list.get_params().collect();
     let detail_text = format!(
         "({})",
-        params
-            .iter()
+        param_list
+            .get_params()
             .map(|param| {
                 if param.is_dots() {
                     "...".to_string()
@@ -42,8 +23,26 @@ pub fn build_closure_expr_symbol(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let detail = Some(detail_text.clone());
+    Some(detail_text)
+}
 
+pub fn build_closure_expr_symbol(
+    builder: &mut DocumentSymbolBuilder,
+    closure: LuaClosureExpr,
+    parent_id: LuaSyntaxId,
+) -> LuaSyntaxId {
+    let parent_kind = closure.syntax().parent().map(|parent| parent.kind().into());
+    let convert_parent_to_function = matches!(
+        parent_kind,
+        Some(LuaSyntaxKind::TableFieldAssign | LuaSyntaxKind::TableFieldValue)
+    );
+    let needs_own_symbol = match parent_kind {
+        Some(LuaSyntaxKind::LocalFuncStat | LuaSyntaxKind::FuncStat) => false,
+        Some(_) if convert_parent_to_function => false,
+        _ => true,
+    };
+
+    let detail = closure_param_detail(&closure);
     let mut effective_parent = parent_id;
 
     if needs_own_symbol {
@@ -57,30 +56,35 @@ pub fn build_closure_expr_symbol(
         effective_parent =
             builder.add_node_symbol(closure.syntax().clone(), symbol, Some(parent_id));
     } else if convert_parent_to_function {
-        let detail_clone = detail.clone();
         builder.with_symbol_mut(&parent_id, |symbol| {
             symbol.set_kind(SymbolKind::FUNCTION);
-            symbol.set_detail(detail_clone);
-        })?;
+            symbol.set_detail(detail.clone());
+        });
     }
 
-    let file_id = builder.get_file_id();
-    for param in params {
-        let decl_id = LuaDeclId::new(file_id, param.get_position());
-        let decl = builder.get_decl(&decl_id)?;
-        let typ = builder.get_type(decl_id.into());
-        let desc = builder.get_symbol_kind_and_detail(Some(&typ));
-        let symbol = LuaSymbol::new(
-            decl.get_name().to_string(),
-            desc.1,
-            desc.0,
-            decl.get_range(),
-        );
+    if let Some(param_list) = closure.get_params_list() {
+        for param in param_list.get_params() {
+            let Some(decl_id) = builder.decl_by_offset(param.get_position()) else {
+                continue;
+            };
+            let typ = builder.type_of_decl(&decl_id);
+            let desc = builder.get_symbol_kind_and_detail(Some(&typ));
+            let Some(decl) = builder.decl_by_id(&decl_id) else {
+                continue;
+            };
+            let symbol = LuaSymbol::with_selection_range(
+                decl.name.to_string(),
+                desc.1,
+                desc.0,
+                decl.name_range,
+                decl.name_range,
+            );
 
-        builder.add_node_symbol(param.syntax().clone(), symbol, Some(effective_parent));
+            builder.add_node_symbol(param.syntax().clone(), symbol, Some(effective_parent));
+        }
     }
 
-    Some(effective_parent)
+    effective_parent
 }
 
 pub fn build_table_symbol(
@@ -88,7 +92,7 @@ pub fn build_table_symbol(
     table: LuaTableExpr,
     parent_id: LuaSyntaxId,
     inline_to_parent: bool,
-) -> Option<LuaSyntaxId> {
+) -> LuaSyntaxId {
     let table_id = if inline_to_parent {
         parent_id
     } else {
@@ -104,19 +108,26 @@ pub fn build_table_symbol(
 
     if table.is_object() {
         for field in table.get_fields() {
-            let key = field.get_field_key()?;
-            let str_key = match key {
-                LuaIndexKey::String(key) => key.get_value(),
-                LuaIndexKey::Name(key) => key.get_name_text().to_string(),
-                LuaIndexKey::Integer(i) => i.get_number_value().to_string(),
-                _ => continue,
+            if !field.is_assign_field() {
+                continue;
+            }
+            let Some(key) = field.get_field_key() else {
+                continue;
             };
-
-            let symbol = LuaSymbol::new(str_key, None, SymbolKind::FIELD, field.get_range());
+            let name = key.get_path_part();
+            let range = field.get_range();
+            let selection_range = key.get_range().unwrap_or(range);
+            let symbol = LuaSymbol::with_selection_range(
+                name,
+                None,
+                SymbolKind::FIELD,
+                range,
+                selection_range,
+            );
 
             builder.add_node_symbol(field.syntax().clone(), symbol, Some(table_id));
         }
     }
 
-    Some(table_id)
+    table_id
 }

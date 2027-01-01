@@ -2269,4 +2269,43 @@ end
         let result = format_text(input, LuaLanguageLevel::LuaJIT, &config).formatted;
         assert!(!result.is_empty());
     }
+
+    #[test]
+    fn test_short_function_do_block_nested_statements() {
+        use crate::format_text;
+        use emmylua_parser::LuaLanguageLevel;
+        let config = LuaFormatConfig::default();
+        let input = r#"local callback = || -> do
+  if enabled then
+    enabled = false -- once
+    schedule(|| -> do
+      work()
+    end)
+  end
+
+  for i=1,2 do
+    -- each
+    work(i)
+  end
+end
+"#;
+        let expected = r#"local callback = || -> do
+    if enabled then
+        enabled = false -- once
+        schedule(|| -> do
+            work()
+        end)
+    end
+
+    for i = 1, 2 do
+        -- each
+        work(i)
+    end
+end
+"#;
+        let result = format_text(input, LuaLanguageLevel::LuaJIT, &config).formatted;
+        assert_eq!(result, expected);
+        let again = format_text(&result, LuaLanguageLevel::LuaJIT, &config).formatted;
+        assert_eq!(again, expected);
+    }
 }

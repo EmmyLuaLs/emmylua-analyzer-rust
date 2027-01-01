@@ -144,7 +144,8 @@ fn json_exports_return_overloads_as_structured_rows() {
 
 #[test]
 fn markdown_keeps_plain_and_overload_returns_together() {
-    let md = common::generate_module_markdown("markdown_return_overloads_mixed", MIXED_SOURCE);
+    let md = common::generate_module_markdown("markdown_return_overloads_mixed", MIXED_SOURCE)
+        .replace("\r\n", "\n");
 
     assert!(
         md.contains("**Returns**"),

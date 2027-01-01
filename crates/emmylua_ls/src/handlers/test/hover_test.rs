@@ -6,6 +6,24 @@ mod tests {
     use lsp_types::HoverContents;
 
     #[gtest]
+    fn flags_hover_decomposes_combinations() -> Result<()> {
+        for initializer in ["5", "Seg.A | Seg.C"] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            check!(ws.check_hover(
+                &format!("---@enum (flags) Seg\nlocal Seg = {{ A = 1, C = 4, All = 5 }}\n---@type Seg\nlocal ma<??>sk = {initializer}"),
+                VirtualHoverResult {
+                    value: concat!(
+                        "```lua\nlocal mask: Seg = 5  -- Seg.A | Seg.C\n```\n\n---\n\n",
+                        "| Flag | Mask | State |\n| :--- | ---: | :--- |",
+                        "\n| `A` | 1 | **true** |\n| `C` | 4 | **true** |\n| `All` | 5 | **true** |"
+                    ).to_string(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    #[gtest]
     fn test_hover_generic_index_signature_and_named_field() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
         check!(ws.check_hover(
@@ -1099,6 +1117,369 @@ mod tests {
             "#,
             VirtualHoverResult {
                 value: "\"point\"".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn enum_table_hover_shows_enum_type() -> Result<()> {
+        for annotation in ["---@enum MyEnum", "---@enum (flags) MyEnum"] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            check!(ws.check_hover(
+                &format!(
+                    "{annotation}\nMyEnum = {{\n    AAA = 1,\n    BBB = 2,\n    CCC = 4,\n    DDD = 8\n}}\nlocal x = My<??>Enum.CCC"
+                ),
+                VirtualHoverResult {
+                    value: "```lua\n(global) MyEnum: MyEnum\n```".to_string(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn enum_member_hover_uses_enum_member_kind() -> Result<()> {
+        for source in [
+            "---@enum MyEnum\nMyEnum = {\n    AAA = 1,\n    BBB = 2,\n    CCC = 4,\n    DDD = 8\n}\nlocal x = MyEnum.<??>CCC",
+            "---@enum MyEnum\nMyEnum = {\n    AAA = 1,\n    C<??>CC = 4,\n    DDD = 8\n}",
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            check!(ws.check_hover(
+                source,
+                VirtualHoverResult {
+                    value: "```lua\n(enum member) CCC: MyEnum = 4\n```".to_string(),
+                },
+            ));
+        }
+        // Flag enums keep their value decomposition table alongside the member label.
+        for source in [
+            "---@enum (flags) MyEnum\nMyEnum = {\n    AAA = 1,\n    BBB = 2,\n    CCC = 4,\n    DDD = 8\n}\nlocal x = MyEnum.<??>CCC",
+            "---@enum (flags) MyEnum\nMyEnum = {\n    AAA = 1,\n    C<??>CC = 4,\n    DDD = 8\n}",
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            let (content, position) =
+                ProviderVirtualWorkspace::handle_file_content(source).unwrap();
+            let file_id = ws.def(&content);
+            let result = hover(&ws.analysis, file_id, position).expect("enum member hover");
+            let HoverContents::Markup(content) = result.contents else {
+                panic!("expected markup hover");
+            };
+            assert!(
+                content
+                    .value
+                    .starts_with("```lua\n(enum member) CCC: MyEnum = 4"),
+                "{}",
+                content.value
+            );
+            assert!(
+                content.value.contains("| `CCC` | 4 | **true** |"),
+                "{}",
+                content.value
+            );
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn enum_constructor_in_other_file_resolves_member_hover() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "helper.lua",
+            r#"---@generic T
+---@param input T
+---@return T
+function identity(input)
+end
+"#,
+        );
+        check!(ws.check_hover(
+            r#"---@enum Kind
+local Kind = identity {
+    first = 123,
+}
+local value = Kind.<??>first
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(enum member) first: Kind = 123\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn ordinary_table_hover_keeps_definition_order_and_is_vertical() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(
+            ws.check_hover(
+                r#"local record = {
+    first<??>Field = {
+        alpha = "alpha",
+        beta = "beta",
+    },
+}
+"#,
+                VirtualHoverResult {
+                    value: concat!(
+                        "```lua\n(field) firstField: {\n",
+                        "    alpha: \"alpha\",\n",
+                        "    beta: \"beta\",\n",
+                        "}\n```"
+                    )
+                    .to_string(),
+                },
+            )
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn trailing_table_field_comments_do_not_attach_to_next_field() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        for (field, description) in [("aaa", "hihi"), ("bbb", "ddd")] {
+            let value = if field == "aaa" { 123 } else { 456 };
+            check!(ws.check_hover(
+                &format!(
+                    r#"local x = {{
+    aaa = 123, --hihi
+    bbb = 456, --ddd
+}}
+local value = x.<??>{field}
+"#
+                ),
+                VirtualHoverResult {
+                    value: format!(
+                        "```lua\n(field) {field}: integer = {value}\n```\n\n---\n\n{description}"
+                    )
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn trailing_statement_comment_does_not_attach_to_next_declaration() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local a = 1 -- first
+local <??>b = 2
+"#,
+            VirtualHoverResult {
+                value: "```lua\nlocal b: integer\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn leading_table_field_comment_survives_previous_trailing_comment() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local x = {
+    aaa = 123, --hihi
+    --bbb doc
+    bbb = 456, --ddd
+}
+local value = x.<??>bbb
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) bbb: integer = 456\n```\n\n---\n\nbbb doc".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn dot_function_self_fields_join_owner_table_hover() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let self_hover = r#"local holder = {}
+function holder.first()
+    self.item = {
+        value = 123,
+    }
+end
+function holder.second()
+    local result = <??>self.item[1]
+end
+"#;
+        check!(
+            ws.check_hover(
+                self_hover,
+                VirtualHoverResult {
+                    value: concat!(
+                        "```lua\n{\n",
+                        "    first: function,\n",
+                        "    item: { value: 123 },\n",
+                        "    second: function,\n",
+                        "}\n```"
+                    )
+                    .to_string(),
+                },
+            )
+        );
+        let item_hover = r#"local holder = {}
+function holder.first()
+    self.item = {
+        value = 123,
+    }
+end
+function holder.second()
+    local result = self.<??>item[1]
+end
+"#;
+        check!(ws.check_hover(
+            item_hover,
+            VirtualHoverResult {
+                value: "```lua\n(field) item: {\n    value: 123,\n}\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn class_definition_on_call_initialized_field_attaches_type() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local registry = {}
+---@class registry.Entry
+---@field name string
+---@field count integer
+registry.Entry = buildEntry()
+local <??>entry = registry.Entry
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) Entry: registry.Entry\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn optional_table_hover_is_vertical() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(
+            ws.check_hover(
+                r#"local function pick(flag)
+    if flag then
+        return {
+            first = 1,
+            second = 2,
+        }
+    end
+    return nil
+end
+local <??>value = pick(true)
+"#,
+                VirtualHoverResult {
+                    value: concat!(
+                        "```lua\nlocal value: {\n",
+                        "    first: 1,\n",
+                        "    second: 2,\n",
+                        "}?\n```"
+                    )
+                    .to_string(),
+                },
+            )
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn class_definition_table_cross_file_field_hover() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "defs.lua",
+            r#"---@class Sample
+sample = {}
+sample.first = 1
+"#,
+        );
+        check!(ws.check_hover(
+            r#"local value = sample.<??>first
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) first: integer = 1\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn class_definition_table_cross_file_new_field_hover() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "defs.lua",
+            r#"---@class Sample
+sample = {}
+sample.first = 1
+"#,
+        );
+        check!(ws.check_hover(
+            r#"sample.second = 2
+local value = sample.<??>second
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) second: integer = 2\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn array_field_value_name_hover_shows_variable() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local payload = {}
+handle { "first", <??>payload }
+"#,
+            VirtualHoverResult {
+                value: "```lua\nlocal payload: table\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn member_enum_definition_hover_is_field_and_members_are_enum_members() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local registry = {}
+---@enum Choice
+registry.<??>Choice = {
+    first = 13,
+}
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) Choice: Choice\n```".to_string(),
+            },
+        ));
+        check!(ws.check_hover(
+            r#"local registry = {}
+---@enum Choice
+registry.Choice = {
+    first = 13,
+}
+local value = registry.Choice.<??>first
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(enum member) first: Choice = 13\n```".to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn member_class_definition_hover_is_field() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_hover(
+            r#"local registry = {}
+---@class Entry
+registry.<??>Entry = {
+    name = "entry",
+}
+"#,
+            VirtualHoverResult {
+                value: "```lua\n(field) Entry: Entry\n```".to_string(),
             },
         ));
         Ok(())

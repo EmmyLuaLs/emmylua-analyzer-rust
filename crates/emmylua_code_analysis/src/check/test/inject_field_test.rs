@@ -1051,6 +1051,26 @@ return items
         }
 
         #[test]
+        fn flag_keys_match_integer_fields() {
+            assert_diagnostics(
+                r#"
+                ---@enum (flags) Mode
+                local Bits = { Read = 1, Write = 4 }
+                ---@class Record
+                ---@field [1] string
+                ---@type Record
+                local named = {[Bits.Read] = 'ok'}
+                ---@type {[5]: string}
+                local combined = {[Bits.Read | Bits.Write] = 'ok'}
+                ---@type {[1]: string}
+                local invalid = {[Bits.Read] = false}
+                return named, combined, invalid
+                "#,
+                &[AssignTypeMismatch],
+            );
+        }
+
+        #[test]
         fn test_record_constructors_resolve_integral_float_keys() {
             assert_diagnostics(
                 r#"

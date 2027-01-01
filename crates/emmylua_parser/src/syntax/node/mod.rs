@@ -69,6 +69,7 @@ pub enum LuaAst {
     LuaDocTagType(LuaDocTagType),
     LuaDocTagParam(LuaDocTagParam),
     LuaDocTagReturn(LuaDocTagReturn),
+    LuaDocTagRaises(LuaDocTagRaises),
     LuaDocTagReturnOverload(LuaDocTagReturnOverload),
     LuaDocTagOverload(LuaDocTagOverload),
     LuaDocTagField(LuaDocTagField),
@@ -163,6 +164,7 @@ impl LuaAstNode for LuaAst {
             LuaAst::LuaDocTagType(node) => node.syntax(),
             LuaAst::LuaDocTagParam(node) => node.syntax(),
             LuaAst::LuaDocTagReturn(node) => node.syntax(),
+            LuaAst::LuaDocTagRaises(node) => node.syntax(),
             LuaAst::LuaDocTagReturnOverload(node) => node.syntax(),
             LuaAst::LuaDocTagOverload(node) => node.syntax(),
             LuaAst::LuaDocTagField(node) => node.syntax(),
@@ -267,6 +269,7 @@ impl LuaAstNode for LuaAst {
                 | LuaSyntaxKind::DocTagType
                 | LuaSyntaxKind::DocTagParam
                 | LuaSyntaxKind::DocTagReturn
+                | LuaSyntaxKind::DocTagRaises
                 | LuaSyntaxKind::DocTagReturnOverload
                 | LuaSyntaxKind::DocTagOverload
                 | LuaSyntaxKind::DocTagField
@@ -388,6 +391,9 @@ impl LuaAstNode for LuaAst {
             LuaSyntaxKind::DocTagParam => LuaDocTagParam::cast(syntax).map(LuaAst::LuaDocTagParam),
             LuaSyntaxKind::DocTagReturn => {
                 LuaDocTagReturn::cast(syntax).map(LuaAst::LuaDocTagReturn)
+            }
+            LuaSyntaxKind::DocTagRaises => {
+                LuaDocTagRaises::cast(syntax).map(LuaAst::LuaDocTagRaises)
             }
             LuaSyntaxKind::DocTagReturnOverload => {
                 LuaDocTagReturnOverload::cast(syntax).map(LuaAst::LuaDocTagReturnOverload)

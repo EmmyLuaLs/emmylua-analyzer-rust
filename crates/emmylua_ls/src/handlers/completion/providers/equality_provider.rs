@@ -45,7 +45,17 @@ fn complete_provider(builder: &mut CompletionBuilder) -> Option<ProviderDecision
     Some(ProviderDecision::Continue)
 }
 
+fn is_operator(token: LuaTokenKind) -> bool {
+    matches!(
+        token,
+        LuaTokenKind::TkBitOr | LuaTokenKind::TkEq | LuaTokenKind::TkNe | LuaTokenKind::TkAssign
+    )
+}
+
 fn supports_provider(builder: &CompletionBuilder) -> bool {
+    if is_operator(builder.trigger_token.kind().into()) {
+        return true;
+    }
     let token = builder.trigger_token.clone();
     let Some(mut parent_node) = token.parent() else {
         return false;
@@ -74,16 +84,39 @@ fn supports_provider(builder: &CompletionBuilder) -> bool {
 fn get_token_should_type(builder: &CompletionBuilder) -> Option<Vec<LuaType>> {
     let token = builder.trigger_token.clone();
     let mut parent_node = token.parent()?;
-    if let Some(node) = token.prev_token()?.parent() {
+    let previous = token.prev_token()?.parent();
+    // Without whitespace in `mask|` or `mask==`, the previous token belongs
+    // to the operand. Only try the operator's parent for a flag context.
+    if is_operator(token.kind().into())
+        && previous.as_ref() != Some(&parent_node)
+        && let Some(context) = LuaAst::cast(parent_node.clone())
+        && let Some(types) = expected_types(builder, context)
+        && types
+            .iter()
+            .any(|ty| builder.semantic_model.display_flag_enum(ty).is_some())
+    {
+        return Some(types);
+    }
+    if let Some(node) = previous {
         parent_node = node;
     } else if LuaLiteralExpr::can_cast(parent_node.kind().into()) {
         parent_node = parent_node.parent()?;
     }
 
-    match LuaAst::cast(parent_node)? {
+    expected_types(builder, LuaAst::cast(parent_node)?)
+}
+
+fn expected_types(builder: &CompletionBuilder, context: LuaAst) -> Option<Vec<LuaType>> {
+    match context {
         LuaAst::LuaBinaryExpr(binary_expr) => {
             let op_token = binary_expr.get_op_token()?;
             let op = op_token.get_op();
+            if op == BinaryOperator::OpBOr {
+                let left = binary_expr.get_left_expr()?;
+                let ty = expr_should_type(builder, &left).get_result_slot_type(0)?;
+                let flags = builder.semantic_model.display_flag_enum(&ty)?;
+                return Some(vec![LuaType::Ref(flags.id.clone())]);
+            }
             if op == BinaryOperator::OpEq || op == BinaryOperator::OpNe {
                 let left = binary_expr.get_left_expr()?;
                 let left_type = expr_should_type(builder, &left);
@@ -124,6 +157,12 @@ fn get_token_should_type(builder: &CompletionBuilder) -> Option<Vec<LuaType>> {
                 return None;
             }
             let var = vars.first()?;
+            let target = builder
+                .semantic_model
+                .assignment_target_type(&var.to_expr());
+            if builder.semantic_model.display_flag_enum(&target).is_some() {
+                return Some(vec![target]);
+            }
             let var_type = builder
                 .semantic_model
                 .type_of_expr(var.to_expr().get_syntax_id());

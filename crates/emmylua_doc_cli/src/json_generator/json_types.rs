@@ -119,6 +119,7 @@ pub struct Fn {
     /// Correlated alternative return tuples from `---@return_overload`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub return_overloads: Vec<Vec<FnParam>>,
+    pub raises: Vec<FnParam>,
     pub overloads: Vec<String>,
     pub is_async: bool,
     pub is_meth: bool,

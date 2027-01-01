@@ -102,12 +102,16 @@ pub struct SignatureDoc {
     pub return_cast: Option<SignatureReturnCast>,
     /// Number of types per `---@return_overload` row (`@return true, integer` = 2).
     pub return_overload_rows: Vec<usize>,
+    /// `---@raises Type [description]` thrown-error types.
+    pub raises: Vec<LuaSyntaxId>,
     /// `---@overload fun(...)` type nodes.
     pub overloads: Vec<LuaSyntaxId>,
     /// `---@generic T` generic parameters.
     pub generic_params: Vec<DocGenericParam>,
     /// `---@deprecated`.
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]`.
+    pub deprecated_message: Option<SmolStr>,
     /// `---@async`.
     pub is_async: bool,
     /// `---@nodiscard [message]` (return value must not be discarded).
@@ -126,9 +130,11 @@ impl SignatureDoc {
             && self.return_overloads.is_empty()
             && self.return_cast.is_none()
             && self.return_overload_rows.is_empty()
+            && self.raises.is_empty()
             && self.overloads.is_empty()
             && self.generic_params.is_empty()
             && !self.deprecated
+            && self.deprecated_message.is_none()
             && !self.is_async
             && self.nodiscard.is_none()
             && self.versions.is_empty()

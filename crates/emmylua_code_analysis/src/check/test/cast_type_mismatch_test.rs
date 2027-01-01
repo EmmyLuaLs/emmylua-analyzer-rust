@@ -2,6 +2,8 @@
 mod tests {
     use crate::DiagnosticCode;
     use crate::VirtualWorkspace;
+    use lsp_types::NumberOrString;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn test_valid_cast() {
@@ -72,6 +74,20 @@ mod tests {
 
             ---@cast value string
             "#
+        ));
+    }
+
+    #[test]
+    fn test_cast_nil_to_any_type() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def("---@class Widget");
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::CastTypeMismatch,
+            r#"
+            local value
+
+            ---@cast value Widget
+            "#,
         ));
     }
 
@@ -275,6 +291,84 @@ mod tests {
                 ---@cast animal Animal
             end
         "#
+        ));
+    }
+
+    #[test]
+    fn test_cast_unresolved_module_export_name_not_reported() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.enable_check(DiagnosticCode::CastTypeMismatch);
+        let file_id = ws.def_file(
+            "fiber.lua",
+            r#"
+            local fiber = require('fiber')
+
+            ---@class fiber
+            ---@field create fun()
+
+            local fiber_api = fiber
+            ---@cast fiber_api fiber
+            return fiber_api
+            "#,
+        );
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file_id, CancellationToken::new())
+            .unwrap_or_default();
+        let code = Some(NumberOrString::String(
+            DiagnosticCode::CastTypeMismatch.get_name().to_string(),
+        ));
+        assert!(
+            diagnostics.iter().all(|diagnostic| diagnostic.code != code),
+            "unexpected cast type mismatch: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn test_cast_optional_unresolved_named_type_not_reported() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::CastTypeMismatch,
+            r#"
+            ---@class Foo
+            ---@type Missing?
+            local x
+            ---@cast x Foo
+            "#
+        ));
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::CastTypeMismatch,
+            r#"
+            ---@class Foo
+            ---@type Foo
+            local x
+            ---@cast x Missing?
+            "#
+        ));
+    }
+
+    #[test]
+    fn test_cast_generic_param_constraint_still_reports_mismatch() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::CastTypeMismatch,
+            r#"
+            ---@generic T: string
+            ---@param x number
+            local function f(x)
+                ---@cast x T
+            end
+            "#
+        ));
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::CastTypeMismatch,
+            r#"
+            ---@generic T
+            ---@param x number
+            local function f(x)
+                ---@cast x T
+            end
+            "#
         ));
     }
 }

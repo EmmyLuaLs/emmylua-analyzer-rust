@@ -151,6 +151,8 @@ pub struct MemberExport {
     /// Access visibility (`@private` / `@protected` / ...).
     pub visibility: VisibilityKind,
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]`.
+    pub deprecated_message: Option<SmolStr>,
     /// Source order inside `FileFacts.members`; preserved so overloads stay stable.
     pub order: u32,
 }
@@ -177,6 +179,7 @@ impl MemberExport {
             && self.is_method == other.is_method
             && self.visibility == other.visibility
             && self.deprecated == other.deprecated
+            && self.deprecated_message == other.deprecated_message
             && self.order == other.order
     }
 }
@@ -262,6 +265,7 @@ pub(super) fn build_file_exports(
             is_method: member.is_method,
             visibility: member.visibility,
             deprecated: member.deprecated,
+            deprecated_message: member.deprecated_message.clone(),
             order: order as u32,
         })
         .collect();
@@ -269,6 +273,7 @@ pub(super) fn build_file_exports(
     let runtime_values = facts
         .type_defs
         .iter()
+        .filter(|def| !def.is_type_only_flags())
         .filter_map(|def| {
             facts
                 .decl_named(def.name.as_str())
@@ -376,12 +381,20 @@ pub(crate) fn build_require_alias_contributions(
         }
     }
 
-    targets
-        .into_iter()
-        .map(|(decl, module_file)| RequireAliasContribution {
-            file_id,
-            decl,
-            module_file,
+    // Deterministic source order: HashMap iteration order differs between
+    // database instances, which made export vectors compare unequal across
+    // incremental and fresh builds.
+    facts
+        .decls
+        .iter()
+        .filter_map(|decl| {
+            targets
+                .get(&decl.id)
+                .map(|&module_file| RequireAliasContribution {
+                    file_id,
+                    decl: decl.id.clone(),
+                    module_file,
+                })
         })
         .collect()
 }

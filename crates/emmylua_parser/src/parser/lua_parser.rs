@@ -1,5 +1,5 @@
 use super::{
-    EventOrder, LuaParseEvent,
+    EventOrder, LuaParseEvent, budget,
     lua_doc_parser::LuaDocParser,
     marker::{MarkEvent, MarkerEventContainer},
     parser_config::ParserConfig,
@@ -27,6 +27,7 @@ pub struct LuaParser<'a> {
     ternary_depth: usize,
     paren_depth: usize,
     ternary_paren_depth: usize,
+    recursion_depth: usize,
 }
 
 impl MarkerEventContainer for LuaParser<'_> {
@@ -124,6 +125,7 @@ impl<'a> LuaParser<'a> {
             ternary_depth: 0,
             paren_depth: 0,
             ternary_paren_depth: 0,
+            recursion_depth: 0,
         };
 
         parse_chunk(&mut parser);
@@ -411,6 +413,37 @@ impl<'a> LuaParser<'a> {
         self.errors.push(err);
     }
 
+    /// Reserves one nested parser frame.
+    ///
+    /// Returns `false` when the fixed [`budget::MAX_PARSE_RECURSION_DEPTH`]
+    /// budget is exhausted. Callers must pair a successful reservation with
+    /// [`Self::leave_recursion`] before returning.
+    pub(crate) fn try_enter_recursion(&mut self) -> bool {
+        if self.recursion_depth >= budget::MAX_PARSE_RECURSION_DEPTH {
+            return false;
+        }
+        self.recursion_depth += 1;
+        true
+    }
+
+    /// Releases a frame reserved by [`Self::try_enter_recursion`].
+    pub(crate) fn leave_recursion(&mut self) {
+        self.recursion_depth = self.recursion_depth.saturating_sub(1);
+    }
+
+    /// Reports that the recursion budget is exhausted and consumes the current
+    /// token, when present, so parser recovery always makes forward progress.
+    pub(crate) fn report_recursion_limit(&mut self) {
+        let error = LuaParseError::syntax_error_from(
+            &t!("nesting is too deep"),
+            self.current_token_range(),
+        );
+        self.push_error(error);
+        if self.current_token != LuaTokenKind::TkEof {
+            self.bump();
+        }
+    }
+
     pub fn has_error(&self) -> bool {
         !self.errors.is_empty()
     }
@@ -484,6 +517,7 @@ mod tests {
             ternary_depth: 0,
             paren_depth: 0,
             ternary_paren_depth: 0,
+            recursion_depth: 0,
         };
         parser.init();
 
