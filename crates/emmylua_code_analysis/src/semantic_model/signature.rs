@@ -102,8 +102,27 @@ impl<'db> SemanticModel<'db> {
     }
     /// Type of the module's exported value.
     pub fn type_of_module_export(&self) -> Option<LuaType> {
-        let shell = self.analysis().module_export_type(self.view.file_id())?;
-        Some(self.analysis().type_shell_lua(self.view.file_id(), &shell))
+        self.module_export_type_lua()
+    }
+    /// Module export type with flow-sensitive casts applied when a `return`ed
+    /// declaration was narrowed (`local m = {}; ---@cast m mod; return m`).
+    fn module_export_type_lua(&self) -> Option<LuaType> {
+        let file_id = self.view.file_id();
+        let shell = self.analysis().module_export_type(file_id)?;
+        let base = self.analysis().type_shell_lua(file_id, &shell);
+        let Some(facts) = self.file_facts() else {
+            return Some(base);
+        };
+        if let ModuleExport::Decl { decl, .. } = &facts.module_export
+            && let Some(offset) = facts.module_export_position
+        {
+            let static_ty = self.type_of_decl(decl);
+            let flow_ty = flow::type_of_decl_at(self, decl, offset);
+            if !matches!(flow_ty, LuaType::Unknown) && static_ty.as_ref() != Some(&flow_ty) {
+                return Some(flow_ty);
+            }
+        }
+        Some(base)
     }
     /// require module name -> module export type (cross-file, projected as `LuaType`).
     pub fn require_module_type(&self, module_name: &str) -> LuaType {
@@ -113,10 +132,9 @@ impl<'db> SemanticModel<'db> {
         else {
             return LuaType::Unknown;
         };
-        let Some(shell) = self.analysis().module_export_type(module_file) else {
-            return LuaType::Unknown;
-        };
-        self.analysis().type_shell_lua(module_file, &shell)
+        self.model_for(module_file)
+            .module_export_type_lua()
+            .unwrap_or(LuaType::Unknown)
     }
     /// require module name -> module file id (consumed by require_module_visibility checks).
     pub fn module_file_of(&self, module_name: &str) -> Option<FileId> {
