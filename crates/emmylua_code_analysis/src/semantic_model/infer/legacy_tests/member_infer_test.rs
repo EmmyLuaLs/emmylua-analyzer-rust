@@ -332,7 +332,51 @@ mod test {
         "#,
         );
 
-        assert_eq!(ws.expr_ty("value"), LuaType::Nil);
+        assert_eq!(ws.expr_ty("value"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn test_missing_member_is_unknown_for_table_types_and_nil_for_named_types() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+        ---@class Sample
+        ---@field known number
+        ---@type Sample
+        local named
+        ---@type { known: number }
+        local shape
+        ---@alias Shape { known: number }
+        ---@alias BoxAlias Box<number>
+        ---@class Box<T>
+        ---@field value T
+        ---@type Box<number>
+        local generic
+        ---@type Shape
+        local alias_shape
+        ---@type BoxAlias
+        local alias_box
+        local literal = { known = 1 }
+        local function make()
+            return { known = 1 }
+        end
+        named_missing = named.missing
+        shape_missing = shape.missing
+        generic_missing = generic.missing
+        alias_shape_missing = alias_shape.missing
+        alias_box_missing = alias_box.missing
+        literal_missing = literal.missing
+        call_missing = make().missing
+        "#,
+        );
+
+        assert_eq!(ws.expr_ty("named_missing"), LuaType::Nil);
+        assert_eq!(ws.expr_ty("shape_missing"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("generic_missing"), LuaType::Nil);
+        assert_eq!(ws.expr_ty("alias_shape_missing"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("alias_box_missing"), LuaType::Nil);
+        assert_eq!(ws.expr_ty("literal_missing"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("call_missing"), LuaType::Unknown);
     }
 
     #[test]

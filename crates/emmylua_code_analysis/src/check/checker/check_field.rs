@@ -86,6 +86,12 @@ fn check_index_assign(
         let Some(def) = target_def(semantic_model, &prefix_ty) else {
             continue;
         };
+        // A `Def` is the class's own runtime table (the value introduced together
+        // with the `@class` annotation), so its fields may be defined from any
+        // file. A `Ref` is a reference/instance and remains a closed surface.
+        if matches!(prefix_ty, LuaType::Def(_)) && def.kind == TypeDefKind::Class {
+            continue;
+        }
         // Classes with a parent type or index signature (`[string]`) are handled broadly (M0).
         if !def.base_types.is_empty() || is_mapped_alias(semantic_model, &def) {
             continue;

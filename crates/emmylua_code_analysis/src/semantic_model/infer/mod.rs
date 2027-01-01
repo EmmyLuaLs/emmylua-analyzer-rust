@@ -73,6 +73,32 @@ pub(crate) fn closure_return_lua(model: &SemanticModel, closure_syntax: LuaSynta
     vm.closure_return_type_with_env(closure_syntax)
 }
 
+/// A function returns a value reference, never the class-definition table itself:
+/// `Def` is valid only while the definition's own table is being extended.
+pub(crate) fn return_value_type(ty: LuaType) -> LuaType {
+    match ty {
+        LuaType::Def(id) => LuaType::Ref(id),
+        LuaType::Union(union) => LuaType::from_vec(
+            union
+                .into_vec()
+                .into_iter()
+                .map(return_value_type)
+                .collect(),
+        ),
+        LuaType::Variadic(variadic) => {
+            let normalized = match variadic.as_ref() {
+                VariadicType::Base(base) => VariadicType::Base(return_value_type(base.clone())),
+                VariadicType::Repeat(base) => VariadicType::Repeat(return_value_type(base.clone())),
+                VariadicType::Multi(types) => {
+                    VariadicType::Multi(types.iter().cloned().map(return_value_type).collect())
+                }
+            };
+            LuaType::Variadic(Rc::new(normalized))
+        }
+        other => other,
+    }
+}
+
 /// Call type plus generic bindings (`T -> actual argument type`; consumed by the
 /// generic constraint checker).
 pub fn infer_call_with_bindings(

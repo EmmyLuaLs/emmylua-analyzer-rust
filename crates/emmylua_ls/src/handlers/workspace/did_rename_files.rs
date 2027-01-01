@@ -35,7 +35,7 @@ pub async fn process_did_rename_files_handler(
     let all_renames = context
         .analysis()
         .try_with_snapshot(|analysis| {
-            let db = &analysis.db;
+            let db = analysis.db();
             let mut all_renames: Vec<RenameInfo> = vec![];
 
             for file_rename in params.files {
@@ -225,7 +225,7 @@ fn try_modify_require_path(
 ) -> Option<HashMap<Uri, Vec<TextEdit>>> {
     #[allow(clippy::mutable_key_type)]
     let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
-    let db = &analysis.db;
+    let db = analysis.db();
     for file_id in db.file_ids() {
         let model = SemanticModel::new(db, file_id);
         let Some(chunk) = model.chunk() else {

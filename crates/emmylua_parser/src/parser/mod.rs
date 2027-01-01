@@ -1,3 +1,4 @@
+pub(crate) mod budget;
 mod event;
 mod lua_doc_parser;
 mod lua_parser;

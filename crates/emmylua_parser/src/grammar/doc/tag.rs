@@ -39,6 +39,7 @@ fn parse_tag_detail(p: &mut LuaDocParser) -> DocParseResult {
         LuaTokenKind::TkTagType => parse_tag_type(p),
         LuaTokenKind::TkTagParam => parse_tag_param(p),
         LuaTokenKind::TkTagReturn => parse_tag_return(p),
+        LuaTokenKind::TkTagRaises => parse_tag_raises(p),
         LuaTokenKind::TkTagReturnOverload => parse_tag_return_overload(p),
         LuaTokenKind::TkTagReturnCast => parse_tag_return_cast(p),
         // other tag
@@ -388,6 +389,19 @@ fn parse_tag_return(p: &mut LuaDocParser) -> DocParseResult {
         parse_type(p)?;
         if_token_bump(p, LuaTokenKind::TkName);
     }
+
+    p.set_lexer_state(LuaDocLexerState::Description);
+    parse_description(p);
+    Ok(m.complete(p))
+}
+
+// ---@raises <type> [description]
+fn parse_tag_raises(p: &mut LuaDocParser) -> DocParseResult {
+    p.set_lexer_state(LuaDocLexerState::Normal);
+    let m = p.mark(LuaSyntaxKind::DocTagRaises);
+    p.bump();
+
+    parse_type(p)?;
 
     p.set_lexer_state(LuaDocLexerState::Description);
     parse_description(p);

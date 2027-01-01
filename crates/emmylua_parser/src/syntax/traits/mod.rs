@@ -12,10 +12,42 @@ use crate::{
 
 use super::LuaSyntaxId;
 pub use super::{
-    LuaSyntaxElementChildren, LuaSyntaxNode, LuaSyntaxNodeChildren, LuaSyntaxToken, node::*,
+    LuaSyntaxElement, LuaSyntaxElementChildren, LuaSyntaxNode, LuaSyntaxNodeChildren,
+    LuaSyntaxToken, node::*,
 };
 pub use comment_trait::*;
 pub use description_trait::*;
+
+/// Returns whether a direct child element is trivia that AST accessors must
+/// skip: whitespace, newlines and comments.
+///
+/// Comments can exist either as parsed `LuaComment` nodes (when EmmyLua doc
+/// parsing is enabled) or as raw comment tokens (when it is disabled); both
+/// representations count as trivia.
+pub fn is_lua_trivia(element: &LuaSyntaxElement) -> bool {
+    match element {
+        rowan::NodeOrToken::Node(node) => node.kind() == LuaSyntaxKind::Comment.into(),
+        rowan::NodeOrToken::Token(token) => matches!(
+            token.kind().to_token(),
+            LuaTokenKind::TkWhitespace
+                | LuaTokenKind::TkEndOfLine
+                | LuaTokenKind::TkShortComment
+                | LuaTokenKind::TkLongComment
+        ),
+    }
+}
+
+/// Returns the next sibling node or token after `element`, skipping trivia.
+pub fn next_non_trivia_sibling(element: &LuaSyntaxElement) -> Option<LuaSyntaxElement> {
+    let mut sibling = element.next_sibling_or_token();
+    while let Some(candidate) = sibling {
+        if !is_lua_trivia(&candidate) {
+            return Some(candidate);
+        }
+        sibling = candidate.next_sibling_or_token();
+    }
+    None
+}
 
 pub trait LuaAstNode {
     fn syntax(&self) -> &LuaSyntaxNode;
@@ -54,6 +86,13 @@ pub trait LuaAstNode {
 
     fn children<N: LuaAstNode>(&self) -> LuaAstChildren<N> {
         LuaAstChildren::new(self.syntax())
+    }
+
+    /// Iterates over direct child nodes and tokens, skipping trivia.
+    fn non_trivia_children(&self) -> impl Iterator<Item = LuaSyntaxElement> + '_ {
+        self.syntax()
+            .children_with_tokens()
+            .filter(|element| !is_lua_trivia(element))
     }
 
     fn descendants<N: LuaAstNode>(&self) -> impl Iterator<Item = N> {

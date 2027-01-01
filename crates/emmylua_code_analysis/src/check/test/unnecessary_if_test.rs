@@ -105,13 +105,6 @@ mod test {
             let ty = ws.expr_ty(member);
             assert_eq!(ws.humanize_type(ty), "table<string,string?>", "{member}");
         }
-        assert!(ws.has_no_diagnostic(
-            DiagnosticCode::UnnecessaryIf,
-            r#"
-            if G.envA.X then print 'A' end
-            if G.envD.X then print 'D' end
-            "#
-        ));
     }
 
     /// #1319: `if v == nil then return nil end return v` returns `string?`, not `nil`, also

@@ -62,7 +62,9 @@ pub fn render_type_style(
         LuaType::FloatConst(f) => format!("<span class=\"hl-num\">{}</span>", format_float(*f)),
 
         // ─── named references → links ───────────────────────────────
-        LuaType::Ref(id) | LuaType::Def(id) => render_named(model, id, linker),
+        LuaType::Ref(id) | LuaType::Def(id) | LuaType::FlagConst(id, _) => {
+            render_named(model, id, linker)
+        }
 
         // ─── composite ──────────────────────────────────────────────
         LuaType::Array(arr) => format!(

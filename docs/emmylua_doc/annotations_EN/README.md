@@ -29,6 +29,7 @@ The following notation symbols are used in annotation syntax descriptions:
 ### Function Annotations
 - [`@param`](./param.md) - Parameter definition
 - [`@return`](./return.md) - Return value definition
+- [`@raises`](./raises.md) - Thrown error documentation
 - `@return_overload` (see [`@return`](./return.md)) - Correlated return tuples
 - [`@overload`](./overload.md) - Function overload
 - [`@async`](./async.md) - Async function marker
@@ -117,6 +118,7 @@ end
 #### Function Related
 - `@param` - Parameter types and descriptions
 - `@return` - Return value types and descriptions
+- `@raises` - Thrown error types and descriptions
 - `@overload` - Multiple calling methods
 - `@async` - Async function marker
 
@@ -138,6 +140,7 @@ end
 | `@field` | Field definition | `---@field name string` |
 | `@param` | Parameter definition | `---@param name string` |
 | `@return` | Return value definition | `---@return boolean` |
+| `@raises` | Thrown error documentation | `---@raises string # invalid input` |
 | `@return_overload` | Correlated return tuples | `---@return_overload true, T` |
 | `@type` | Type declaration | `---@type string` |
 | `@generic` | Generic definition | `---@generic T` |
