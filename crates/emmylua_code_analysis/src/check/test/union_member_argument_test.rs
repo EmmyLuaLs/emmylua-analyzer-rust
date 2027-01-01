@@ -190,6 +190,23 @@ fn cast_to_unrelated_owner_with_incompatible_field_is_rejected() {
 }
 
 #[gtest]
+fn table_literal_union_missing_member_is_unknown() {
+    let mut ws = VirtualWorkspace::new();
+    assert!(ws.has_no_diagnostic(
+        DiagnosticCode::ParamTypeMismatch,
+        r#"
+        ---@param text string
+        local function accept(text) end
+        ---@param flag boolean
+        local function read(flag)
+            local value = flag and { a = "x" } or { b = "y" }
+            accept(value.a)
+        end
+        "#
+    ));
+}
+
+#[gtest]
 fn wide_union_cast_keeps_only_selected_owner() {
     let mut source = String::new();
     let mut types = vec!["OneGoal".to_owned()];

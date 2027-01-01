@@ -17,8 +17,8 @@ use crate::DiagnosticCode;
 use crate::semantic_db::def::{
     Decl, DeclKind, ModuleExport, SemanticId, TypeDef, TypeDefKind, TypeVisibility,
 };
-use crate::semantic_model::SemanticModel;
 use crate::semantic_model::type_check::is_compatible;
+use crate::semantic_model::{SemanticModel, type_eval};
 use crate::{FileId, InFiled, LuaMemberKey, LuaType, LuaTypeDeclId};
 
 use super::{CheckContext, Checker};
@@ -149,6 +149,7 @@ fn is_invalid_prefix_type(ty: &LuaType) -> bool {
         | LuaType::Thread
         | LuaType::StringConst(_)
         | LuaType::IntegerConst(_)
+        | LuaType::FlagConst(..)
         | LuaType::FloatConst(_)
         | LuaType::BooleanConst(_)
         | LuaType::DocStringConst(_)
@@ -264,7 +265,7 @@ fn is_valid_member(
         LuaType::Intersection(intersection) => intersection.get_types().iter().any(|component| {
             is_valid_member(semantic_model, component, prefix, index_expr, index_key)
         }),
-        LuaType::Union(union) => union.into_vec().iter().any(|component| {
+        LuaType::Union(union) => union.iter().any(|component| {
             is_valid_member(semantic_model, component, prefix, index_expr, index_key)
         }),
         LuaType::Object(_) => {
@@ -307,7 +308,7 @@ fn valid_named_member(
     {
         // Only the enum's runtime table exposes constructor keys. An enum-typed
         // value resolves to None and remains invalid, including in conditions.
-        return enum_runtime_decl(semantic_model, prefix)
+        return enum_runtime_decl(semantic_model, prefix, &def)
             .is_some_and(|decl| enum_table_access(semantic_model, decl, &def, index_key));
     }
 
@@ -344,7 +345,7 @@ fn valid_named_member(
 fn enum_table_access(
     semantic_model: &SemanticModel<'_>,
     decl: &Decl,
-    _def: &TypeDef,
+    def: &TypeDef,
     index_key: &LuaIndexKey,
 ) -> bool {
     // Preserve permissive handling of expression keys before static lookup;
@@ -353,12 +354,13 @@ fn enum_table_access(
         return true;
     }
     // Constructor members are owned by the table syntax, not by its variable
-    // declaration. Query that runtime surface in the declaration's source file.
-    if let Some(value) = decl.value_expr_syntax
+    // declaration. Resolve the enum's runtime table (which may be an argument
+    // to a constructor such as `local value = constructor { ... }`) and query it there.
+    if let Some(SemanticId::Member(table_key)) = semantic_model.enum_table_owner(def)
         && let Some(key) = static_member_key(semantic_model, index_key)
         && semantic_model
             .member_info(
-                &LuaType::TableConst(InFiled::new(decl.file_id, value.get_range())),
+                &LuaType::TableConst(InFiled::new(table_key.file_id, table_key.key_range)),
                 &key,
             )
             .is_some()
@@ -430,7 +432,7 @@ fn is_string_key(ty: &LuaType) -> bool {
         | LuaType::StringConst(_)
         | LuaType::DocStringConst(_)
         | LuaType::StrTplRef(_) => true,
-        LuaType::Union(union) => union.into_vec().iter().any(is_string_key),
+        LuaType::Union(union) => union.iter().any(is_string_key),
         _ => false,
     }
 }
@@ -441,10 +443,11 @@ fn numeric_key(ty: &LuaType) -> bool {
         | LuaType::Integer
         | LuaType::IntegerConst(_)
         | LuaType::FloatConst(_)
+        | LuaType::FlagConst(..)
         | LuaType::DocIntegerConst(_) => true,
-        LuaType::Union(union) => union.into_vec().iter().any(numeric_key),
+        LuaType::Union(union) => union.iter().any(numeric_key),
         LuaType::MultiLineUnion(union) => match union.to_union() {
-            LuaType::Union(union) => union.into_vec().iter().any(numeric_key),
+            LuaType::Union(union) => union.iter().any(numeric_key),
             _ => false,
         },
         LuaType::Ref(_) | LuaType::Def(_) => false,
@@ -469,6 +472,7 @@ fn key_matches(semantic_model: &SemanticModel<'_>, key: &LuaType, table_key: &Lu
         LuaType::Integer
         | LuaType::Number
         | LuaType::IntegerConst(_)
+        | LuaType::FlagConst(..)
         | LuaType::DocIntegerConst(_) => {
             // Likewise an integer enum; a mixed enum stays rejected.
             numeric_key(key) || is_compatible(semantic_model, key, table_key)
@@ -530,6 +534,7 @@ fn is_mapped_alias(semantic_model: &SemanticModel<'_>, def: &TypeDef) -> bool {
 fn enum_runtime_decl<'db>(
     semantic_model: &SemanticModel<'db>,
     prefix: &LuaExpr,
+    def: &TypeDef,
 ) -> Option<&'db Decl> {
     let LuaExpr::NameExpr(name_expr) = prefix else {
         return None;
@@ -547,10 +552,11 @@ fn enum_runtime_decl<'db>(
     {
         return None;
     }
-    let syntax = decl.value_expr_syntax?;
-    let tree = semantic_model.syntax_tree_of(decl.file_id)?;
-    let node = syntax.to_node_from_root(&tree.get_red_root())?;
-    matches!(LuaExpr::cast(node), Some(LuaExpr::TableExpr(_))).then_some(decl)
+    let owner_syntax = def.owner_syntax?;
+    facts
+        .decls_by_owner_syntax(owner_syntax)
+        .any(|associated| associated.id == decl_id)
+        .then_some(decl)
 }
 
 /// Generic parameter projection fallback (`Ref("T")`): replace with the constraint type declared in the signature doc.
@@ -655,15 +661,9 @@ fn static_member_key(
             _ => None,
         },
         LuaIndexKey::Idx(idx) => Some(LuaMemberKey::Integer(*idx as i64)),
-        LuaIndexKey::Expr(expr) => match semantic_model.type_of_expr(expr.get_syntax_id()) {
-            LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
-                Some(LuaMemberKey::Name(s.as_ref().clone()))
-            }
-            LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
-                Some(LuaMemberKey::Integer(i))
-            }
-            _ => None,
-        },
+        LuaIndexKey::Expr(expr) => {
+            type_eval::member_key_from_literal(&semantic_model.type_of_expr(expr.get_syntax_id()))
+        }
     }
 }
 

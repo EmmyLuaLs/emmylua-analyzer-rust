@@ -32,6 +32,7 @@ pub use lua_type::*;
 pub use member::{AccessPath, Member, MemberPathKey, MemberRef, MemberSource, MemberUse};
 pub use member_key::LuaMemberKey;
 pub use module_export::ModuleExport;
+pub(crate) use module_info::version_conds_match;
 pub use module_info::{ModuleInfo, ModuleNode, ModuleNodeId};
 pub use module_visibility::ModuleVisibility;
 pub use name_use::NameUse;

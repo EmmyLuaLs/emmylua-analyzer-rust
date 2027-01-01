@@ -95,18 +95,23 @@ pub struct SignatureDoc {
     pub returns: Vec<LuaSyntaxId>,
     /// Named returns from `---@return name type` (in source order, for display).
     pub named_returns: Vec<(SmolStr, LuaSyntaxId)>,
-    /// `---@return_overload` return rows; name is always `None`.
+    /// `---@return_overload` return rows; name is the optional documented name
+    /// of that return slot.
     pub return_overloads: Vec<(Option<SmolStr>, LuaSyntaxId)>,
     /// `---@return_cast name Type else Fallback`.
     pub return_cast: Option<SignatureReturnCast>,
     /// Number of types per `---@return_overload` row (`@return true, integer` = 2).
     pub return_overload_rows: Vec<usize>,
+    /// `---@raises Type [description]` thrown-error types.
+    pub raises: Vec<LuaSyntaxId>,
     /// `---@overload fun(...)` type nodes.
     pub overloads: Vec<LuaSyntaxId>,
     /// `---@generic T` generic parameters.
     pub generic_params: Vec<DocGenericParam>,
     /// `---@deprecated`.
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]`.
+    pub deprecated_message: Option<SmolStr>,
     /// `---@async`.
     pub is_async: bool,
     /// `---@nodiscard [message]` (return value must not be discarded).
@@ -125,9 +130,11 @@ impl SignatureDoc {
             && self.return_overloads.is_empty()
             && self.return_cast.is_none()
             && self.return_overload_rows.is_empty()
+            && self.raises.is_empty()
             && self.overloads.is_empty()
             && self.generic_params.is_empty()
             && !self.deprecated
+            && self.deprecated_message.is_none()
             && !self.is_async
             && self.nodiscard.is_none()
             && self.versions.is_empty()

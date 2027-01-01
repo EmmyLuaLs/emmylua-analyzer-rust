@@ -166,6 +166,25 @@ impl<'db> SemanticModel<'db> {
             templates: self.generic_tpls_with_metadata(file_id, params),
         }
     }
+
+    /// Keep declared return values in annotation order.
+    pub(crate) fn project_return_types_in_scope(
+        &self,
+        returns: &[LuaSyntaxId],
+        scope: &DocTypeScope<'_>,
+    ) -> LuaType {
+        match returns {
+            [] => LuaType::Unknown,
+            [single] => self.project_doc_type_in_scope(*single, scope),
+            _ => LuaType::Variadic(Rc::new(VariadicType::Multi(
+                returns
+                    .iter()
+                    .map(|syntax| self.project_doc_type_in_scope(*syntax, scope))
+                    .collect(),
+            ))),
+        }
+    }
+
     /// Projects a complete doc type with the given file and generic scope.
     pub fn project_doc_type(
         &self,
@@ -361,6 +380,17 @@ impl<'db> SemanticModel<'db> {
                     vec![base, key],
                 )))
             }
+            LuaDocType::Union(union) => {
+                let mut types = Vec::new();
+                for ty in union.get_types() {
+                    let ty = self.project_doc_type_impl(&ty, scope);
+                    match ty {
+                        LuaType::Union(inner) => types.extend(inner.iter().cloned()),
+                        other => types.push(other),
+                    }
+                }
+                LuaType::union(types)
+            }
             LuaDocType::Binary(binary) => {
                 let Some((left, right)) = binary.get_types() else {
                     return self.analysis().doc_type_node_lua(file_id, doc_ty, generics);
@@ -373,16 +403,6 @@ impl<'db> SemanticModel<'db> {
                             left_ty, right_ty,
                         ])))
                     }
-                    Some(LuaTypeBinaryOperator::Union) => {
-                        let mut types = Vec::new();
-                        for ty in [left_ty, right_ty] {
-                            match ty {
-                                LuaType::Union(union) => types.extend(union.into_vec()),
-                                other => types.push(other),
-                            }
-                        }
-                        LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
-                    }
                     _ => self.analysis().doc_type_node_lua(file_id, doc_ty, generics),
                 }
             }
@@ -390,14 +410,7 @@ impl<'db> SemanticModel<'db> {
                 .get_type()
                 .map(|inner| {
                     let ty = self.project_doc_type_impl(&inner, scope);
-                    let mut types = match ty {
-                        LuaType::Union(union) => union.into_vec(),
-                        ty => vec![ty],
-                    };
-                    if !types.contains(&LuaType::Nil) {
-                        types.push(LuaType::Nil);
-                    }
-                    LuaType::from_vec(types)
+                    LuaType::optional(ty)
                 })
                 .unwrap_or(LuaType::Unknown),
             LuaDocType::Literal(literal) => match literal.get_literal() {
@@ -443,7 +456,7 @@ impl<'db> SemanticModel<'db> {
                 if members.is_empty() {
                     self.analysis().doc_type_node_lua(file_id, doc_ty, generics)
                 } else {
-                    LuaType::Union(Rc::new(LuaUnionType::from_vec(members)))
+                    LuaType::union(members)
                 }
             }
             LuaDocType::MultiLineUnion(multi) => {
@@ -457,14 +470,14 @@ impl<'db> SemanticModel<'db> {
                         continue;
                     }
                     match ty {
-                        LuaType::Union(union) => types.extend(union.into_vec()),
+                        LuaType::Union(union) => types.extend(union.iter().cloned()),
                         other => types.push(other),
                     }
                 }
                 if types.is_empty() {
                     self.analysis().doc_type_node_lua(file_id, doc_ty, generics)
                 } else {
-                    LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
+                    LuaType::union(types)
                 }
             }
             LuaDocType::Variadic(variadic) => variadic
@@ -565,6 +578,17 @@ impl<'db> SemanticModel<'db> {
                 }
                 self.project_doc_type_impl(doc_ty, scope)
             }
+            LuaDocType::Union(union) => {
+                let mut types = Vec::new();
+                for ty in union.get_types() {
+                    let ty = self.doc_type_lua_rich_scoped(&ty, scope, state);
+                    match ty {
+                        LuaType::Union(inner) => types.extend(inner.iter().cloned()),
+                        other => types.push(other),
+                    }
+                }
+                LuaType::union(types)
+            }
             LuaDocType::Binary(binary) => {
                 let Some((left, right)) = binary.get_types() else {
                     return self
@@ -574,16 +598,6 @@ impl<'db> SemanticModel<'db> {
                 let left_ty = self.doc_type_lua_rich_scoped(&left, scope, state);
                 let right_ty = self.doc_type_lua_rich_scoped(&right, scope, state);
                 match binary.get_op_token().map(|op| op.get_op()) {
-                    Some(LuaTypeBinaryOperator::Union) => {
-                        let mut types = Vec::new();
-                        for ty in [left_ty, right_ty] {
-                            match ty {
-                                LuaType::Union(union) => types.extend(union.into_vec()),
-                                other => types.push(other),
-                            }
-                        }
-                        LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
-                    }
                     Some(LuaTypeBinaryOperator::Intersection) => {
                         LuaType::Intersection(Rc::new(LuaIntersectionType::new(vec![
                             left_ty, right_ty,
