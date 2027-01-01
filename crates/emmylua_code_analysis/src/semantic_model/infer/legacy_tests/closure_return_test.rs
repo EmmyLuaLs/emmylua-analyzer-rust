@@ -409,4 +409,75 @@ mod test {
         assert_eq!(ws.expr_ty("first"), ws.ty("integer"));
         assert_eq!(ws.expr_ty("second"), ws.ty("string|nil"));
     }
+
+    /// A return of an unknown value is an alternative like the others: the known returns
+    /// alone would be narrower than what the function gives.
+    #[test]
+    fn test_inferred_return_keeps_an_unknown_alternative() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@type boolean
+            local flag
+
+            local function untyped(p) if flag then return nil end return p end
+            ---@param p any
+            local function any(p) if flag then return nil end return p end
+            local function text(p) if flag then return 'x' end return p end
+            local function rows(p) if flag then return nil, 'err' end return p end
+            local function falls(p) if flag then return p end end
+            local function only(p) if flag then return p end return p end
+            ---@param p string
+            local function typed(p) if flag then return nil end return p end
+
+            -- a recursive call adds nothing
+            local function fact(n) if flag then return 1 end return n * fact(n - 1) end
+            local M = {}
+            function M.count(n) if flag then return 1 end return M.count(n - 1) end
+
+            r_untyped = untyped(1)
+            r_any = any(1)
+            r_text = text(1)
+            r_rows, r_err = rows(1)
+            r_falls = falls(1)
+            r_only = only(1)
+            r_typed = typed('')
+            r_fact = fact(1)
+            r_count = M.count(1)
+            "#,
+        );
+        let got: Vec<String> = [
+            "r_untyped",
+            "r_any",
+            "r_text",
+            "r_rows",
+            "r_err",
+            "r_falls",
+            "r_only",
+            "r_typed",
+            "r_fact",
+            "r_count",
+        ]
+        .iter()
+        .map(|name| {
+            let ty = ws.expr_ty(name);
+            format!("{name}: {}", ws.humanize_type(ty))
+        })
+        .collect();
+        assert_eq!(
+            got,
+            [
+                "r_untyped: unknown?",
+                "r_any: any?",
+                "r_text: (\"x\"|unknown)",
+                "r_rows: unknown?",
+                "r_err: \"err\"?",
+                "r_falls: unknown?",
+                "r_only: unknown",
+                "r_typed: string?",
+                "r_fact: (1|number)",
+                "r_count: 1",
+            ]
+        );
+    }
 }
