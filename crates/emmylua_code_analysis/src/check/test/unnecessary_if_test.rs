@@ -78,4 +78,52 @@ mod test {
         "#
         ));
     }
+
+    /// `x or nil` with an unknown `x` may give `x` or nil: a test of it is not impossible, and a use
+    /// must check it.
+    #[test]
+    fn test_unknown_or_nil_may_be_either() {
+        for body in [
+            "local v = flag and z.q or nil\n if v then print(v) end",
+            "local v = z.f() or nil\n if v then print(v) end",
+            "if z.f() or nil then print(1) end",
+        ] {
+            let source = format!("local function f(flag, z)\n {body}\nend\nreturn f");
+            let mut ws = VirtualWorkspace::new();
+            assert!(
+                ws.has_no_diagnostic(DiagnosticCode::UnnecessaryIf, &source),
+                "{source}"
+            );
+        }
+        // The nil a use must check is still there.
+        for body in [
+            "local v = z.f() or nil\n return v.x",
+            "return (z.f() or nil).x",
+        ] {
+            let source = format!("local function f(z)\n {body}\nend\nreturn f");
+            let mut ws = VirtualWorkspace::new();
+            assert!(
+                !ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),
+                "{source}"
+            );
+        }
+    }
+
+    /// `a and b` with an unknown `a` may give either operand, so the condition is not impossible.
+    #[test]
+    fn test_unknown_and_operand_is_not_nil() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UnnecessaryIf,
+            r#"
+            local function f(z)
+                local x = z and 1
+                if x then print(x) end
+                local y = z.ready and z.value
+                if y then print(y) end
+            end
+            return f
+            "#
+        ));
+    }
 }

@@ -3287,22 +3287,17 @@ fn expr_type_node(
                             }
                         }
 
+                        let left_may_self_refer = is_plain_read(&left);
                         let mut shell = expr_type(db, facts, file, config, left).first_result();
-                        if op == Some(BinaryOperator::OpOr) {
-                            // or 的左侧只保留真值, 右侧继续参与固定点合并.
-                            shell.union_retain_mut(|candidate| match candidate {
-                                TypeShell::Primitive(PrimitiveType::Nil)
-                                | TypeShell::Literal(
-                                    LiteralShell::Nil | LiteralShell::Boolean(false),
-                                ) => false,
-                                TypeShell::Primitive(PrimitiveType::Boolean) => {
-                                    *candidate = TypeShell::Literal(LiteralShell::Boolean(true));
-                                    true
-                                }
-                                _ => true,
-                            });
+                        let right = expr_type(db, facts, file, config, right).first_result();
+                        // An unknown name or index read adds nothing, which lets `a = a or 1`
+                        // converge. Any other unknown operand means the shell cannot tell what
+                        // the expression gives, so the result is unknown and the VM decides.
+                        if right.is_unknown() || (shell.is_unknown() && !left_may_self_refer) {
+                            return TypeShell::None;
                         }
-                        shell.merge(expr_type(db, facts, file, config, right).first_result());
+                        retain_logical_left(&mut shell, op == Some(BinaryOperator::OpOr));
+                        shell.merge(right);
                         return shell;
                     }
                     TypeShell::None
@@ -3376,6 +3371,43 @@ fn is_flag_type(db: &SemanticDatabase, ty: &TypeShell) -> bool {
         name = next;
     }
     false
+}
+
+/// A name or index read: the only operand whose unknown type may be a self-reference
+/// still converging (`a = a or 1`, `t.x = t.x or {}`), rather than "cannot tell".
+fn is_plain_read(expr: &LuaExpr) -> bool {
+    match expr {
+        LuaExpr::NameExpr(_) | LuaExpr::IndexExpr(_) => true,
+        LuaExpr::ParenExpr(paren) => paren.get_expr().is_some_and(|inner| is_plain_read(&inner)),
+        _ => false,
+    }
+}
+
+/// Keep the values of the left operand that a logical operator passes on: the truthy ones for
+/// `or`, the falsy ones for `and`. Candidates whose truthiness the shell cannot tell (named
+/// types, generics) stay.
+fn retain_logical_left(left: &mut TypeShell, truthy: bool) {
+    let passes = |candidate: &mut TypeShell| match candidate {
+        TypeShell::Primitive(PrimitiveType::Boolean) => {
+            *candidate = TypeShell::Literal(LiteralShell::Boolean(truthy));
+            true
+        }
+        TypeShell::Primitive(PrimitiveType::Nil)
+        | TypeShell::Literal(LiteralShell::Nil | LiteralShell::Boolean(false)) => !truthy,
+        TypeShell::Primitive(_)
+        | TypeShell::Literal(_)
+        | TypeShell::Table(_)
+        | TypeShell::Array(_)
+        | TypeShell::Tuple(_)
+        | TypeShell::Function(_)
+        | TypeShell::StrTpl(_) => truthy,
+        _ => true,
+    };
+    if matches!(left, TypeShell::Union(_)) {
+        left.union_retain_mut(passes);
+    } else if !passes(left) {
+        *left = TypeShell::None;
+    }
 }
 
 /// Evaluate numeric categories and checked constants in one source-bounded walk.

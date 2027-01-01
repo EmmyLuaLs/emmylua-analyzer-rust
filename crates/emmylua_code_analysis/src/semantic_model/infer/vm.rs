@@ -4498,9 +4498,7 @@ pub(crate) fn binary_type(
     match op {
         // Short-circuit evaluation: `a and b` = falsy(a) | b; `a or b` = truthy(a) | b.
         OpAnd => {
-            if matches!(left, LuaType::Unknown) {
-                LuaType::Nil
-            } else if left.is_always_falsy() {
+            if left.is_always_falsy() {
                 left.clone()
             } else if left.is_always_truthy() {
                 right.clone()
@@ -4532,7 +4530,11 @@ pub(crate) fn binary_type(
                             | LuaType::DocStringConst(_)
                     ) && matches!(left_truthy, LuaType::Ref(_) | LuaType::Def(_))
                         && model.display_flag_enum(&left_truthy).is_none();
-                if type_fully_covered_by(model, &right, &left_truthy) || right_is_enum_literal {
+                // An unknown left covers anything, but `x or nil` may still be the nil.
+                let nil_beside_unknown = right.is_nil() && left_truthy.is_unknown();
+                if !nil_beside_unknown && type_fully_covered_by(model, &right, &left_truthy)
+                    || right_is_enum_literal
+                {
                     left_truthy
                 } else {
                     let mut types = truthy_components(left);

@@ -409,4 +409,70 @@ mod test {
         assert_eq!(ws.expr_ty("first"), ws.ty("integer"));
         assert_eq!(ws.expr_ty("second"), ws.ty("string|nil"));
     }
+
+    /// `a and b` gives the falsy part of `a` or `b`, `a or b` the truthy part of `a` or `b`. With
+    /// an operand of unknown type the result is not known from the other operand alone.
+    #[test]
+    fn test_inferred_return_of_a_logical_expression() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@type boolean
+            local flag
+            ---@type string?
+            local name
+
+            local function pick(z) return flag and z or 's' end
+            local function call(z) return flag and z() or 's' end
+            local function guard(z) return flag and z end
+            local function named(z) return name and z or 1 end
+            local function call_left(z) return z() or 1 end
+            local function known() return flag and 1 or 's' end
+            local function falsy() return flag and 1 end
+            local function truthy() return flag or 's' end
+            local function compared(a) return a == 1 and 1 or nil end
+
+            r_pick = pick({})
+            r_call = call({})
+            r_guard = guard({})
+            r_named = named({})
+            r_call_left = call_left({})
+            r_known = known()
+            r_falsy = falsy()
+            r_truthy = truthy()
+            r_compared = compared(1)
+            "#,
+        );
+        let got: Vec<String> = [
+            "r_pick",
+            "r_call",
+            "r_guard",
+            "r_named",
+            "r_call_left",
+            "r_known",
+            "r_falsy",
+            "r_truthy",
+            "r_compared",
+        ]
+        .iter()
+        .map(|name| {
+            let ty = ws.expr_ty(name);
+            format!("{name}: {}", ws.humanize_type(ty))
+        })
+        .collect();
+        assert_eq!(
+            got,
+            [
+                "r_pick: unknown",
+                "r_call: unknown",
+                "r_guard: (false|unknown)",
+                "r_named: unknown",
+                "r_call_left: unknown",
+                "r_known: (string|integer)",
+                "r_falsy: (false|integer)",
+                "r_truthy: (true|string)",
+                "r_compared: integer?",
+            ]
+        );
+    }
 }
