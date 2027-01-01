@@ -1466,6 +1466,32 @@ function f() end
     }
 
     #[test]
+    fn test_doc_comment_align_raises_columns() {
+        assert_format!(
+            r#"---@raises string # empty input
+---@raises ParseError # malformed input
+function f() end
+"#,
+            r#"---@raises string     # empty input
+---@raises ParseError # malformed input
+function f() end
+"#
+        );
+    }
+
+    #[test]
+    fn test_doc_comment_raises_tag_keyword_spacing() {
+        assert_format!(
+            r#"---@raises   string   when input is empty
+function f() end
+"#,
+            r#"---@raises string when input is empty
+function f() end
+"#
+        );
+    }
+
+    #[test]
     fn test_doc_comment_align_return_columns_with_interleaved_descriptions() {
         assert_format!(
             r#"--- first return docs

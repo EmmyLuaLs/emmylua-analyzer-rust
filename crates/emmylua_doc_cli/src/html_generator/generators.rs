@@ -168,6 +168,22 @@ fn build_simple_global(
                 .iter()
                 .map(|row| html_params(model, row, ctx.linker, Some(links)))
                 .collect();
+            doc.raises = details
+                .raises
+                .iter()
+                .map(|raise| HtmlParam {
+                    name: raise.name.clone(),
+                    type_html: raise
+                        .ty
+                        .as_ref()
+                        .map(|ty| render_type_html(model, ty, ctx.linker))
+                        .unwrap_or_default(),
+                    description: raise
+                        .description
+                        .as_deref()
+                        .map(|description| render_markdown_with_links(description, Some(links))),
+                })
+                .collect();
         }
         doc.overloads =
             html_type::signature_overloads_html(model, &func.overloads, name, ctx.linker)
@@ -252,6 +268,21 @@ pub fn collect_members(
                     .return_overloads
                     .iter()
                     .map(|row| html_params(model, row, ctx.linker, Some(links)))
+                    .collect();
+                html_member.raises = details
+                    .raises
+                    .iter()
+                    .map(|raise| HtmlParam {
+                        name: raise.name.clone(),
+                        type_html: raise
+                            .ty
+                            .as_ref()
+                            .map(|ty| render_type_html(model, ty, ctx.linker))
+                            .unwrap_or_default(),
+                        description: raise.description.as_deref().map(|description| {
+                            render_markdown_with_links(description, Some(links))
+                        }),
+                    })
                     .collect();
             }
             html_member.overloads = html_type::signature_overloads_html(

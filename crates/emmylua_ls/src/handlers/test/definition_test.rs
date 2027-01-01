@@ -1140,4 +1140,19 @@ function g_config.get() end
         ));
         Ok(())
     }
+
+    #[gtest]
+    fn array_field_value_name_goto_definition() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_definition(
+            r#"local payload = {}
+handle { "first", <??>payload }
+"#,
+            vec![Expected {
+                file: "".to_string(),
+                line: 0
+            }]
+        ));
+        Ok(())
+    }
 }

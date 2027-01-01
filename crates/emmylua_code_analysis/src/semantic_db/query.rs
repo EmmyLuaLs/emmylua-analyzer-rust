@@ -12,14 +12,11 @@ use super::SemanticDatabase;
 use super::def::Decl;
 use super::def::TypeScope;
 use super::def::{
-    AccessPath, ChangedKeys, ConstructorAttribute, DeclKind, DependencyKey, DocGenericParam,
-    ExportKey, LuaMemberKey, MemberPathKey, MemberRef, MemberSource, MemberUse, ModuleExport,
-    ModuleInfo, ModuleNode, ModuleNodeId, ModuleVisibility, OwnerId, SemanticId, TypeDef,
-    TypeDefKind, version_conds_match,
+    AccessPath, ConstructorAttribute, DeclKind, DocGenericParam, ExportKey, LuaMemberKey,
+    MemberPathKey, MemberRef, MemberSource, MemberUse, ModuleExport, ModuleInfo, ModuleNode,
+    ModuleNodeId, ModuleVisibility, OwnerId, SemanticId, TypeDef, TypeDefKind, version_conds_match,
 };
-use super::exports::{
-    FileExports, GlobalExport, MemberExport, module_export_owner_file, owner_id_from_semantic_id,
-};
+use super::exports::{FileExports, module_export_owner_file, owner_id_from_semantic_id};
 use super::facts::{FactsBuilder, FileFacts};
 use super::inputs::WorkspaceRoot;
 use super::types::{LiteralShell, PrimitiveType, TableId, TypeShell, checked_integer_arithmetic};
@@ -60,158 +57,6 @@ pub(crate) fn build_file_facts(db: &SemanticDatabase, file_id: FileId, text: &st
         .expect("syntax tree must be built before read");
     let chunk = tree.get_chunk_node();
     FactsBuilder::new(file_id, workspace_id).build(&chunk, text)
-}
-
-/// Rebuild all write-time caches from the current inputs.
-///
-/// This is the only place where the per-file and shard caches are populated.
-/// Read-side query functions perform pure map lookups and never call `get_or_init`.
-pub(crate) fn changed_keys(old: Option<&FileExports>, new: Option<&FileExports>) -> ChangedKeys {
-    let empty = FileExports::default();
-    let old = old.unwrap_or(&empty);
-    let new = new.unwrap_or(&empty);
-    let mut changed = ChangedKeys::default();
-
-    // Globals: same-name declaration identity/payload changes.
-    let old_globals: HashMap<&str, &GlobalExport> = old
-        .globals
-        .iter()
-        .map(|global| (global.name.as_str(), global))
-        .collect();
-    let new_globals: HashMap<&str, &GlobalExport> = new
-        .globals
-        .iter()
-        .map(|global| (global.name.as_str(), global))
-        .collect();
-    for (name, old_global) in &old_globals {
-        if new_globals.get(name) != Some(old_global) {
-            changed.insert(DependencyKey::Global(SmolStr::new(*name)));
-        }
-    }
-    for name in new_globals.keys() {
-        if !old_globals.contains_key(name) {
-            changed.insert(DependencyKey::Global(SmolStr::new(*name)));
-        }
-    }
-
-    // Named types: canonical `(scope, full_name)` key.
-    fn type_map(exports: &FileExports) -> HashMap<ExportKey, Vec<&TypeDef>> {
-        let mut map: HashMap<ExportKey, Vec<&TypeDef>> = HashMap::new();
-        for def in &exports.types {
-            map.entry(def.export_key()).or_default().push(def);
-        }
-        map
-    }
-    let old_types = type_map(old);
-    let new_types = type_map(new);
-    for (key, old_defs) in &old_types {
-        if new_types.get(key) != Some(old_defs)
-            && let ExportKey::Type(scope, name) = key
-        {
-            insert_type_changed_keys(&mut changed, *scope, name);
-        }
-    }
-    for key in new_types.keys() {
-        if !old_types.contains_key(key)
-            && let ExportKey::Type(scope, name) = key
-        {
-            insert_type_changed_keys(&mut changed, *scope, name);
-        }
-    }
-
-    // Runtime values: `local M = {}` implementing `@class M`.
-    let runtime_map = |exports: &FileExports| {
-        exports
-            .runtime_values
-            .iter()
-            .map(|(name, decl)| (name.clone(), decl.clone()))
-            .collect::<HashMap<SmolStr, SemanticId>>()
-    };
-    let old_runtime = runtime_map(old);
-    let new_runtime = runtime_map(new);
-    for (name, old_decl) in &old_runtime {
-        if new_runtime.get(name) != Some(old_decl) {
-            changed.insert(DependencyKey::RuntimeValue(name.clone()));
-            changed.insert(DependencyKey::Global(name.clone()));
-        }
-    }
-    for name in new_runtime.keys() {
-        if !old_runtime.contains_key(name) {
-            changed.insert(DependencyKey::RuntimeValue(name.clone()));
-            changed.insert(DependencyKey::Global(name.clone()));
-        }
-    }
-
-    // Members: canonical `(OwnerId, LuaMemberKey)`.
-    fn member_map(exports: &FileExports) -> HashMap<DependencyKey, Vec<&MemberExport>> {
-        let mut map: HashMap<DependencyKey, Vec<&MemberExport>> = HashMap::new();
-        for member in &exports.members {
-            let key = match member.export_key() {
-                ExportKey::Member(owner_id, key) => DependencyKey::Member(owner_id, key),
-                ExportKey::RuntimeMember(key) => DependencyKey::RuntimeMember(key),
-                _ => continue,
-            };
-            map.entry(key).or_default().push(member);
-            if member.path_key.is_some() && member.is_direct {
-                map.entry(DependencyKey::Member(
-                    member.owner_id.clone(),
-                    member.key.clone(),
-                ))
-                .or_default()
-                .push(member);
-            }
-        }
-        map
-    }
-    let old_members = member_map(old);
-    let new_members = member_map(new);
-    for (key, old_entries) in &old_members {
-        let same = new_members.get(key).is_some_and(|new_entries| {
-            new_entries.len() == old_entries.len()
-                && new_entries
-                    .iter()
-                    .zip(old_entries.iter())
-                    .all(|(new_member, old_member)| new_member.surface_eq(old_member))
-        });
-        if !same {
-            changed.insert(key.clone());
-        }
-    }
-    for key in new_members.keys() {
-        if !old_members.contains_key(key) {
-            changed.insert(key.clone());
-        }
-    }
-
-    // Module export identity.
-    if old.module != new.module {
-        changed.insert(DependencyKey::Module(old.file_id));
-        changed.insert(DependencyKey::Module(new.file_id));
-    }
-
-    // Require aliases: consumers of the aliased module must refresh.
-    if old.aliases != new.aliases {
-        for alias in old.aliases.iter().chain(new.aliases.iter()) {
-            changed.insert(DependencyKey::Module(alias.module_file));
-        }
-    }
-
-    changed
-}
-
-/// Publish the positive Type key plus negative TypeName keys for a changed type.
-///
-/// File-private types are skipped: they are only visible in their own file, and
-/// references in the declaring file are rebuilt in the same write.
-fn insert_type_changed_keys(changed: &mut ChangedKeys, scope: TypeScope, full_name: &SmolStr) {
-    changed.insert(DependencyKey::Type(scope, full_name.clone()));
-    if matches!(scope, TypeScope::File(_)) {
-        return;
-    }
-    changed.insert(DependencyKey::TypeName(full_name.clone()));
-    if let Some((_, bare)) = full_name.rsplit_once('.') {
-        changed.insert(DependencyKey::TypeName(SmolStr::new(bare)));
-    }
 }
 
 pub(crate) fn workspace_type_index_for(
@@ -775,10 +620,12 @@ pub(crate) fn type_defs_in_scope(
     }
 }
 
-/// Look up a global type (`@class` etc.) by full name (cross-file, reuses the workspace type index).
+/// Resolve a type name as a global Lua value. Annotation lookup uses
+/// `resolve_type_def` and can still see type-only flag definitions.
 pub(crate) fn global_type_by_name(db: &SemanticDatabase, full_name: SmolStr) -> Option<SemanticId> {
     find_global_types(db, &full_name)
-        .first()
+        .iter()
+        .find(|def| !def.is_type_only_flags())
         .map(|def| def.id.clone())
 }
 
@@ -1926,24 +1773,38 @@ fn push_type_associated_owner_ids(
         }
         for &(file_id, ref bare_name) in locations {
             if let Some(decl_id) = index.runtime_value_in(file_id, bare_name) {
-                if let Some(decl_owner) = canonical_owner_id(db, &decl_id) {
-                    push_unique_owner_id(out, decl_owner);
-                }
-                // Main-workspace `---@meta` API files use a global runtime table
-                // (`_KLuaPlayer = {}`) as the type surface, while its methods are
-                // declared under `Name("_KLuaPlayer")`. Include that owner so
-                // `@class _KLuaPlayer` + `function _KLuaPlayer.Msg` resolves.
-                if let SemanticId::Decl(key) = &decl_id
-                    && let Some(decl_facts) = db.file_facts_of(key.file_id)
-                    && let Some(decl) = decl_facts.decl_by_id(&decl_id)
-                    && matches!(decl.kind, DeclKind::Global)
-                    && decl_facts.is_meta
-                    && file_workspace_id(db, key.file_id).is_some_and(|ws| ws.is_main())
-                {
-                    push_unique_owner_id(
-                        out,
-                        OwnerId::Concrete(SemanticId::name(decl.name.clone())),
-                    );
+                let decl_info = match &decl_id {
+                    SemanticId::Decl(key) => db
+                        .file_facts_of(key.file_id)
+                        .and_then(|facts| facts.decl_by_id(&decl_id)),
+                    _ => None,
+                };
+                // `---@type Foo` + `Foo = {}` is a *reference* to Foo, not Foo's
+                // definition table; it must not contribute its runtime members
+                // to the class surface.
+                let is_reference = decl_info.is_some_and(|decl| decl.doc_type_syntax.is_some());
+                if !is_reference {
+                    if let Some(decl_owner) = canonical_owner_id(db, &decl_id) {
+                        push_unique_owner_id(out, decl_owner);
+                    }
+                    if let Some(decl) = decl_info {
+                        push_definition_table_fields_owner(db, decl, out);
+                        // Main-workspace `---@meta` API files use a global runtime table
+                        // as the type surface, while its methods are declared under
+                        // `Name("...")`. Include that owner so `@class` + dotted methods
+                        // resolve.
+                        if matches!(decl.kind, DeclKind::Global)
+                            && db
+                                .file_facts_of(decl.file_id)
+                                .is_some_and(|facts| facts.is_meta)
+                            && file_workspace_id(db, decl.file_id).is_some_and(|ws| ws.is_main())
+                        {
+                            push_unique_owner_id(
+                                out,
+                                OwnerId::Concrete(SemanticId::name(decl.name.clone())),
+                            );
+                        }
+                    }
                 }
             }
             if let Some(facts) = db.file_facts_of(file_id) {
@@ -1952,14 +1813,86 @@ fn push_type_associated_owner_ids(
                         continue;
                     };
                     for decl in facts.decls_by_owner_syntax(owner_syntax) {
+                        if decl.doc_type_syntax.is_some() {
+                            continue;
+                        }
                         if let Some(decl_owner) = canonical_owner_id(db, &decl.id) {
                             push_unique_owner_id(out, decl_owner);
                         }
+                        push_definition_table_fields_owner(db, decl, out);
                     }
+                    push_definition_owner_syntax_fields_owner(db, file_id, owner_syntax, out);
                 }
             }
         }
         break;
+    }
+}
+
+/// A `---@class` / `---@enum` definition whose runtime value is a table literal
+/// (`choice = { first = 13 }`) stores that literal's fields under a synthetic table
+/// owner. Associate it with the type so `Def`/`Ref` member lookup and completion
+/// see the definition table's own fields, including from other files.
+fn push_definition_table_fields_owner(db: &SemanticDatabase, decl: &Decl, out: &mut Vec<OwnerId>) {
+    let Some(value_syntax) = decl.value_expr_syntax else {
+        return;
+    };
+    let Some(tree) = db.syntax_tree_of(decl.file_id) else {
+        return;
+    };
+    let Some(node) = value_syntax.to_node_from_root(&tree.get_red_root()) else {
+        return;
+    };
+    let Some(expr) = LuaExpr::cast(node) else {
+        return;
+    };
+    push_definition_table_expr_owners(decl.file_id, &expr, out);
+}
+
+/// A type definition attached to a statement that writes a table into a
+/// declaration or member (`t.PPP = { ... }`) uses that table literal's synthetic
+/// owner as its runtime member surface.
+fn push_definition_owner_syntax_fields_owner(
+    db: &SemanticDatabase,
+    file_id: FileId,
+    owner_syntax: LuaSyntaxId,
+    out: &mut Vec<OwnerId>,
+) {
+    let Some(tree) = db.syntax_tree_of(file_id) else {
+        return;
+    };
+    let Some(owner_node) = owner_syntax.to_node_from_root(&tree.get_red_root()) else {
+        return;
+    };
+    for expr in owner_node.children().filter_map(LuaExpr::cast) {
+        push_definition_table_expr_owners(file_id, &expr, out);
+    }
+}
+
+/// `---@enum Choice` + `choice = makeEnum { first = 13 }`: the enum constructor receives
+/// its members as a direct table-literal argument. That table's synthetic owner
+/// is the runtime surface of the enum definition as well.
+fn push_definition_table_expr_owners(file_id: FileId, expr: &LuaExpr, out: &mut Vec<OwnerId>) {
+    match expr {
+        LuaExpr::TableExpr(table) => {
+            push_unique_owner_id(out, OwnerId::Table(file_id, table.get_range()));
+        }
+        LuaExpr::CallExpr(call) => {
+            let Some(args) = call.get_args_list() else {
+                return;
+            };
+            for arg in args.get_args() {
+                if let LuaExpr::TableExpr(table) = &arg {
+                    push_unique_owner_id(out, OwnerId::Table(file_id, table.get_range()));
+                }
+            }
+        }
+        LuaExpr::ParenExpr(paren) => {
+            if let Some(inner) = paren.get_expr() {
+                push_definition_table_expr_owners(file_id, &inner, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1981,7 +1914,10 @@ pub(crate) fn resolve_owner_ids(db: &SemanticDatabase, owner: &SemanticId) -> Ve
         SemanticId::Name(name) => {
             let name_str = SmolStr::new(name.as_str());
             // Named type + its runtime value (`---@class M` + `local M = {}`).
-            for def in type_defs_in_scope(db, TypeScope::Global, name_str.clone()).iter() {
+            for def in type_defs_in_scope(db, TypeScope::Global, name_str.clone())
+                .iter()
+                .filter(|def| !def.is_type_only_flags())
+            {
                 if let ExportKey::Type(scope, full_name) = def.export_key() {
                     push_unique_owner_id(&mut out, OwnerId::Type(scope, full_name));
                 }
@@ -2101,6 +2037,16 @@ pub(crate) fn decl_type(
         && let Some(module_file_id) = module_file_from(db, config, &module_path, file_id)
     {
         return TypeShell::ModuleRef(module_file_id);
+    }
+
+    // `---@class Foo` / `---@enum Foo` directly before a runtime declaration:
+    // the declaration names Foo's definition table rather than a reference.
+    if let Some(owner_syntax) = decl.owner_syntax
+        && let Some(def) = facts.type_def_by_owner_syntax(owner_syntax)
+        && matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum)
+        && !def.flags.enum_flags
+    {
+        return TypeShell::Named(def.full_name.clone());
     }
 
     // Parameter declaration: `---@param` annotation (belongs to the closure signature, matched by name).
@@ -3045,14 +2991,17 @@ pub(crate) fn module_export_type(
             // Merging the runtime variable name (`Bar`) would produce an
             // unrelated union member and make `require("mod")` appear as
             // `(Bar|{...})` instead of `Foo.Bar`.
-            let declared_type_name = facts
+            let declared = facts
                 .decl_by_id(decl)
                 .and_then(|decl| decl.owner_syntax)
                 .and_then(|owner| facts.type_def_by_owner_syntax(owner))
-                .filter(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum))
-                .map(|def| def.full_name.clone());
-            if let Some(type_name) = declared_type_name {
-                shell = TypeShell::Named(type_name.clone());
+                .filter(|def| matches!(def.kind, TypeDefKind::Class | TypeDefKind::Enum));
+            if let Some(def) = declared {
+                // The flag type names an integer mask. The module exports
+                // the table that holds the constants.
+                if !def.flags.enum_flags {
+                    shell = TypeShell::Named(def.full_name.clone());
+                }
             } else {
                 shell.merge(TypeShell::Named(name.clone()));
             }
@@ -3386,10 +3335,15 @@ fn expr_type_node(
             } else if op == Some(UnaryOperator::OpUnm) {
                 expr_type_arithmetic(db, facts, file, config, LuaExpr::UnaryExpr(unary))
             } else {
-                unary
+                let operand = unary
                     .get_expr()
                     .map(|expr| expr_type(db, facts, file, config, expr).first_result())
-                    .unwrap_or(TypeShell::None)
+                    .unwrap_or(TypeShell::None);
+                if op == Some(UnaryOperator::OpBNot) && is_flag_type(db, &operand) {
+                    TypeShell::Primitive(PrimitiveType::Integer)
+                } else {
+                    operand
+                }
             }
         }
         LuaExpr::ParenExpr(paren) => paren
@@ -3398,6 +3352,30 @@ fn expr_type_node(
             .unwrap_or(TypeShell::None),
         _ => TypeShell::None,
     }
+}
+
+/// Keep a flag parameter numeric when projecting a function's return type.
+fn is_flag_type(db: &SemanticDatabase, ty: &TypeShell) -> bool {
+    let TypeShell::Named(name) = ty else {
+        return false;
+    };
+    let mut name = name.clone();
+    let mut seen = HashSet::new();
+    while seen.insert(name.clone()) {
+        let definitions = find_global_types(db, &name);
+        let Some(def) = definitions.first() else {
+            break;
+        };
+        if def.flags.enum_flags {
+            return true;
+        }
+        let Some(alias) = def.alias_type else { break };
+        let TypeShell::Named(next) = lower_doc_type(db, def.file_id, alias, &[]) else {
+            break;
+        };
+        name = next;
+    }
+    false
 }
 
 /// Evaluate numeric categories and checked constants in one source-bounded walk.
@@ -3485,7 +3463,7 @@ fn expr_type_arithmetic(
                         candidate,
                         TypeShell::Primitive(PrimitiveType::Integer)
                             | TypeShell::Literal(LiteralShell::Integer(_))
-                    )
+                    ) || is_flag_type(db, candidate)
                 };
                 let mut shell = TypeShell::None;
                 if op == BinaryOperator::OpDiv {
@@ -3531,6 +3509,7 @@ fn expr_type_arithmetic(
                                 None => TypeShell::Primitive(PrimitiveType::Number),
                             }
                         }
+                        ty if is_flag_type(db, ty) => TypeShell::Primitive(PrimitiveType::Integer),
                         candidate => candidate.clone(),
                     };
                     result.merge(candidate);

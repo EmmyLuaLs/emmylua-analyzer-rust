@@ -552,7 +552,9 @@ mod tests {
         for (key, write, accepted) in [
             ("1.0", "", true),
             ("1", "t[1.0] = nil", false),
-            ("'1'", "", false),
+            // A missing key on a table literal is Unknown, not Nil, so a
+            // non-equivalent string key does not produce an assignment mismatch.
+            ("'1'", "", true),
         ] {
             let source = format!(
                 r#"

@@ -2011,6 +2011,111 @@ fn test_doc_deprecated_on_class_and_field() {
 }
 
 #[test]
+fn test_deprecated_message_on_type_field_decl_and_signature() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "a.lua",
+        "---@deprecated Use NewThing instead\n\
+         ---@class OldThing\n\
+         ---@deprecated Use new_field instead\n\
+         ---@field old_field number\n\
+         local OldThing = {}\n\
+         ---@deprecated Use new_fn instead\n\
+         function old_fn() end",
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let old = facts.type_def_by_name("OldThing").expect("OldThing");
+    assert_eq!(
+        old.deprecated_message.as_deref(),
+        Some("Use NewThing instead")
+    );
+    let field = facts
+        .members
+        .iter()
+        .find(|m| m.key.name() == Some("old_field"))
+        .expect("old_field");
+    assert!(field.deprecated);
+    assert_eq!(
+        field.deprecated_message.as_deref(),
+        Some("Use new_field instead")
+    );
+    let decl = facts
+        .decls
+        .iter()
+        .find(|d| d.name.as_str() == "old_fn")
+        .expect("old_fn decl");
+    assert!(decl.deprecated);
+    assert_eq!(
+        decl.deprecated_message.as_deref(),
+        Some("Use new_fn instead")
+    );
+    let sig = facts.signatures.first().expect("signature");
+    let docs = sig.docs.as_ref().expect("doc");
+    assert!(docs.deprecated);
+    assert_eq!(
+        docs.deprecated_message.as_deref(),
+        Some("Use new_fn instead")
+    );
+}
+
+#[test]
+fn test_deprecated_message_on_table_field() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "a.lua",
+        "local M = {\n\
+         \x20   ---@deprecated Use fresh\n\
+         \x20   old = { nested = 1 },\n\
+         }\n",
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let field = facts
+        .members
+        .iter()
+        .find(|m| m.key.name() == Some("old"))
+        .expect("old field");
+    assert!(field.deprecated);
+    assert_eq!(field.deprecated_message.as_deref(), Some("Use fresh"));
+    let nested = facts
+        .members
+        .iter()
+        .find(|m| m.key.name() == Some("nested"))
+        .expect("nested field");
+    assert!(!nested.deprecated);
+    assert_eq!(nested.deprecated_message, None);
+}
+
+#[test]
+fn test_deprecated_attribute_message() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "a.lua",
+        "---@[deprecated(\"use new_fn instead\")]\n\
+         local old_fn = function() end",
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let decl = facts
+        .decls
+        .iter()
+        .find(|d| d.name.as_str() == "old_fn")
+        .expect("old_fn decl");
+    assert!(decl.deprecated);
+    assert_eq!(
+        decl.deprecated_message.as_deref(),
+        Some("use new_fn instead")
+    );
+}
+
+#[test]
 fn test_signature_doc_generic_and_flags() {
     let mut db = setup();
     let fid = set_test_file(
@@ -2177,6 +2282,33 @@ fn test_signature_doc_return_overload_named() {
     );
     assert_eq!(docs.return_overloads[3].0.as_deref(), Some("errcode"));
     assert!(docs.returns.is_empty());
+}
+
+#[test]
+fn test_signature_doc_raises() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "a.lua",
+        "---@class ParseError\n\
+         ---@raises string # empty input\n\
+         ---@raises ParseError\n\
+         function f()\n\
+         end",
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let sig = facts.signatures.first().expect("signature");
+    let docs = sig.docs.as_ref().expect("doc");
+    assert!(!docs.is_empty(), "only @raises must still count as docs");
+    assert_eq!(docs.raises.len(), 2, "@raises rows");
+    let model = SemanticModel::new(&db, fid);
+    assert_eq!(model.doc_type_lua(docs.raises[0]), LuaType::String);
+    assert!(
+        !matches!(model.doc_type_lua(docs.raises[1]), LuaType::Unknown),
+        "@raises class type must resolve"
+    );
 }
 
 #[test]
@@ -2519,22 +2651,6 @@ fn test_relative_fixture_paths_are_rejected_by_uri_and_workspace_lookup() {
     );
     assert!(db.file_uri(fid_abs).is_some());
     assert_eq!(db.workspace_id_of(fid_abs), Some(WorkspaceId::Main));
-}
-
-#[test]
-fn test_parallel_for_each_file_runs_on_shared_snapshots() {
-    let mut db = setup();
-    set_test_file(&mut db, 1, "a.lua", "local a = 1");
-    set_test_file(&mut db, 2, "b.lua", "local b = 2");
-
-    let visited = std::sync::atomic::AtomicUsize::new(0);
-    db.parallel_for_each_file(|_file_id, model| {
-        // Touch semantic-backed per-file facts from worker-owned database clones.
-        let _ = model.file_facts();
-        visited.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    });
-
-    assert_eq!(visited.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
 fn access<'a>(facts: &'a FileFacts, source: &str, expression: &str) -> &'a MemberUse {
@@ -2973,4 +3089,64 @@ local e, f = forward()
         TypeShell::None,
         "an unknown final return is not a missing (nil) slot"
     );
+}
+
+#[test]
+fn test_decl_readonly_reflects_writes_in_file() {
+    let mut db = setup();
+    let fid = set_test_file(
+        &mut db,
+        1,
+        "readonly.lua",
+        r#"local written = 1
+written = 2
+local untouched = 1
+local upvalue = 1
+local function change_upvalue()
+    upvalue = upvalue + 1
+end
+local function untouched_fn() end
+local function reassigned_fn() end
+reassigned_fn = function() end
+---@readonly
+local annotated = 1
+annotated = 2
+local constant <const> = 1
+constant = 2
+local close_value <close> = nil
+close_value = nil
+local function params(p_untouched, p_written)
+    p_written = p_written + 1
+    return p_untouched + p_written
+end
+for i = 1, 1 do
+    i = 2
+end
+global_untouched = 1
+"#,
+    );
+
+    let facts = db.analysis().file_facts(fid).expect("facts");
+    let is_readonly = |name: &str| {
+        facts
+            .decls
+            .iter()
+            .find(|decl| decl.name == name)
+            .map(|decl| decl.is_readonly())
+            .unwrap_or_else(|| panic!("decl `{name}` not found"))
+    };
+
+    assert!(!is_readonly("written"));
+    assert!(is_readonly("untouched"));
+    assert!(!is_readonly("upvalue"));
+    assert!(is_readonly("change_upvalue"));
+    assert!(is_readonly("untouched_fn"));
+    assert!(!is_readonly("reassigned_fn"));
+    assert!(is_readonly("annotated"));
+    assert!(is_readonly("constant"));
+    assert!(is_readonly("close_value"));
+    assert!(is_readonly("i"));
+    assert!(is_readonly("p_untouched"));
+    assert!(!is_readonly("p_written"));
+    assert!(!is_readonly("global_untouched"));
 }

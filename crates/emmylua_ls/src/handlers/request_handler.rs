@@ -44,6 +44,7 @@ use super::{
     document_selection_range::on_document_selection_range_handle,
     document_symbol::on_document_symbol,
     emmy_annotator::{EmmyAnnotatorRequest, on_emmy_annotator_handler},
+    emmy_flags::{FlagsRequest, on_emmy_flags},
     fold_range::on_folding_range_handler,
     hover::on_hover,
     implementation::on_implementation_handler,
@@ -91,6 +92,7 @@ pub async fn on_request_handler(
 ) -> Result<(), Box<dyn Error + Sync + Send>> {
     dispatch_request!(req, server_context, {
         HoverRequest => on_hover,
+        FlagsRequest => on_emmy_flags,
         DocumentSymbolRequest => on_document_symbol,
         FoldingRangeRequest => on_folding_range_handler,
         DocumentColor => on_document_color,

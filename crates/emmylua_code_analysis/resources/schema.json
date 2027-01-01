@@ -72,6 +72,8 @@
       "$ref": "#/$defs/EmmyrcInlayHint",
       "default": {
         "enable": true,
+        "endHint": true,
+        "endHintMinLines": 25,
         "enumParamHint": false,
         "indexHint": true,
         "localHint": true,
@@ -780,6 +782,20 @@
           "description": "Enable inlay hints.",
           "type": "boolean",
           "default": true,
+          "x-vscode-setting": true
+        },
+        "endHint": {
+          "description": "Show a hint after `end` identifying a long function / if / loop block.\n\nExample:\n\n```lua\nif ready then\n    -- many lines...\nend -- `if ready`\n```",
+          "type": "boolean",
+          "default": true,
+          "x-vscode-setting": true
+        },
+        "endHintMinLines": {
+          "description": "Minimum number of lines before an `end` hint is shown.",
+          "type": "integer",
+          "format": "uint",
+          "default": 25,
+          "minimum": 0,
           "x-vscode-setting": true
         },
         "enumParamHint": {

@@ -154,7 +154,7 @@ impl ProviderVirtualWorkspace {
     }
 
     pub fn get_emmyrc(&self) -> Emmyrc {
-        self.analysis.emmyrc.deref().clone()
+        self.analysis.emmyrc().clone()
     }
 
     pub fn update_emmyrc(&mut self, emmyrc: Emmyrc) {

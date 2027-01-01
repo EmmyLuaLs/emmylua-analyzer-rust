@@ -46,6 +46,8 @@ pub struct Member {
     pub implicit_self: Option<LuaSyntaxId>,
     /// `---@deprecated` (same comment block as `@field`).
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]` (same comment block as `@field`).
+    pub deprecated_message: Option<SmolStr>,
     /// Access visibility annotation (`@public`/`@protected`/`@private`/`@package`/`@internal`; default Public).
     pub visibility: VisibilityKind,
     /// `---@readonly` (annotation owned by this member).
@@ -75,6 +77,7 @@ impl Member {
             is_method: false,
             implicit_self: None,
             deprecated: false,
+            deprecated_message: None,
             visibility: VisibilityKind::Public,
             readonly: false,
             index_key_syntax: None,
@@ -102,6 +105,8 @@ impl AccessPath {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberUse {
     pub syntax: LuaSyntaxId,
+    /// Includes assignment targets with a computed key or unresolved owner.
+    pub is_write: bool,
     pub key: LuaMemberKey,
     pub key_range: TextRange,
     pub key_expr: Option<LuaSyntaxId>,

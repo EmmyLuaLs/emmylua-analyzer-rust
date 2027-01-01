@@ -696,7 +696,8 @@ fn test_vararg_packing_expands_only_the_last_unkeyed_field() {
     for name in ["missing", "also_missing"] {
         assert_eq!(
             model.type_of_decl(&decl_of(&model, name)),
-            Some(LuaType::Nil)
+            Some(LuaType::Unknown),
+            "{name}: out-of-range table-literal indices are Unknown"
         );
     }
 }
