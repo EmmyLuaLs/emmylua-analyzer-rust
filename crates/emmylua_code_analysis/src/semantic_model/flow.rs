@@ -18,10 +18,12 @@ use crate::semantic_db;
 mod array;
 #[cfg(test)]
 mod callable_tests;
+mod entry;
 mod guards;
 mod metatable;
 mod receiver;
 
+pub(crate) use entry::may_lack_entry;
 pub(crate) use metatable::metatable_type_at;
 
 use std::collections::HashSet;

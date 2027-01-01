@@ -463,6 +463,21 @@ pub fn member_type(
     member_info(model, prefix_type, key).map(|info| info.typ)
 }
 
+/// What an index signature of `prefix_type` gives for the member `key` (`t.x`, `t[1]`): the step
+/// after a lookup that found no named member.
+pub(crate) fn index_signature_for_key(
+    model: &SemanticModel,
+    prefix_type: &LuaType,
+    key: &LuaMemberKey,
+) -> Option<LuaType> {
+    let key_type = match key {
+        LuaMemberKey::Name(name) => LuaType::StringConst(name.clone().into()),
+        LuaMemberKey::Integer(i) => LuaType::IntegerConst(*i),
+        LuaMemberKey::None => return None,
+    };
+    index_signature_type(model, prefix_type, &key_type)
+}
+
 /// Value type of the first index signature whose key domain accepts `key_type`:
 /// `table<K, V>`, `{ [K]: V }` and `---@field [K] V` (`t.x` / `t[k]` with no named member).
 /// Arrays and table literals keep their own read rules (`T[]` reads `T?`).

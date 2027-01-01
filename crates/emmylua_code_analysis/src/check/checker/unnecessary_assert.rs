@@ -7,6 +7,7 @@ use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaDocType, LuaExpr, LuaLiteralTok
 use crate::DiagnosticCode;
 use crate::LuaType;
 use crate::semantic_model::SemanticModel;
+use crate::semantic_model::flow::may_lack_entry;
 
 use super::{CheckContext, Checker};
 
@@ -42,7 +43,7 @@ fn check_assert_rule(
     let expr_type = doc_literal_type(semantic_model, &first_expr).unwrap_or_else(|| {
         semantic_model.type_of_expr_at(first_expr.get_syntax_id(), first_expr.get_range().start())
     });
-    if expr_type.is_always_truthy() {
+    if expr_type.is_always_truthy() && !may_lack_entry(semantic_model, &first_expr) {
         context.add_diagnostic(
             DiagnosticCode::UnnecessaryAssert,
             call_expr.get_range(),

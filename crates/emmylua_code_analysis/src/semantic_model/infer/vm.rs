@@ -28,8 +28,8 @@ use crate::semantic_db::types::PrimitiveType;
 use crate::semantic_model::doc_types::DocTypeScope;
 use crate::semantic_model::flow::{ExprCastMode, type_of_expr_with_cast};
 use crate::semantic_model::member::{
-    MemberInfo, index_signature_type, metatable_type, table_const_class_type,
-    table_metatable_index_info,
+    MemberInfo, index_signature_for_key, index_signature_type, metatable_type,
+    table_const_class_type, table_metatable_index_info,
 };
 use crate::semantic_model::type_eval::{
     class_generic_map, eval_conditionals, expand_alias_generic, expand_alias_head,
@@ -1411,14 +1411,7 @@ impl<'a> InferVm<'a> {
         }
         // No named member: an index signature covering the key (`table<string, V>`,
         // `---@field [string] V`) types the read as `V`.
-        let key_ty = match key {
-            LuaMemberKey::Name(name) => Some(LuaType::StringConst(name.clone().into())),
-            LuaMemberKey::Integer(i) => Some(LuaType::IntegerConst(*i)),
-            LuaMemberKey::None => None,
-        };
-        if let Some(key_ty) = key_ty
-            && let Some(ty) = index_signature_type(self.model, &owner.ty, &key_ty)
-        {
+        if let Some(ty) = index_signature_for_key(self.model, &owner.ty, key) {
             return Value::plain(ty);
         }
         // Only named types have a closed member surface where a missing key is
