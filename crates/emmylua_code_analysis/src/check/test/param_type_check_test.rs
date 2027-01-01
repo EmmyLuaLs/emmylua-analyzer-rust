@@ -4659,12 +4659,14 @@ mod test {
                 ---@class Opts
                 ---@field title {field}
 
+                ---@class Other
+                ---@field size integer
+
                 ---@param a {param}
                 local function take(a) return a end
 
-                ---@param opts Opts|nil
+                ---@param opts Opts|Other
                 local function ask(opts)
-                    opts = opts or {{}}
                     take(opts.title)
                 end
                 return ask
