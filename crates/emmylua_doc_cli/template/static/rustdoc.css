@@ -841,6 +841,20 @@ a:hover {
   margin-top: 8px;
 }
 
+.return-variants {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.return-variants li {
+  margin: 4px 0;
+  font-size: 13.5px;
+}
+
+.return-variants .param-type {
+  margin-left: 4px;
+}
+
 .member-overloads .member-signature pre.signature {
   margin-top: 4px;
   opacity: 0.92;

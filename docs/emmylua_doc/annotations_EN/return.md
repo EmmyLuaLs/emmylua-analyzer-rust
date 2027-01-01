@@ -16,7 +16,7 @@ Define return value types and description information for functions.
 ---@return <type2> [name2] [description2]
 
 -- Correlated return rows (one row per possible return tuple)
----@return_overload <type1>, <type2>[, <type3>...]
+---@return_overload <type1> [name1], <type2> [name2][, <type3> [name3]...]
 ```
 
 ## Examples

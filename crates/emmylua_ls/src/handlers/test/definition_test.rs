@@ -1141,6 +1141,21 @@ function g_config.get() end
         Ok(())
     }
 
+    #[gtest]
+    fn array_field_value_name_goto_definition() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        check!(ws.check_definition(
+            r#"local payload = {}
+handle { "first", <??>payload }
+"#,
+            vec![Expected {
+                file: "".to_string(),
+                line: 0
+            }]
+        ));
+        Ok(())
+    }
+
     /// A positional table field has no key, so tokens inside its value are not on a member key.
     #[gtest]
     fn test_name_inside_positional_field_value() -> Result<()> {

@@ -5,6 +5,8 @@ use lsp_types::{
 };
 use std::sync::Arc;
 
+#[cfg(test)]
+use crate::context;
 use crate::context::{ServerContextSnapshot, UpdateEvent, WorkspaceDiagnosticLevel};
 
 pub async fn on_did_open_text_document(
@@ -19,6 +21,7 @@ pub async fn process_did_open_text_document(
     context: ServerContextSnapshot,
     params: DidOpenTextDocumentParams,
 ) -> Option<()> {
+    let version = params.text_document.version;
     let uri = params.text_document.uri;
     let text = params.text_document.text;
 
@@ -68,7 +71,7 @@ pub async fn process_did_open_text_document(
         if let Some(file_id) = file_id {
             context
                 .file_diagnostic()
-                .add_diagnostic_task(file_id, interval)
+                .add_diagnostic_task(file_id, Some(version), interval)
                 .await;
         }
     }
@@ -122,6 +125,7 @@ pub async fn process_did_change_text_document(
     context: ServerContextSnapshot,
     params: DidChangeTextDocumentParams,
 ) -> Option<()> {
+    let version = params.text_document.version;
     let uri = params.text_document.uri;
     let text = params.content_changes.first()?.text.clone();
 
@@ -151,6 +155,9 @@ pub async fn process_did_change_text_document(
         return None;
     }
 
+    #[cfg(test)]
+    context::test_hooks::maybe_panic_update(&uri);
+
     // Update file and get settings
     let (file_id, interval) = context
         .analysis()
@@ -170,7 +177,7 @@ pub async fn process_did_change_text_document(
         if let Some(file_id) = file_id {
             context
                 .file_diagnostic()
-                .add_diagnostic_task(file_id, interval)
+                .add_diagnostic_task(file_id, Some(version), interval)
                 .await;
         }
     }
@@ -219,7 +226,7 @@ pub async fn process_did_close_document(
         .analysis()
         .try_with_snapshot(|analysis| {
             let file_id = analysis.get_file_id(uri)?;
-            Some(analysis.db.get_file_text(file_id).is_some())
+            Some(analysis.db().get_file_text(file_id).is_some())
         })
         .unwrap_or(false);
     if !file_exists {

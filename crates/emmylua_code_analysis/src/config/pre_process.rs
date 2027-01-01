@@ -1,5 +1,9 @@
 use regex::Regex;
-use std::{collections::HashSet, path::PathBuf, process::Command};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use crate::config::configs::{EmmyrcWorkspacePathConfig, EmmyrcWorkspacePathItem};
 
@@ -74,7 +78,17 @@ impl PreProcessContext {
 
         path = self.replace_placeholders(&path, workspace_str);
 
-        if path.starts_with('~') {
+        // Only `~`, `~/...` and `~\...` are home-directory shorthands. Anything
+        // else starting with `~` (for example `~user` or a non-ASCII name) is a
+        // regular relative path.
+        let tilde_rest = if path == "~" {
+            Some("")
+        } else if let Some(rest) = path.strip_prefix("~/") {
+            Some(rest)
+        } else {
+            path.strip_prefix("~\\")
+        };
+        if let Some(rest) = tilde_rest {
             let home_dir = match dirs::home_dir() {
                 Some(path) => path,
                 None => {
@@ -82,17 +96,18 @@ impl PreProcessContext {
                     return path;
                 }
             };
-            path = home_dir.join(&path[2..]).to_string_lossy().to_string();
-        } else if path.starts_with("./") {
-            path = self
-                .workspace
-                .join(&path[2..])
-                .to_string_lossy()
-                .to_string();
-        } else if PathBuf::from(&path).is_absolute() {
-            path = path.to_string();
+            let joined = if rest.is_empty() {
+                home_dir
+            } else {
+                home_dir.join(rest)
+            };
+            path = path_to_string(joined, &path);
+        } else if let Some(rest) = path.strip_prefix("./") {
+            path = path_to_string(self.workspace.join(rest), &path);
+        } else if Path::new(&path).is_absolute() {
+            // Already absolute; nothing to resolve.
         } else {
-            path = self.workspace.join(&path).to_string_lossy().to_string();
+            path = path_to_string(self.workspace.join(&path), &path);
         }
 
         path
@@ -165,6 +180,21 @@ impl PreProcessContext {
     }
 }
 
+/// Converts a processed path back to the `String` config representation.
+///
+/// Configuration values are UTF-8 strings, so a non-UTF-8 join result cannot be
+/// represented without corrupting it. In that case keep the original value
+/// instead of lossily rewriting the path.
+fn path_to_string(path: PathBuf, fallback: &str) -> String {
+    match path.into_os_string().into_string() {
+        Ok(path) => path,
+        Err(_) => {
+            log::error!("Warning: processed path is not valid UTF-8, keeping the original path");
+            fallback.to_string()
+        }
+    }
+}
+
 fn get_luarocks_deploy_dir() -> String {
     Command::new("luarocks")
         .args(["config", "deploy_lua_dir"])
@@ -178,4 +208,56 @@ fn get_luarocks_deploy_dir() -> String {
             }
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PreProcessContext;
+    use std::path::PathBuf;
+
+    #[test]
+    fn tilde_expansion_only_matches_home_shorthand() {
+        let workspace = PathBuf::from("workspace-root");
+        let context = PreProcessContext::new(workspace.clone());
+
+        // Inputs that must not be treated as `~` expansion and must not panic.
+        for input in ["", "~用", "~other"] {
+            let processed = context.pre_process_path(input);
+            assert_eq!(PathBuf::from(&processed), workspace.join(input));
+            assert!(!processed.contains('\u{fffd}'));
+        }
+
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(PathBuf::from(context.pre_process_path("~")), home);
+            assert_eq!(PathBuf::from(context.pre_process_path("~/")), home);
+            assert_eq!(
+                PathBuf::from(context.pre_process_path("~/x")),
+                home.join("x")
+            );
+            assert_eq!(
+                PathBuf::from(context.pre_process_path("~\\x")),
+                home.join("x")
+            );
+            assert_eq!(
+                PathBuf::from(context.pre_process_path("~/../x")),
+                home.join("../x")
+            );
+        }
+    }
+
+    #[test]
+    fn dedup_does_not_panic_on_edge_paths() {
+        let context = PreProcessContext::new(PathBuf::from("workspace-root"));
+        let inputs = [
+            "".to_string(),
+            "~".to_string(),
+            "~/".to_string(),
+            "~\\x".to_string(),
+            "~用".to_string(),
+            "~other".to_string(),
+            "~/../x".to_string(),
+        ];
+        let processed = context.process_and_dedup_string(inputs.iter());
+        assert!(!processed.is_empty());
+    }
 }

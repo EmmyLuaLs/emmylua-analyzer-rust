@@ -12,7 +12,8 @@
 //! every declaration stays a separate `MemberExport`.
 
 use emmylua_parser::{
-    LuaAstNode, LuaCallExpr, LuaExpr, LuaLiteralToken, LuaSyntaxId, VisibilityKind,
+    LuaAstNode, LuaCallExpr, LuaExpr, LuaLiteralToken, LuaSingleArgExpr, LuaSyntaxId,
+    LuaSyntaxNode, VisibilityKind,
 };
 
 use hashbrown::HashMap;
@@ -150,6 +151,8 @@ pub struct MemberExport {
     /// Access visibility (`@private` / `@protected` / ...).
     pub visibility: VisibilityKind,
     pub deprecated: bool,
+    /// Message from `---@deprecated [message]`.
+    pub deprecated_message: Option<SmolStr>,
     /// Source order inside `FileFacts.members`; preserved so overloads stay stable.
     pub order: u32,
 }
@@ -176,6 +179,7 @@ impl MemberExport {
             && self.is_method == other.is_method
             && self.visibility == other.visibility
             && self.deprecated == other.deprecated
+            && self.deprecated_message == other.deprecated_message
             && self.order == other.order
     }
 }
@@ -261,6 +265,7 @@ pub(super) fn build_file_exports(
             is_method: member.is_method,
             visibility: member.visibility,
             deprecated: member.deprecated,
+            deprecated_message: member.deprecated_message.clone(),
             order: order as u32,
         })
         .collect();
@@ -268,6 +273,7 @@ pub(super) fn build_file_exports(
     let runtime_values = facts
         .type_defs
         .iter()
+        .filter(|def| !def.is_type_only_flags())
         .filter_map(|def| {
             facts
                 .decl_named(def.name.as_str())
@@ -375,12 +381,20 @@ pub(crate) fn build_require_alias_contributions(
         }
     }
 
-    targets
-        .into_iter()
-        .map(|(decl, module_file)| RequireAliasContribution {
-            file_id,
-            decl,
-            module_file,
+    // Deterministic source order: HashMap iteration order differs between
+    // database instances, which made export vectors compare unequal across
+    // incremental and fresh builds.
+    facts
+        .decls
+        .iter()
+        .filter_map(|decl| {
+            targets
+                .get(&decl.id)
+                .map(|&module_file| RequireAliasContribution {
+                    file_id,
+                    decl: decl.id.clone(),
+                    module_file,
+                })
         })
         .collect()
 }
@@ -389,7 +403,7 @@ fn require_alias_target(
     db: &SemanticDatabase,
     config: &Emmyrc,
     facts: &FileFacts,
-    root: &emmylua_parser::LuaSyntaxNode,
+    root: &LuaSyntaxNode,
     expr: &LuaExpr,
     targets: &HashMap<SemanticId, FileId>,
 ) -> Option<FileId> {
@@ -416,19 +430,15 @@ fn require_module_file_from_call(
     caller: FileId,
     call: &LuaCallExpr,
 ) -> Option<FileId> {
-    let prefix = call.get_prefix_expr()?;
-    let LuaExpr::NameExpr(name) = prefix else {
-        return None;
-    };
-    if name.get_name_text().as_deref() != Some("require") {
+    if !call.is_require() {
         return None;
     }
-    let arg = call.get_args_list()?.get_args().next()?;
-    let LuaExpr::LiteralExpr(literal) = arg else {
+    let arg = call.get_args_list()?.get_single_arg_expr()?;
+    let LuaSingleArgExpr::LiteralExpr(literal) = arg else {
         return None;
     };
     let LuaLiteralToken::String(token) = literal.get_literal()? else {
         return None;
     };
-    query::module_file_from(db, config, SmolStr::new(token.get_value()), caller)
+    query::module_file_from(db, config, &token.get_value(), caller)
 }

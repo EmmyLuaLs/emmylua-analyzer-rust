@@ -70,7 +70,13 @@ pub fn load_workspace_files(
         .follow_links(true)
         .into_iter()
         .filter_entry(|e| !exclude_dir.iter().any(|dir| e.path().starts_with(dir)))
-        .filter_map(|e| e.ok())
+        .filter_map(|entry| match entry {
+            Ok(entry) => Some(entry),
+            Err(error) => {
+                log::warn!("workspace walk failed below {}: {error}", root.display());
+                None
+            }
+        })
         .filter(|e| e.file_type().is_file())
     {
         let path = entry.path();

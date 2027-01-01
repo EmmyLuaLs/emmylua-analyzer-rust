@@ -60,6 +60,15 @@ tags.return: |
     return "Hello"
   end
   ```
+tags.raises: |
+  `raises` 標籤用於記錄函數可能拋出的錯誤類型。
+  示例:
+  ```lua
+  ---@raises string # 當輸入為空時
+  function myFunction(input)
+    if input == "" then error("empty input") end
+  end
+  ```
 tags.generic: |
   `generic` 標籤用於表示泛型類型。
   示例:

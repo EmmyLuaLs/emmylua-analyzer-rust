@@ -1119,6 +1119,30 @@ mod tests {
     }
 
     #[test]
+    fn test_issue_1540_local_from_multi_return_is_single_value() {
+        let mut ws = VirtualWorkspace::new();
+
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::RedundantReturnValue,
+            r#"
+            local function impl()
+                return nil, "err"
+            end
+
+            local function wrapper()
+                local res = impl()
+                return res
+            end
+
+            ---@return any
+            local function caller()
+                return wrapper()
+            end
+        "#
+        ));
+    }
+
+    #[test]
     fn test_issue_567() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         assert!(ws.has_no_diagnostic(

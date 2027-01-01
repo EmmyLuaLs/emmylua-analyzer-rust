@@ -921,4 +921,27 @@ end
             "{next_line}"
         );
     }
+
+    #[test]
+    fn test_trailing_comment_after_local_without_value_is_not_duplicated() {
+        // two or more spaces before a trailing comment ask for comment alignment
+        assert_format!(
+            "local c              ---@type unknown\n",
+            "local c ---@type unknown\n"
+        );
+        assert_format!("local c  ---@type unknown\n", "local c ---@type unknown\n");
+        assert_format!("local c, d   -- plain\n", "local c, d -- plain\n");
+        assert_format!(
+            "local c  --[[@type unknown]]\nlocal d = 2\n",
+            "local c --[[@type unknown]]\nlocal d = 2\n"
+        );
+    }
+
+    #[test]
+    fn test_trailing_comment_alignment_with_local_without_value() {
+        assert_format!(
+            "local a = 1  -- first\nlocal bcd  -- second\nlocal e = 3  -- third\n",
+            "local a = 1 -- first\nlocal bcd   -- second\nlocal e = 3 -- third\n"
+        );
+    }
 }

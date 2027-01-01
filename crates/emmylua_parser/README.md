@@ -29,3 +29,22 @@ for node in chunk.descendants::<LuaAst>() {
     println!("{:?}", node);
 }
 ```
+
+### Parsing without a syntax tree
+
+Use `LuaParser::parse_events` to visit nodes and tokens without allocating a Rowan tree.
+The parser resolves parent relationships and comment placement before calling the
+visitor. Token ranges are byte offsets into the input, including whitespace and
+comments. The function returns the same diagnostics as `LuaParser::parse`.
+
+```rust
+use emmylua_parser::{LuaParseEvent, LuaParser, LuaTokenKind, ParserConfig};
+
+let code = "local name = 42";
+let errors = LuaParser::parse_events(code, ParserConfig::default(), |event| {
+    if let LuaParseEvent::Token(LuaTokenKind::TkName, range) = event {
+        println!("{}", &code[range.start_offset..range.end_offset()]);
+    }
+});
+assert!(errors.is_empty());
+```
