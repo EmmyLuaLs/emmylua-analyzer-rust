@@ -21,6 +21,7 @@ pub enum LuaDocTag {
     Type(LuaDocTagType),
     Param(LuaDocTagParam),
     Return(LuaDocTagReturn),
+    Raises(LuaDocTagRaises),
     ReturnOverload(LuaDocTagReturnOverload),
     Overload(LuaDocTagOverload),
     Field(LuaDocTagField),
@@ -56,6 +57,7 @@ impl LuaAstNode for LuaDocTag {
             LuaDocTag::Type(it) => it.syntax(),
             LuaDocTag::Param(it) => it.syntax(),
             LuaDocTag::Return(it) => it.syntax(),
+            LuaDocTag::Raises(it) => it.syntax(),
             LuaDocTag::ReturnOverload(it) => it.syntax(),
             LuaDocTag::Overload(it) => it.syntax(),
             LuaDocTag::Field(it) => it.syntax(),
@@ -94,6 +96,7 @@ impl LuaAstNode for LuaDocTag {
             || kind == LuaSyntaxKind::DocTagType
             || kind == LuaSyntaxKind::DocTagParam
             || kind == LuaSyntaxKind::DocTagReturn
+            || kind == LuaSyntaxKind::DocTagRaises
             || kind == LuaSyntaxKind::DocTagReturnOverload
             || kind == LuaSyntaxKind::DocTagOverload
             || kind == LuaSyntaxKind::DocTagField
@@ -146,6 +149,9 @@ impl LuaAstNode for LuaDocTag {
             }
             LuaSyntaxKind::DocTagReturn => {
                 Some(LuaDocTag::Return(LuaDocTagReturn::cast(syntax).unwrap()))
+            }
+            LuaSyntaxKind::DocTagRaises => {
+                Some(LuaDocTag::Raises(LuaDocTagRaises::cast(syntax).unwrap()))
             }
             LuaSyntaxKind::DocTagReturnOverload => Some(LuaDocTag::ReturnOverload(
                 LuaDocTagReturnOverload::cast(syntax).unwrap(),
@@ -559,33 +565,77 @@ impl LuaDocTagReturn {
     }
 
     pub fn get_info_list(&self) -> Vec<(LuaDocType, Option<LuaNameToken>)> {
-        let mut result = Vec::new();
-        let mut current_type = None;
-        let mut current_name = None;
-        for child in self.syntax.children_with_tokens() {
-            match child.kind() {
-                LuaKind::Token(LuaTokenKind::TkComma) => {
-                    if let Some(type_) = current_type {
-                        result.push((type_, current_name));
-                    }
-                    current_type = None;
-                    current_name = None;
+        doc_return_info_list(&self.syntax)
+    }
+}
+
+/// Collects `(type, optional name)` pairs from a tag that uses the shared
+/// comma-separated `type [name], type [name]` layout (`@return` and
+/// `@return_overload`).
+fn doc_return_info_list(syntax: &LuaSyntaxNode) -> Vec<(LuaDocType, Option<LuaNameToken>)> {
+    let mut result = Vec::new();
+    let mut current_type = None;
+    let mut current_name = None;
+    for child in syntax.children_with_tokens() {
+        match child.kind() {
+            LuaKind::Token(LuaTokenKind::TkComma) => {
+                if let Some(type_) = current_type {
+                    result.push((type_, current_name));
                 }
-                LuaKind::Token(LuaTokenKind::TkName) => {
-                    current_name = Some(LuaNameToken::cast(child.into_token().unwrap()).unwrap());
-                }
-                k if LuaDocType::can_cast(k.into()) => {
-                    current_type = Some(LuaDocType::cast(child.into_node().unwrap()).unwrap());
-                }
-                _ => {}
+                current_type = None;
+                current_name = None;
             }
+            LuaKind::Token(LuaTokenKind::TkName) => {
+                current_name = Some(LuaNameToken::cast(child.into_token().unwrap()).unwrap());
+            }
+            k if LuaDocType::can_cast(k.into()) => {
+                current_type = Some(LuaDocType::cast(child.into_node().unwrap()).unwrap());
+            }
+            _ => {}
         }
+    }
 
-        if let Some(type_) = current_type {
-            result.push((type_, current_name));
+    if let Some(type_) = current_type {
+        result.push((type_, current_name));
+    }
+
+    result
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LuaDocTagRaises {
+    syntax: LuaSyntaxNode,
+}
+
+impl LuaAstNode for LuaDocTagRaises {
+    fn syntax(&self) -> &LuaSyntaxNode {
+        &self.syntax
+    }
+
+    fn can_cast(kind: LuaSyntaxKind) -> bool
+    where
+        Self: Sized,
+    {
+        kind == LuaSyntaxKind::DocTagRaises
+    }
+
+    fn cast(syntax: LuaSyntaxNode) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        if Self::can_cast(syntax.kind().into()) {
+            Some(Self { syntax })
+        } else {
+            None
         }
+    }
+}
 
-        result
+impl LuaDocDescriptionOwner for LuaDocTagRaises {}
+
+impl LuaDocTagRaises {
+    pub fn get_type(&self) -> Option<LuaDocType> {
+        self.child()
     }
 }
 
@@ -627,6 +677,10 @@ impl LuaDocTagReturnOverload {
 
     pub fn get_types(&self) -> LuaAstChildren<LuaDocType> {
         self.children()
+    }
+
+    pub fn get_info_list(&self) -> Vec<(LuaDocType, Option<LuaNameToken>)> {
+        doc_return_info_list(&self.syntax)
     }
 }
 

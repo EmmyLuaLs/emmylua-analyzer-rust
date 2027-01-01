@@ -27,6 +27,7 @@
 ### 函数注解
 - [`@param`](./param.md) - 参数定义
 - [`@return`](./return.md) - 返回值定义
+- [`@raises`](./raises.md) - 抛出错误文档
 - `@return_overload`（见 [`@return`](./return.md)）- 关联返回元组
 - [`@overload`](./overload.md) - 函数重载
 - [`@async`](./async.md) - 异步函数标记
@@ -48,6 +49,18 @@
 - [`@see`](./see.md) - 引用其他符号
 - [`@source`](./source.md) - 源代码引用
 - [`@version`](./version.md) - 版本要求
+
+## 文档链接
+
+在文档注释中可以使用类似 Rust 的文档内链接引用已文档化的符号：
+
+```lua
+--- 参见 [`Widget`]、[`Widget.name`] 和 [`module.function`]。
+```
+
+仅支持反引号包裹的形式。普通的 `[Widget]` 仍然是常规 Markdown 链接。
+语言服务器（跳转定义、补全、文档链接）以及 `emmylua_doc_cli` 的
+HTML/Markdown 输出都会解析这类链接。
 
 ## 使用指南
 
@@ -102,6 +115,7 @@ end
 #### 函数相关类
 - `@param` - 参数类型和描述
 - `@return` - 返回值类型和描述
+- `@raises` - 抛出错误类型和描述
 - `@overload` - 多种调用方式
 - `@async` - 异步函数标记
 
@@ -123,6 +137,7 @@ end
 | `@field` | 字段定义 | `---@field name string` |
 | `@param` | 参数定义 | `---@param name string` |
 | `@return` | 返回值定义 | `---@return boolean` |
+| `@raises` | 抛出错误文档 | `---@raises string # 无效输入` |
 | `@return_overload` | 关联返回元组 | `---@return_overload true, T` |
 | `@type` | 类型声明 | `---@type string` |
 | `@generic` | 泛型定义 | `---@generic T` |

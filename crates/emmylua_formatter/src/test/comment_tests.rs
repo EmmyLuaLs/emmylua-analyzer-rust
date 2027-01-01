@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod tests {
+    use crate::config;
+    use crate::format_text;
     use crate::{
         assert_format,
         config::{AlignConfig, CommentConfig, EmmyDocConfig, ExpandStrategy},
@@ -1464,6 +1466,32 @@ function f() end
     }
 
     #[test]
+    fn test_doc_comment_align_raises_columns() {
+        assert_format!(
+            r#"---@raises string # empty input
+---@raises ParseError # malformed input
+function f() end
+"#,
+            r#"---@raises string     # empty input
+---@raises ParseError # malformed input
+function f() end
+"#
+        );
+    }
+
+    #[test]
+    fn test_doc_comment_raises_tag_keyword_spacing() {
+        assert_format!(
+            r#"---@raises   string   when input is empty
+function f() end
+"#,
+            r#"---@raises string when input is empty
+function f() end
+"#
+        );
+    }
+
+    #[test]
     fn test_doc_comment_align_return_columns_with_interleaved_descriptions() {
         assert_format!(
             r#"--- first return docs
@@ -2412,10 +2440,10 @@ function foo(a, ...) end
         use emmylua_parser::LuaLanguageLevel;
 
         let source = "local x = f() --[[c]] -- a\n-- b\nlocal y = 1\n";
-        let config = crate::config::LuaFormatConfig::default();
-        let first = crate::format_text(source, LuaLanguageLevel::default(), &config).formatted;
+        let config = config::LuaFormatConfig::default();
+        let first = format_text(source, LuaLanguageLevel::default(), &config).formatted;
         assert_eq!(first, source);
-        let second = crate::format_text(&first, LuaLanguageLevel::default(), &config).formatted;
+        let second = format_text(&first, LuaLanguageLevel::default(), &config).formatted;
         assert_eq!(second, first);
     }
 }

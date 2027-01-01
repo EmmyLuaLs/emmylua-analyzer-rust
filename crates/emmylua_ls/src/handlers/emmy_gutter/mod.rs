@@ -2,7 +2,6 @@ mod emmy_gutter_detail_request;
 mod emmy_gutter_request;
 
 use std::str::FromStr;
-use std::sync::Mutex;
 
 use crate::{
     context::{RequestOutcome, ServerContextSnapshot, analysis_query, snapshot_query},
@@ -34,9 +33,9 @@ pub async fn on_emmy_gutter_handler(
         move |analysis| {
             let file_id = analysis.get_file_id(&uri)?;
             let model = analysis.semantic_model(file_id);
-            let document = analysis.db.document(file_id)?;
+            let document = analysis.db().document(file_id)?;
             let emmyrc = analysis.get_emmyrc();
-            build_gutter_infos(&model, &document, &analysis.db, &emmyrc)
+            build_gutter_infos(&model, &document, analysis.db(), &emmyrc)
         },
     )
     .await
@@ -184,18 +183,19 @@ pub async fn on_emmy_gutter_detail_handler(
         return RequestOutcome::Missing;
     };
     snapshot_query(context.analysis(), cancel_token, move |analysis| {
-        let locations = Mutex::new(Vec::new());
-        analysis.db.parallel_for_each_file(|file_id, model| {
+        let mut locations = Vec::new();
+        let db = analysis.db();
+        for file_id in db.file_ids() {
+            let model = SemanticModel::new(db, file_id);
             let Some(facts) = model.file_facts() else {
-                return;
+                continue;
             };
             let Some(document) = model.document(file_id) else {
-                return;
+                continue;
             };
             let Some(uri) = document.get_uri() else {
-                return;
+                continue;
             };
-            let mut locations = locations.lock().expect("gutter locations lock");
             for def in facts.type_defs.iter() {
                 if !model
                     .base_type_defs(&def.type_decl_id())
@@ -212,10 +212,8 @@ pub async fn on_emmy_gutter_detail_handler(
                     });
                 }
             }
-        });
-        Some(GutterDetailResponse {
-            locations: locations.into_inner().expect("gutter locations lock"),
-        })
+        }
+        Some(GutterDetailResponse { locations })
     })
     .await
 }
