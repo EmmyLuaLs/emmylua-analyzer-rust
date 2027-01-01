@@ -4,6 +4,7 @@ use emmylua_parser::{LuaAstNode, LuaIfStat};
 
 use crate::DiagnosticCode;
 use crate::semantic_model::SemanticModel;
+use crate::semantic_model::flow::may_lack_entry;
 
 use super::{CheckContext, Checker};
 
@@ -36,7 +37,7 @@ fn check_condition(
     condition: &emmylua_parser::LuaExpr,
 ) {
     let expr_type = semantic_model.type_of_expr(condition.get_syntax_id());
-    if expr_type.is_always_truthy() {
+    if expr_type.is_always_truthy() && !may_lack_entry(semantic_model, condition) {
         context.add_diagnostic(
             DiagnosticCode::UnnecessaryIf,
             condition.get_range(),

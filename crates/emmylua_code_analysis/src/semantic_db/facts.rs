@@ -2978,7 +2978,7 @@ fn is_scope_owner(node: &LuaAst) -> bool {
 }
 
 /// `LuaIndexKey` → file-independent member key.
-fn member_key_from_index_key(key: &LuaIndexKey) -> Option<LuaMemberKey> {
+pub(crate) fn member_key_from_index_key(key: &LuaIndexKey) -> Option<LuaMemberKey> {
     match key {
         LuaIndexKey::Name(_) | LuaIndexKey::String(_) => {
             Some(LuaMemberKey::Name(SmolStr::new(key.get_path_part())))
