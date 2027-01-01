@@ -4,7 +4,7 @@ use emmylua_parser::{LuaAstNode, LuaLocalStat, LuaSyntaxId};
 use rowan::TextRange;
 use smol_str::SmolStr;
 
-use crate::{FileId, LuaTypeDeclId, semantic_db::def::WorkspaceId};
+use crate::{FileId, GenericTplId, LuaTypeDeclId, semantic_db::def::WorkspaceId};
 
 use super::{DocGenericParam, SemanticId};
 
@@ -87,6 +87,15 @@ impl TypeDef {
             && self
                 .owner_syntax
                 .is_some_and(|owner| LuaLocalStat::can_cast(owner.get_kind()))
+    }
+
+    /// Stable generic identity for this type definition's `index`th parameter.
+    pub fn generic_tpl_id(&self, index: usize) -> GenericTplId {
+        GenericTplId::ClassType {
+            file_id: self.file_id.id,
+            start: self.name_range.start().into(),
+            index: index as u32,
+        }
     }
 
     pub fn new(
