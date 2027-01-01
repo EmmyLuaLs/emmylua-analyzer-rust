@@ -9,8 +9,9 @@
 
 use emmylua_code_analysis::{FileId, SemanticDatabase, SemanticId, SemanticModel, TypeDef};
 use emmylua_parser::{
-    LuaAstNode, LuaAstToken, LuaCallExpr, LuaDocNameType, LuaExpr, LuaGotoStat, LuaIndexExpr,
-    LuaLabelStat, LuaLiteralToken, LuaSyntaxKind, LuaSyntaxToken,
+    LuaAstNode, LuaAstToken, LuaBlock, LuaCallExpr, LuaDocNameType, LuaExpr, LuaGotoStat,
+    LuaIndexExpr, LuaLabelStat, LuaLiteralToken, LuaStat, LuaSyntaxKind, LuaSyntaxNode,
+    LuaSyntaxToken,
 };
 use rowan::TextRange;
 
@@ -335,112 +336,121 @@ pub fn type_def_rename_ranges(
     out
 }
 
-/// Label references (same file, same-named goto/label name ranges within the same closure; pure syntax).
+fn enclosing_label_block(node: &LuaSyntaxNode) -> Option<LuaSyntaxNode> {
+    node.ancestors()
+        .find(|ancestor| LuaBlock::can_cast(ancestor.kind().into()))
+}
+
+fn parent_label_block(block: &LuaSyntaxNode) -> Option<LuaSyntaxNode> {
+    let mut current = block.parent();
+    while let Some(node) = current {
+        let kind: LuaSyntaxKind = node.kind().into();
+        if matches!(
+            kind,
+            LuaSyntaxKind::ClosureExpr | LuaSyntaxKind::FuncStat | LuaSyntaxKind::LocalFuncStat
+        ) {
+            return None;
+        }
+        if kind == LuaSyntaxKind::Block {
+            return Some(node);
+        }
+        current = node.parent();
+    }
+    None
+}
+
+fn find_label_in_block(block: &LuaSyntaxNode, name: &str) -> Option<(TextRange, LuaSyntaxNode)> {
+    for child in block.children() {
+        let Some(stat) = LuaStat::cast(child) else {
+            continue;
+        };
+        let LuaStat::LabelStat(label) = stat else {
+            continue;
+        };
+        let Some(name_token) = label.get_label_name_token() else {
+            continue;
+        };
+        if name_token.get_name_text() == name {
+            return Some((name_token.get_range(), block.clone()));
+        }
+    }
+    None
+}
+
+/// Resolve a goto to the nearest visible label in its block chain.
+fn resolve_label_target(node: &LuaSyntaxNode, name: &str) -> Option<(TextRange, LuaSyntaxNode)> {
+    let mut block = enclosing_label_block(node)?;
+    loop {
+        if let Some(target) = find_label_in_block(&block, name) {
+            return Some(target);
+        }
+        block = parent_label_block(&block)?;
+    }
+}
+
+/// Label references (same file, block-scoped goto/label name ranges).
 /// A label is a declaration: when `include_declaration == false`, label positions are excluded.
 pub fn label_reference_ranges(
-    model: &SemanticModel<'_>,
+    _model: &SemanticModel<'_>,
     token: &LuaSyntaxToken,
     include_declaration: bool,
 ) -> Option<Vec<TextRange>> {
     let parent = token.parent()?;
-    let name_text = if LuaGotoStat::can_cast(parent.kind().into()) {
-        LuaGotoStat::cast(parent.clone())?
+    let (name_text, target_range, target_block) = if LuaGotoStat::can_cast(parent.kind().into()) {
+        let name_text = LuaGotoStat::cast(parent.clone())?
             .get_label_name_token()?
             .get_name_text()
-            .to_string()
+            .to_string();
+        let Some((range, block)) = resolve_label_target(&parent, &name_text) else {
+            return Some(Vec::new());
+        };
+        (name_text, range, block)
     } else if LuaLabelStat::can_cast(parent.kind().into()) {
-        LuaLabelStat::cast(parent.clone())?
+        let name_text = LuaLabelStat::cast(parent.clone())?
             .get_label_name_token()?
             .get_name_text()
-            .to_string()
+            .to_string();
+        (
+            name_text,
+            token.text_range(),
+            enclosing_label_block(&parent)?,
+        )
     } else {
         return None;
     };
 
-    let chunk = model.chunk()?;
-    let scope_root = parent
-        .ancestors()
-        .find(|node| matches!(node.kind().into(), LuaSyntaxKind::ClosureExpr))
-        .unwrap_or_else(|| chunk.syntax().clone());
-
     let mut ranges = Vec::new();
-    for node_or_token in scope_root.descendants_with_tokens() {
-        let rowan::NodeOrToken::Token(node_token) = node_or_token else {
+    for goto in target_block.descendants().filter_map(LuaGotoStat::cast) {
+        let Some(name_token) = goto.get_label_name_token() else {
             continue;
         };
-        let Some(node_parent) = node_token.parent() else {
+        if name_token.get_name_text() != name_text {
             continue;
-        };
-        if LuaGotoStat::can_cast(node_parent.kind().into()) {
-            if LuaGotoStat::cast(node_parent.clone())
-                .and_then(|s| s.get_label_name_token())
-                .is_some_and(|t| {
-                    t.get_name_text() == name_text && t.get_range() == node_token.text_range()
-                })
-            {
-                ranges.push(node_token.text_range());
-            }
-        } else if LuaLabelStat::can_cast(node_parent.kind().into()) {
-            if !include_declaration {
-                continue;
-            }
-            if LuaLabelStat::cast(node_parent.clone())
-                .and_then(|s| s.get_label_name_token())
-                .is_some_and(|t| {
-                    t.get_name_text() == name_text && t.get_range() == node_token.text_range()
-                })
-            {
-                ranges.push(node_token.text_range());
-            }
         }
+        if resolve_label_target(goto.syntax(), &name_text)
+            .is_some_and(|(range, _)| range == target_range)
+        {
+            ranges.push(name_token.get_range());
+        }
+    }
+    if include_declaration {
+        ranges.push(target_range);
     }
     Some(ranges)
 }
 
-/// Label definition position (goto → name range of the same-named label in the same closure; pure syntax).
+/// Label definition position (goto → name range of the nearest visible label).
 pub fn label_definition_range(
-    model: &SemanticModel<'_>,
+    _model: &SemanticModel<'_>,
     token: &LuaSyntaxToken,
 ) -> Option<TextRange> {
     let parent = token.parent()?;
-    let name_text = if LuaGotoStat::can_cast(parent.kind().into()) {
-        LuaGotoStat::cast(parent.clone())?
-            .get_label_name_token()?
-            .get_name_text()
-            .to_string()
-    } else if LuaLabelStat::can_cast(parent.kind().into()) {
-        LuaLabelStat::cast(parent.clone())?
-            .get_label_name_token()?
-            .get_name_text()
-            .to_string()
-    } else {
-        return None;
-    };
-
-    let chunk = model.chunk()?;
-    let scope_root = parent
-        .ancestors()
-        .find(|node| matches!(node.kind().into(), LuaSyntaxKind::ClosureExpr))
-        .unwrap_or_else(|| chunk.syntax().clone());
-
-    for node_or_token in scope_root.descendants_with_tokens() {
-        let rowan::NodeOrToken::Token(node_token) = node_or_token else {
-            continue;
-        };
-        let Some(node_parent) = node_token.parent() else {
-            continue;
-        };
-        if LuaLabelStat::can_cast(node_parent.kind().into())
-            && LuaLabelStat::cast(node_parent)
-                .and_then(|s| s.get_label_name_token())
-                .is_some_and(|t| {
-                    t.get_name_text() == name_text && t.get_range() == node_token.text_range()
-                })
-        {
-            return Some(node_token.text_range());
-        }
+    if LuaLabelStat::can_cast(parent.kind().into()) {
+        return Some(token.text_range());
     }
-    None
+    let goto = LuaGotoStat::cast(parent)?;
+    let name_text = goto.get_label_name_token()?.get_name_text().to_string();
+    resolve_label_target(goto.syntax(), &name_text).map(|(range, _)| range)
 }
 
 /// Type definition identity → TypeDef (after `find_decl` returns `SemanticId::TypeDef`, get the definition details).

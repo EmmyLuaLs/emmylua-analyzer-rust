@@ -116,7 +116,7 @@ pub(crate) fn build_file_references(db: &SemanticDatabase, file_id: FileId) -> F
                 out.deps
                     .insert(DependencyKey::ModuleName(SmolStr::new(last_segment)));
             }
-            if let Some(module_file) = module_file_from(db, config, module_name, file_id) {
+            if let Some(module_file) = module_file_from(db, config, &module_name, file_id) {
                 out.deps.insert(DependencyKey::Module(module_file));
             }
         }

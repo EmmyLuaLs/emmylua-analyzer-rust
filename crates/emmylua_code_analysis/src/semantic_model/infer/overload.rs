@@ -11,6 +11,8 @@ use emmylua_parser::{LuaAstNode, LuaExpr, LuaSyntaxId};
 
 use crate::semantic_db::def::SemanticId;
 use crate::semantic_model::SemanticModel;
+use crate::semantic_model::table_constructor::member_key;
+use crate::semantic_model::table_value::TableValue;
 use crate::{
     LuaArrayType, LuaFunctionType, LuaGenericType, LuaMemberKey, LuaObjectType, LuaTupleStatus,
     LuaTupleType, LuaType, LuaTypeDeclId, LuaTypeNode, TypeDefKind, VariadicType,
@@ -69,6 +71,35 @@ pub fn structural_table_type(model: &SemanticModel, ty: &LuaType) -> LuaType {
         fields.insert(key, member_ty);
     }
     LuaType::Object(Rc::new(LuaObjectType::new_with_fields(fields, Vec::new())))
+}
+
+/// A flag parameter needs exact constructor values. Ordinary structural
+/// matching widens integers before overload selection and loses their bits.
+fn matches_flag_table(model: &SemanticModel, arg: &LuaType, param: &LuaType) -> Option<bool> {
+    let LuaType::TableConst(table) = arg else {
+        return Some(model.type_check_subtype(arg, param));
+    };
+    let constructor = TableValue::new(model, table, Some(table)).ok()?;
+    let mut fields = hashbrown::HashMap::new();
+    for entry in constructor.field_entries() {
+        let (key, value) = entry.ok()?;
+        fields.insert(member_key(&key)?, value.typ);
+    }
+    let target = match param {
+        LuaType::Union(parts) if parts.len() == 2 && parts.iter().any(LuaType::is_nil) => {
+            parts.iter().find(|ty| !ty.is_nil())?
+        }
+        _ => param,
+    };
+    if let LuaType::Array(array) = target {
+        return Some(
+            fields.iter().all(|(key, ty)| {
+                key.is_integer() && model.type_check_subtype(ty, array.get_base())
+            }),
+        );
+    }
+    let actual = LuaType::Object(Rc::new(LuaObjectType::new_with_fields(fields, Vec::new())));
+    Some(model.type_check_subtype(&actual, param))
 }
 
 /// Table literal -> Array (for structural unification with `T[]` params).
@@ -630,6 +661,13 @@ fn match_call_candidate_impl(
             // default/constraint filling, otherwise `---@param a T?` returns would turn
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
+        } else if matches!(arg_ty, LuaType::Object(_) | LuaType::Array(_))
+            && !param_ty.contain_tpl()
+            && param_ty.any_type(|ty| model.display_flag_enum(ty).is_some())
+        {
+            // Named table parameters normally defer shape checking. When a
+            // mask is involved, check the original literals before widening.
+            matches_flag_table(model, &arg?.ty, &param_ty)?
         } else if matches!(arg_ty, LuaType::Object(_)) && has_named_type_component(&raw_param_ty) {
             // Named-type param + table-literal arg: structural matching is handled by type
             // checking/context inference, so accept here to avoid generic unification
@@ -642,7 +680,7 @@ fn match_call_candidate_impl(
             return None;
         }
         score += if arg.is_some() {
-            score_param_match(&param_ty, &arg_ty)
+            score_param_match(model, &param_ty, &arg_ty)
         } else {
             -50
         };

@@ -30,7 +30,7 @@ use super::query::{
     member_keys_of_type, member_type, module_export_type, resolve_name, resolve_type_def,
     signature_return,
 };
-use super::types::{PrimitiveType, TypeCandidate, TypeShell};
+use super::types::{PrimitiveType, TypeShell};
 use crate::{AsyncState, FileId, InFiled, LuaFunctionType, LuaGenericType, LuaType, LuaTypeDeclId};
 
 /// Owned member list wrapper.
@@ -142,13 +142,16 @@ pub(crate) struct FileView<'db> {
     analysis: AnalysisView<'db>,
     file_id: FileId,
 }
+
 impl<'db> FileView<'db> {
     pub(crate) fn file_id(&self) -> FileId {
         self.file_id
     }
+
     pub(crate) fn analysis(&self) -> AnalysisView<'db> {
         self.analysis
     }
+
     pub(crate) fn db(&self) -> &'db SemanticDatabase {
         self.analysis.db
     }
@@ -156,43 +159,56 @@ impl<'db> FileView<'db> {
     pub(crate) fn file_facts(&self) -> Option<&'db FileFacts> {
         self.analysis.file_facts(self.file_id)
     }
+
     pub(crate) fn syntax_tree(&self) -> Option<&'db LuaSyntaxTree> {
         self.analysis.syntax_tree(self.file_id)
     }
+
     pub(crate) fn chunk(&self) -> Option<LuaChunk> {
         self.analysis.chunk(self.file_id)
     }
+
     pub(crate) fn parse_errors(&self) -> Option<Vec<LuaParseError>> {
         self.analysis.parse_errors(self.file_id)
     }
+
     pub(crate) fn decls(&self) -> Option<&'db [Decl]> {
         self.analysis.decls(self.file_id)
     }
+
     pub(crate) fn scopes(&self) -> Option<&'db [Scope]> {
         self.analysis.scopes(self.file_id)
     }
+
     pub(crate) fn members(&self) -> Option<&'db [Member]> {
         self.analysis.members(self.file_id)
     }
+
     pub(crate) fn signatures(&self) -> Option<&'db [Signature]> {
         self.analysis.signatures(self.file_id)
     }
+
     pub(crate) fn name_uses(&self) -> Option<&'db [NameUse]> {
         self.analysis.name_uses(self.file_id)
     }
+
     pub(crate) fn decl_by_offset(&self, offset: TextSize) -> Option<SemanticId> {
         self.analysis.decl_by_offset(self.file_id, offset)
     }
+
     pub(crate) fn resolve_name(&self, offset: TextSize) -> Option<SemanticId> {
         self.analysis.resolve_name(self.file_id, offset)
     }
+
     pub(crate) fn resolve_type_def(&self, name: &str) -> Option<TypeDef> {
         self.analysis.resolve_type_def(self.file_id, name)
     }
+
     pub(crate) fn module_export(&self) -> Option<&'db ModuleExport> {
         self.analysis.module_export(self.file_id)
     }
 }
+
 impl<'db> AnalysisView<'db> {
     pub fn new(db: &'db SemanticDatabase) -> Self {
         Self { db }
@@ -204,8 +220,6 @@ impl<'db> AnalysisView<'db> {
             file_id,
         }
     }
-
-    // ── Files / Syntax ──
 
     pub fn file_facts(&self, file_id: FileId) -> Option<&'db FileFacts> {
         self.db.file_facts_of(file_id)
@@ -263,12 +277,11 @@ impl<'db> AnalysisView<'db> {
             Some(errors)
         }
     }
+
     /// Per-file control-flow graph (CFG, for flow-sensitive analysis).
     pub fn flow_tree(&self, file_id: FileId) -> Option<&'db FlowTree> {
         self.db.flow_tree_of(file_id)
     }
-
-    // ── Declarations ──
 
     pub fn decls(&self, file_id: FileId) -> Option<&'db [Decl]> {
         self.file_facts(file_id).map(|facts| facts.decls.as_slice())
@@ -297,8 +310,6 @@ impl<'db> AnalysisView<'db> {
             .and_then(|facts| facts.decl_by_id(&decl))
             .map(|decl| decl.name_range)
     }
-
-    // ── Names / References ──
 
     pub fn name_uses(&self, file_id: FileId) -> Option<&'db [NameUse]> {
         self.file_facts(file_id)
@@ -474,8 +485,6 @@ impl<'db> AnalysisView<'db> {
         ))
     }
 
-    // ── Modules ──
-
     pub fn module_export(&self, file_id: FileId) -> Option<&'db ModuleExport> {
         self.file_facts(file_id).map(|facts| &facts.module_export)
     }
@@ -488,16 +497,14 @@ impl<'db> AnalysisView<'db> {
     /// Module name → module file (require resolution).
     pub fn module_file_of(&self, module_name: &str) -> Option<FileId> {
         let config = self.db.config()?;
-        query::module_file_of(self.db, config, SmolStr::new(module_name))
+        query::module_file_of(self.db, config, module_name)
     }
 
     /// Module lookup relative to the caller's configured source root.
     pub fn module_file_from(&self, module_name: &str, caller: FileId) -> Option<FileId> {
         let config = self.db.config()?;
-        query::module_file_from(self.db, config, SmolStr::new(module_name), caller)
+        query::module_file_from(self.db, config, module_name, caller)
     }
-
-    // ── Types (named, scoped) ──
 
     /// Resolve a named type in the current file scope (same-file Private → Internal → Global).
     pub fn resolve_type_def(&self, file_id: FileId, name: &str) -> Option<TypeDef> {
@@ -577,158 +584,151 @@ impl<'db> AnalysisView<'db> {
         shell: &TypeShell,
         generic_names: &[SmolStr],
     ) -> LuaType {
-        let mut types: Vec<LuaType> = Vec::new();
-        for candidate in &shell.candidates {
-            let typ = match candidate {
-                TypeCandidate::Primitive(p) => primitive_lua_type(*p),
-                TypeCandidate::Named(name) => self.resolve_named(file_id, name),
-                // Generic parameter reference: inside function context → TplRef (bindable during unify); otherwise fall back to a global name.
-                TypeCandidate::Generic(name) => {
-                    if let Some(index) = generic_names.iter().position(|n| n == name) {
-                        LuaType::TplRef(Rc::new(GenericTpl::new(
+        match shell {
+            TypeShell::Primitive(p) => primitive_lua_type(*p),
+            TypeShell::Named(name) => self.resolve_named(file_id, name),
+            // Generic parameter reference: inside function context → TplRef (bindable during unify); otherwise fall back to a global name.
+            TypeShell::Generic(name) => {
+                if let Some(index) = generic_names.iter().position(|n| n == name) {
+                    LuaType::TplRef(Rc::new(GenericTpl::new(
+                        GenericTplId::Type(index as u32),
+                        name.clone(),
+                        None,
+                        None,
+                        false,
+                        None,
+                    )))
+                } else {
+                    LuaType::Ref(LuaTypeDeclId::global(name))
+                }
+            }
+            // Structured function type → DocFunction (params/return recursively projected, generic names as context).
+            TypeShell::Function(fun) => {
+                // Nested fun without its own generics inherits the outer context (`fun(item: T)` inside `fun<T>`).
+                let context: &[SmolStr] = if fun.generic_params.is_empty() {
+                    generic_names
+                } else {
+                    &fun.generic_params
+                };
+                let params = fun
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(index, param)| {
+                        let name = fun
+                            .param_names
+                            .get(index)
+                            .map(|name| name.to_string())
+                            .unwrap_or_default();
+                        (name, Some(self.project_shell_in(file_id, param, context)))
+                    })
+                    .collect();
+                let ret = if fun.returns_multi.len() > 1 {
+                    LuaType::Variadic(Rc::new(VariadicType::Multi(
+                        fun.returns_multi
+                            .iter()
+                            .map(|r| self.project_shell_in(file_id, r, context))
+                            .collect(),
+                    )))
+                } else {
+                    self.project_shell_in(file_id, &fun.returns, context)
+                };
+                let generic_params: Vec<GenericTpl> = fun
+                    .generic_params
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| {
+                        GenericTpl::new(
                             GenericTplId::Type(index as u32),
                             name.clone(),
                             None,
                             None,
                             false,
                             None,
-                        )))
-                    } else {
-                        LuaType::Ref(LuaTypeDeclId::global(name))
-                    }
-                }
-                // Structured function type → DocFunction (params/return recursively projected, generic names as context).
-                TypeCandidate::Function(fun) => {
-                    // Nested fun without its own generics inherits the outer context (`fun(item: T)` inside `fun<T>`).
-                    let context: &[SmolStr] = if fun.generic_params.is_empty() {
-                        generic_names
-                    } else {
-                        &fun.generic_params
-                    };
-                    let params = fun
-                        .params
-                        .iter()
-                        .enumerate()
-                        .map(|(index, param)| {
-                            let name = fun
-                                .param_names
-                                .get(index)
-                                .map(|name| name.to_string())
-                                .unwrap_or_default();
-                            (name, Some(self.project_shell_in(file_id, param, context)))
-                        })
-                        .collect();
-                    let ret = if fun.returns_multi.len() > 1 {
-                        LuaType::Variadic(Rc::new(VariadicType::Multi(
-                            fun.returns_multi
-                                .iter()
-                                .map(|r| self.project_shell_in(file_id, r, context))
-                                .collect(),
-                        )))
-                    } else {
-                        self.project_shell_in(file_id, &fun.returns, context)
-                    };
-                    let generic_params: Vec<GenericTpl> = fun
-                        .generic_params
-                        .iter()
-                        .enumerate()
-                        .map(|(index, name)| {
-                            GenericTpl::new(
-                                GenericTplId::Type(index as u32),
-                                name.clone(),
-                                None,
-                                None,
-                                false,
-                                None,
-                            )
-                        })
-                        .collect();
-                    let async_state = match fun.async_state {
-                        1 => AsyncState::Async,
-                        2 => AsyncState::Sync,
-                        _ => AsyncState::None,
-                    };
-                    LuaType::DocFunction(Rc::new(LuaFunctionType::new(
-                        async_state,
-                        fun.is_colon_define,
-                        fun.is_variadic,
-                        params,
-                        ret,
-                        Some(generic_params),
-                    )))
-                }
-                // Anonymous table literal: projected to TableConst (preserves synthetic identity (file, range) for member queries).
-                TypeCandidate::Table(table_id) => LuaType::TableConst(InFiled::new(
-                    FileId::new(table_id.file_id),
-                    TextRange::new(TextSize::from(table_id.start), TextSize::from(table_id.end)),
-                )),
-                // Array: recursively project the base type.
-                TypeCandidate::Array(base) => {
-                    LuaType::Array(Rc::new(LuaArrayType::from_base_type(
-                        self.project_shell_in(file_id, base, generic_names),
-                    )))
-                }
-                TypeCandidate::Multi(slots) => LuaType::Variadic(Rc::new(VariadicType::Multi(
-                    slots
-                        .iter()
-                        .map(|slot| self.project_shell_in(file_id, slot, generic_names))
-                        .collect(),
-                ))),
-                TypeCandidate::Variadic(base) => LuaType::Variadic(Rc::new(VariadicType::Base(
-                    self.project_shell_in(file_id, base, generic_names),
-                ))),
-                TypeCandidate::Repeat(base) => LuaType::Variadic(Rc::new(VariadicType::Repeat(
-                    self.project_shell_in(file_id, base, generic_names),
-                ))),
-                TypeCandidate::Tuple(types) => LuaType::Tuple(Rc::new(LuaTupleType::new(
-                    types
-                        .iter()
-                        .map(|ty| self.project_shell_in(file_id, ty, generic_names))
-                        .collect(),
-                    LuaTupleStatus::DocResolve,
-                ))),
-                TypeCandidate::Literal(literal) => match literal {
-                    LiteralShell::String(value) => LuaType::StringConst(value.clone().into()),
-                    LiteralShell::Integer(value) => LuaType::IntegerConst(*value),
-                    LiteralShell::Float(bits) => LuaType::FloatConst(f64::from_bits(*bits)),
-                    LiteralShell::Boolean(value) => LuaType::BooleanConst(*value),
-                    LiteralShell::Nil => LuaType::Nil,
-                },
-                // Generic instantiation → Generic (base type + args recursively projected, reusing outer context).
-                TypeCandidate::GenericInstance(ins) => {
-                    let name = &ins.name;
-                    let args = &ins.args;
-                    let params: Vec<LuaType> = args
-                        .iter()
-                        .map(|arg| self.project_shell_in(file_id, arg, generic_names))
-                        .collect();
-                    self.project_generic_type(file_id, name, params)
-                }
-                // String template type → StrTplRef (string arguments replace placeholder names).
-                TypeCandidate::StrTpl(str_tpl) => {
-                    let prefix = &str_tpl.prefix;
-                    let name = &str_tpl.name;
-                    let suffix = &str_tpl.suffix;
-                    let tpl_index = str_tpl.tpl_index;
-                    let tpl_id = match tpl_index {
-                        Some(index) => GenericTplId::Type(index),
-                        None => GenericTplId::ConditionalInfer(0),
-                    };
-                    LuaType::StrTplRef(Rc::new(LuaStringTplType::new(
-                        prefix, name, tpl_id, suffix, None,
-                    )))
-                }
-                TypeCandidate::ModuleRef(module_file_id) => LuaType::ModuleRef(*module_file_id),
-                TypeCandidate::Recursive => LuaType::Unknown,
-            };
-            if !types.contains(&typ) {
-                types.push(typ);
+                        )
+                    })
+                    .collect();
+                let async_state = match fun.async_state {
+                    1 => AsyncState::Async,
+                    2 => AsyncState::Sync,
+                    _ => AsyncState::None,
+                };
+                LuaType::DocFunction(Rc::new(LuaFunctionType::new(
+                    async_state,
+                    fun.is_colon_define,
+                    fun.is_variadic,
+                    params,
+                    ret,
+                    Some(generic_params),
+                )))
             }
-        }
-        if types.is_empty() {
-            LuaType::Unknown
-        } else {
-            LuaType::union(types)
+            // Anonymous table literal: projected to TableConst (preserves synthetic identity (file, range) for member queries).
+            TypeShell::Table(table_id) => LuaType::TableConst(InFiled::new(
+                FileId::new(table_id.file_id),
+                TextRange::new(TextSize::from(table_id.start), TextSize::from(table_id.end)),
+            )),
+            // Array: recursively project the base type.
+            TypeShell::Array(base) => LuaType::Array(Rc::new(LuaArrayType::from_base_type(
+                self.project_shell_in(file_id, base, generic_names),
+            ))),
+            TypeShell::Multi(slots) => LuaType::Variadic(Rc::new(VariadicType::Multi(
+                slots
+                    .iter()
+                    .map(|slot| self.project_shell_in(file_id, slot, generic_names))
+                    .collect(),
+            ))),
+            TypeShell::Union(u) => {
+                let types = u
+                    .iter()
+                    .map(|shell| self.project_shell_in(file_id, shell, generic_names));
+                LuaType::union(types)
+            }
+            TypeShell::Variadic(base) => LuaType::Variadic(Rc::new(VariadicType::Base(
+                self.project_shell_in(file_id, base, generic_names),
+            ))),
+            TypeShell::Repeat(base) => LuaType::Variadic(Rc::new(VariadicType::Repeat(
+                self.project_shell_in(file_id, base, generic_names),
+            ))),
+            TypeShell::Tuple(types) => LuaType::Tuple(Rc::new(LuaTupleType::new(
+                types
+                    .iter()
+                    .map(|ty| self.project_shell_in(file_id, ty, generic_names))
+                    .collect(),
+                LuaTupleStatus::DocResolve,
+            ))),
+            TypeShell::Literal(literal) => match literal {
+                LiteralShell::String(value) => LuaType::StringConst(value.clone().into()),
+                LiteralShell::Integer(value) => LuaType::IntegerConst(*value),
+                LiteralShell::Float(bits) => LuaType::FloatConst(f64::from_bits(*bits)),
+                LiteralShell::Boolean(value) => LuaType::BooleanConst(*value),
+                LiteralShell::Nil => LuaType::Nil,
+            },
+            // Generic instantiation → Generic (base type + args recursively projected, reusing outer context).
+            TypeShell::GenericInstance(ins) => {
+                let name = &ins.name;
+                let args = &ins.args;
+                let params: Vec<LuaType> = args
+                    .iter()
+                    .map(|arg| self.project_shell_in(file_id, arg, generic_names))
+                    .collect();
+                self.project_generic_type(file_id, name, params)
+            }
+            // String template type → StrTplRef (string arguments replace placeholder names).
+            TypeShell::StrTpl(str_tpl) => {
+                let prefix = &str_tpl.prefix;
+                let name = &str_tpl.name;
+                let suffix = &str_tpl.suffix;
+                let tpl_index = str_tpl.tpl_index;
+                let tpl_id = match tpl_index {
+                    Some(index) => GenericTplId::Type(index),
+                    None => GenericTplId::ConditionalInfer(0),
+                };
+                LuaType::StrTplRef(Rc::new(LuaStringTplType::new(
+                    prefix, name, tpl_id, suffix, None,
+                )))
+            }
+            TypeShell::ModuleRef(module_file_id) => LuaType::ModuleRef(*module_file_id),
+            TypeShell::None => LuaType::Unknown,
         }
     }
 
