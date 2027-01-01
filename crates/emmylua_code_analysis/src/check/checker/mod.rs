@@ -48,10 +48,71 @@ use std::sync::Arc;
 use lsp_types::{DiagnosticSeverity, DiagnosticTag};
 use rowan::TextRange;
 
-use crate::DiagnosticCode;
 use crate::semantic_model::SemanticModel;
+use crate::{DiagnosticCode, LuaType, LuaTypeDeclId};
 
 use super::config::CheckConfig;
+
+/// Whether `name` is a generic parameter declared in the current file.
+pub(super) fn is_generic_param_name(semantic_model: &SemanticModel<'_>, name: &str) -> bool {
+    semantic_model.file_facts().is_some_and(|facts| {
+        facts.is_unconstrained_generic_name(name)
+            || facts.generic_param_constraints(name).next().is_some()
+    })
+}
+
+fn named_type_union_matches(
+    ty: &LuaType,
+    predicate: &mut dyn FnMut(&LuaTypeDeclId) -> bool,
+) -> bool {
+    match ty {
+        LuaType::Ref(id) | LuaType::Def(id) => predicate(id),
+        LuaType::Union(union) => {
+            let mut has_named = false;
+            for member in union.iter() {
+                if matches!(member, LuaType::Nil) {
+                    continue;
+                }
+                if !named_type_union_matches(member, predicate) {
+                    return false;
+                }
+                has_named = true;
+            }
+            has_named
+        }
+        LuaType::MultiLineUnion(union) => {
+            let mut has_named = false;
+            for member in union.iter() {
+                if matches!(member, LuaType::Nil) {
+                    continue;
+                }
+                if !named_type_union_matches(member, predicate) {
+                    return false;
+                }
+                has_named = true;
+            }
+            has_named
+        }
+        _ => false,
+    }
+}
+
+/// Named type reference without a `TypeDef`, excluding generic parameters.
+/// Handles optional (`Missing?`) and multi-line unions, treating `Nil` as neutral.
+pub(super) fn is_unresolved_named_type(semantic_model: &SemanticModel<'_>, ty: &LuaType) -> bool {
+    named_type_union_matches(ty, &mut |id| {
+        semantic_model.type_def_of(id).is_none()
+            && !is_generic_param_name(semantic_model, id.get_name())
+    })
+}
+
+/// Generic-parameter reference without a `TypeDef` (optionally `T?`).
+pub(super) fn is_generic_param_ref(semantic_model: &SemanticModel<'_>, ty: &LuaType) -> bool {
+    named_type_union_matches(ty, &mut |id| {
+        semantic_model.type_def_of(id).is_none()
+            && is_generic_param_name(semantic_model, id.get_name())
+    })
+}
 
 /// A diagnostic result entry (decoupled from LSP via TextRange; consumers convert to LSP).
 #[derive(Debug, Clone)]
@@ -63,6 +124,13 @@ pub struct Diagnostic {
     pub tags: Option<Vec<DiagnosticTag>>,
     /// Extra data (consumed by code actions; e.g. tag name for unknown_doc_tag).
     pub data: Option<serde_json::Value>,
+}
+
+/// A validation error before diagnostic settings are applied.
+pub(super) struct Mismatch {
+    pub code: DiagnosticCode,
+    pub range: TextRange,
+    pub message: String,
 }
 
 /// Checker trait (mirrors `diagnostic::checker::Checker`).
@@ -124,20 +192,7 @@ impl<'a> CheckContext<'a> {
         message: String,
         data: Option<serde_json::Value>,
     ) {
-        if let Some(facts) = self.semantic_model.file_facts() {
-            let force_enable = facts.file_diagnostic_enabled.contains(&code);
-            if !force_enable {
-                if !self.config.is_code_enabled(&code) {
-                    return;
-                }
-                if facts.file_diagnostic_disabled.contains(&code) {
-                    return;
-                }
-            }
-            if facts.is_range_diagnostic_disabled(&code, &range) {
-                return;
-            }
-        } else if !self.config.is_code_enabled(&code) {
+        if !self.is_diagnostic_enabled(code, range) {
             return;
         }
         let severity = self.config.severity_of(&code);
@@ -150,6 +205,26 @@ impl<'a> CheckContext<'a> {
             tags,
             data,
         });
+    }
+
+    pub(super) fn is_diagnostic_enabled(&self, code: DiagnosticCode, range: TextRange) -> bool {
+        if let Some(facts) = self.semantic_model.file_facts() {
+            let force_enable = facts.file_diagnostic_enabled.contains(&code);
+            if !force_enable {
+                if !self.config.is_code_enabled(&code) {
+                    return false;
+                }
+                if facts.file_diagnostic_disabled.contains(&code) {
+                    return false;
+                }
+            }
+            if facts.is_range_diagnostic_disabled(&code, &range) {
+                return false;
+            }
+        } else if !self.config.is_code_enabled(&code) {
+            return false;
+        }
+        true
     }
 
     /// Whether the name is in the `emmyrc.diagnostics.globals` / `globals_regex` allowlist.

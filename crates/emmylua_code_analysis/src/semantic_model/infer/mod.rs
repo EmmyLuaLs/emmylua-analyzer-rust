@@ -18,11 +18,14 @@
 
 pub(crate) mod callable;
 pub(crate) mod function_solver;
+pub(crate) mod guard;
 pub(crate) mod overload;
+pub(crate) mod result;
 pub(crate) mod unify;
 pub(crate) mod vm;
 
-pub use vm::infer_doc_func;
+pub use guard::{InferGuard, InferGuardKey};
+pub use result::{InferFailReason, InferResult};
 
 use std::rc::Rc;
 
@@ -68,6 +71,32 @@ pub fn closure_param_lua(
 pub(crate) fn closure_return_lua(model: &SemanticModel, closure_syntax: LuaSyntaxId) -> LuaType {
     let vm = vm::InferVm::new(model, &[]);
     vm.closure_return_type_with_env(closure_syntax)
+}
+
+/// A function returns a value reference, never the class-definition table itself:
+/// `Def` is valid only while the definition's own table is being extended.
+pub(crate) fn return_value_type(ty: LuaType) -> LuaType {
+    match ty {
+        LuaType::Def(id) => LuaType::Ref(id),
+        LuaType::Union(union) => LuaType::from_vec(
+            union
+                .into_vec()
+                .into_iter()
+                .map(return_value_type)
+                .collect(),
+        ),
+        LuaType::Variadic(variadic) => {
+            let normalized = match variadic.as_ref() {
+                VariadicType::Base(base) => VariadicType::Base(return_value_type(base.clone())),
+                VariadicType::Repeat(base) => VariadicType::Repeat(return_value_type(base.clone())),
+                VariadicType::Multi(types) => {
+                    VariadicType::Multi(types.iter().cloned().map(return_value_type).collect())
+                }
+            };
+            LuaType::Variadic(Rc::new(normalized))
+        }
+        other => other,
+    }
 }
 
 /// Call type plus generic bindings (`T -> actual argument type`; consumed by the

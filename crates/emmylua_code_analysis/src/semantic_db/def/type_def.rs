@@ -1,6 +1,6 @@
 //! Named type definitions (`---@class` / `@alias` / `@enum`).
 
-use emmylua_parser::LuaSyntaxId;
+use emmylua_parser::{LuaAstNode, LuaLocalStat, LuaSyntaxId};
 use rowan::TextRange;
 use smol_str::SmolStr;
 
@@ -30,7 +30,7 @@ pub enum TypeDefKind {
     Enum,
 }
 
-/// Type definition flags (mirroring old `LuaTypeFlag::{Partial, Constructor, Meta}`).
+/// Type definition flags
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TypeDefFlags {
     /// `---@class Foo(partial)`.
@@ -39,6 +39,10 @@ pub struct TypeDefFlags {
     pub constructor: bool,
     /// File contains `---@meta`.
     pub meta: bool,
+    /// enum(key).
+    pub enum_key: bool,
+    /// Integer enum whose members can be combined with bitwise operators.
+    pub enum_flags: bool,
 }
 
 /// Named type definition. Types **have scope**: identity = `(scope, full_name)`.
@@ -68,11 +72,23 @@ pub struct TypeDef {
     pub owner_syntax: Option<LuaSyntaxId>,
     /// `---@deprecated` (same comment block as `@class`/`@alias`/`@enum`).
     pub deprecated: bool,
-    /// Flags (partial / constructor / meta).
+    /// Message from `---@deprecated [message]` (same comment block as `@class`/`@alias`/`@enum`).
+    pub deprecated_message: Option<SmolStr>,
+    /// 类型定义的附加标记.
     pub flags: TypeDefFlags,
 }
 
 impl TypeDef {
+    /// A local table inside an @meta file can define a mask without exposing
+    /// a corresponding table or members in the Lua runtime.
+    pub fn is_type_only_flags(&self) -> bool {
+        self.flags.enum_flags
+            && self.flags.meta
+            && self
+                .owner_syntax
+                .is_some_and(|owner| LuaLocalStat::can_cast(owner.get_kind()))
+    }
+
     pub fn new(
         file_id: FileId,
         workspace_id: WorkspaceId,
@@ -102,6 +118,7 @@ impl TypeDef {
             call_overloads: Vec::new(),
             owner_syntax: None,
             deprecated: false,
+            deprecated_message: None,
             flags: TypeDefFlags::default(),
         }
     }

@@ -2,36 +2,32 @@ pub(crate) mod def;
 pub(crate) mod exports;
 pub(crate) mod facade;
 pub(crate) mod facts;
-
-#[cfg(test)]
-mod phase_tests;
-
 pub(crate) mod flow;
 pub(crate) mod index;
 pub(crate) mod inputs;
-
 pub(crate) mod query;
-#[cfg(test)]
-mod tests;
 pub(crate) mod types;
 pub(crate) mod update;
+
+#[cfg(test)]
+mod tests;
 
 use hashbrown::{HashMap, HashSet};
 use itertools::Itertools;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use emmylua_parser::{LineIndex, LuaSyntaxTree, LuaVersionNumber};
 use lsp_types::Uri;
 
 use crate::vfs::file_path_to_uri;
 use crate::vfs::{LuaDocument, Vfs};
-use crate::{
-    Emmyrc, FileData, FileId, SemanticModel, WorkspaceFolder, WorkspaceImport, uri_to_file_path,
-};
+use crate::{Emmyrc, FileData, FileId, WorkspaceFolder, WorkspaceImport, uri_to_file_path};
 pub use def::*;
 use inputs::{WorkspaceRoot, language_level_to_version};
+use serde::{Deserialize, Serialize};
 
 pub(crate) use facade::{AnalysisView, FileView};
 pub use facade::{MemberList, TypeDefList};
@@ -51,75 +47,11 @@ pub(crate) struct FileCache {
     pub(crate) workspace_id: Option<WorkspaceId>,
 }
 
-/// Test-only counters used by the P0/P1 incremental-index baseline tests.
-///
-/// They let tests assert that a single-file edit does not fall back to a full
-/// workspace rebuild. Production builds do not contain this struct.
-#[cfg(test)]
-#[derive(Debug, Default)]
-pub(crate) struct RebuildMetrics {
-    pub(crate) full_rebuilds: std::sync::atomic::AtomicU32,
-    pub(crate) workspace_index_rebuilds: std::sync::atomic::AtomicU32,
-    /// Number of full workspace-index source scans. Each workspace index
-    /// builder increments it once; the incremental update path must keep it at 0.
-    pub(crate) full_index_source_scans: std::sync::atomic::AtomicU32,
-    /// Number of affected files whose reference index was refreshed by a
-    /// canonical changed-key intersection (P7).
-    pub(crate) dependent_reference_refreshes: std::sync::atomic::AtomicU32,
-    /// Number of ModuleIndex::rebuild_derived invocations on the incremental write path.
-    /// Must stay 0 for edits that do not change a file module entry (for example value-only edits).
-    pub(crate) module_derived_rebuilds: std::sync::atomic::AtomicU32,
-    /// Number of dependent files whose export contribution and references
-    /// were rebuilt because a module dependency changed.
-    pub(crate) dependent_contribution_refreshes: std::sync::atomic::AtomicU32,
-}
-
-#[cfg(test)]
-impl RebuildMetrics {
-    pub(crate) fn reset(&self) {
-        use std::sync::atomic::Ordering;
-        self.full_rebuilds.store(0, Ordering::Relaxed);
-        self.workspace_index_rebuilds.store(0, Ordering::Relaxed);
-        self.full_index_source_scans.store(0, Ordering::Relaxed);
-        self.dependent_reference_refreshes
-            .store(0, Ordering::Relaxed);
-        self.module_derived_rebuilds.store(0, Ordering::Relaxed);
-        self.dependent_contribution_refreshes
-            .store(0, Ordering::Relaxed);
-    }
-
-    pub(crate) fn full_rebuilds(&self) -> u32 {
-        self.full_rebuilds
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn workspace_index_rebuilds(&self) -> u32 {
-        self.workspace_index_rebuilds
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn full_index_source_scans(&self) -> u32 {
-        self.full_index_source_scans
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn dependent_reference_refreshes(&self) -> u32 {
-        self.dependent_reference_refreshes
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn module_derived_rebuilds(&self) -> u32 {
-        self.module_derived_rebuilds
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(crate) fn dependent_contribution_refreshes(&self) -> u32 {
-        self.dependent_contribution_refreshes
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
 pub struct SemanticDatabase {
+    /// Unique identity for this database instance; a rebuilt database gets a
+    /// new epoch even if its generation values overlap.
+    revision_epoch: u64,
+    revision_generation: u64,
     // ── Plain config/data ──
     config: Option<Arc<Emmyrc>>,
     /// Main workspace root (used for require module name fallback).
@@ -128,7 +60,7 @@ pub struct SemanticDatabase {
     workspace_roots: Arc<[WorkspaceRoot]>,
 
     /// Cached workspace ids derived from `workspace_roots` (always includes
-    /// `REMOTE`, or `MAIN` when no roots are registered).
+    /// `Main`, which also owns files outside every root).
     ///
     /// Refreshed only when roots change, so hot query paths do not allocate a
     /// fresh `Vec`/sort on every call.
@@ -152,14 +84,14 @@ pub struct SemanticDatabase {
 
     /// Reverse identity-level dependency index: key -> files that read it.
     dependency_index: HashMap<DependencyKey, HashSet<FileId>>,
-
-    #[cfg(test)]
-    pub(crate) rebuild_metrics: RebuildMetrics,
 }
 
 impl Default for SemanticDatabase {
     fn default() -> Self {
+        static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
         Self {
+            revision_epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
+            revision_generation: 0,
             config: None,
             main_root: None,
             workspace_roots: Arc::from(Vec::<WorkspaceRoot>::new()),
@@ -170,15 +102,54 @@ impl Default for SemanticDatabase {
             module_fallback_root: None,
             workspace_index: query::WorkspaceIndexCache::new(),
             dependency_index: HashMap::new(),
-            #[cfg(test)]
-            rebuild_metrics: RebuildMetrics::default(),
         }
     }
 }
 
+/// Identifies one coherent database state.
+///
+/// `epoch` identifies the database instance and changes when a new database is
+/// constructed (including rebuilds and panic recovery); `generation` increases
+/// on every input mutation inside that database, including `clear()`. Captured
+/// revisions can therefore reject both stale results and stale
+/// `FileId`/`SemanticId` cache entries from an older database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SemanticRevision {
+    pub epoch: u64,
+    pub generation: u64,
+}
+
+impl SemanticRevision {
+    pub fn epoch(self) -> u64 {
+        self.epoch
+    }
+
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
 impl SemanticDatabase {
-    pub(crate) fn file_data_id(&self, file_id: FileId) -> Option<FileId> {
-        self.vfs.file(file_id).map(|_| file_id)
+    pub fn revision(&self) -> SemanticRevision {
+        SemanticRevision {
+            epoch: self.revision_epoch,
+            generation: self.revision_generation,
+        }
+    }
+
+    pub fn is_current(&self, revision: &SemanticRevision) -> bool {
+        revision.epoch == self.revision_epoch && revision.generation == self.revision_generation
+    }
+
+    pub fn owns_revision(&self, revision: &SemanticRevision) -> bool {
+        revision.epoch == self.revision_epoch
+    }
+
+    pub(crate) fn bump_revision(&mut self) {
+        self.revision_generation = self
+            .revision_generation
+            .checked_add(1)
+            .expect("semantic revision overflow");
     }
 
     pub(crate) fn file_data(&self, file_id: FileId) -> Option<&FileData> {
@@ -262,13 +233,12 @@ impl SemanticDatabase {
 }
 
 fn compute_workspace_ids(roots: &[WorkspaceRoot]) -> Vec<WorkspaceId> {
-    let ids: Vec<WorkspaceId> = if roots.is_empty() {
-        vec![WorkspaceId::Main]
-    } else {
-        // Several roots can belong to the same logical workspace (notably MAIN).
-        // Aggregate each workspace index once, preserving registration order.
-        roots.iter().map(|root| root.id).unique().collect()
-    };
+    // Several roots can belong to the same logical workspace (notably MAIN).
+    // Aggregate each workspace index once, preserving registration order.
+    let mut ids: Vec<WorkspaceId> = roots.iter().map(|root| root.id).unique().collect();
+    if !ids.contains(&WorkspaceId::Main) {
+        ids.push(WorkspaceId::Main);
+    }
     ids
 }
 
@@ -336,14 +306,14 @@ impl SemanticDatabase {
         old_workspace: Option<WorkspaceId>,
         metadata_changed: bool,
         old_module_entry: Option<query::ModuleEntry>,
-    ) {
+    ) -> bool {
         update::rebuild_file_after_write(
             self,
             file_id,
             old_workspace,
             metadata_changed,
             old_module_entry,
-        );
+        )
     }
 
     fn rebuild_file_after_remove(
@@ -370,6 +340,7 @@ impl SemanticDatabase {
 
     /// Remove a file from the workspace file list and VFS snapshot.
     fn workspace_remove_file(&mut self, file_id: FileId) {
+        self.bump_revision();
         let old_workspace = self.workspace_id_of(file_id);
         let old_module_entry = if self.file_facts_of(file_id).is_some() {
             query::build_module_entry(self, file_id)
@@ -398,6 +369,16 @@ impl SemanticDatabase {
         self.reset_file_facts_cache();
     }
 
+    /// Update configuration whose parser-relevant fields are unchanged.
+    ///
+    /// Syntax trees are kept; derived semantic caches still rebuild because
+    /// resolution settings (module patterns, visibility, etc.) can affect them.
+    pub(crate) fn update_config_without_reparse(&mut self, emmyrc: Arc<Emmyrc>) {
+        self.vfs.update_config_without_reparse(emmyrc.clone());
+        self.config = Some(emmyrc);
+        self.reset_file_facts_cache();
+    }
+
     /// Main workspace root (used for require module name derivation).
     #[cfg(test)]
     pub(crate) fn update_main_root(&mut self, root: PathBuf) {
@@ -418,26 +399,6 @@ impl SemanticDatabase {
             .unwrap_or(true)
     }
 
-    /// Run `f` for every workspace file on scoped worker threads.
-    ///
-    /// Each worker creates its own `SemanticModel` view over the shared read-only
-    /// `SemanticDatabase`; `f` must be `Sync` because it is invoked concurrently.
-    pub fn parallel_for_each_file<F>(&self, f: F)
-    where
-        F: Fn(FileId, &SemanticModel<'_>) + Sync,
-    {
-        let file_ids: Vec<FileId> = self.file_ids().to_vec();
-        std::thread::scope(|scope| {
-            for file_id in file_ids {
-                let f = &f;
-                scope.spawn(move || {
-                    let model = SemanticModel::new(self, file_id);
-                    f(file_id, &model);
-                });
-            }
-        });
-    }
-
     /// Register the built-in std workspace root.
     pub(crate) fn add_std_workspace(&mut self, root: PathBuf) {
         let mut roots = self.workspace_roots.to_vec();
@@ -453,20 +414,23 @@ impl SemanticDatabase {
 
     /// Register a main workspace root without discarding previously registered roots.
     pub(crate) fn add_main_workspace(&mut self, root: PathBuf) {
+        let main_root_changed = self.main_root.as_deref() != Some(root.as_path());
         self.main_root = Some(root.clone());
         let mut roots = self.workspace_roots.to_vec();
-        if roots
+        let already_registered = roots
             .iter()
-            .any(|entry| entry.id.is_main() && entry.root == root)
-        {
+            .any(|entry| entry.id.is_main() && entry.root == root);
+        if already_registered && !main_root_changed {
             return;
         }
-        roots.push(WorkspaceRoot {
-            id: WorkspaceId::Main,
-            root,
-            import: WorkspaceImport::All,
-        });
-        self.set_workspace_roots(Arc::from(roots));
+        if !already_registered {
+            roots.push(WorkspaceRoot {
+                id: WorkspaceId::Main,
+                root,
+                import: WorkspaceImport::All,
+            });
+            self.set_workspace_roots(Arc::from(roots));
+        }
         self.reset_file_facts_cache();
     }
 
@@ -499,6 +463,9 @@ impl SemanticDatabase {
             .filter(|root_entry| root_entry.id.is_std())
             .cloned()
             .collect();
+        // The cached explicit main root must not survive clearing the main
+        // workspace, otherwise module name fallback still points at it.
+        self.main_root = None;
         self.set_workspace_roots(Arc::from(roots));
         self.reset_file_facts_cache();
     }
@@ -526,6 +493,20 @@ impl SemanticDatabase {
         self.vfs.allocate_file_id()
     }
 
+    /// Next file id the allocator would hand out.
+    pub fn file_id_high_water_mark(&self) -> u32 {
+        self.vfs.next_file_id()
+    }
+
+    /// Raises the allocator high-water mark so ids below `next` are never
+    /// reused. Lower values are ignored.
+    pub fn reserve_file_ids_from(&mut self, next: u32) {
+        let next = next.min(FileId::MAX_ID.saturating_add(1));
+        if next > self.vfs.next_file_id() {
+            self.vfs.set_next_file_id(next);
+        }
+    }
+
     pub fn lookup_file_id(&self, uri: &Uri) -> Option<FileId> {
         if let Some(path) = uri_to_file_path(uri)
             && let Some(id) = self.vfs.lookup_by_path(&path)
@@ -547,24 +528,98 @@ impl SemanticDatabase {
 
     /// Update many files and rebuild derived caches once. Used for workspace
     /// loading / batch watcher updates to avoid O(N^2) incremental rebuilds.
-    pub(crate) fn set_files(&mut self, files: Vec<(Uri, Option<String>)>) -> Vec<FileId> {
-        let mut file_ids = Vec::with_capacity(files.len());
+    pub(crate) fn set_files(
+        &mut self,
+        files: Vec<(Uri, Option<String>)>,
+    ) -> (Vec<FileId>, UpdateSummary) {
+        // A batch is a sequence of edits for the same URI: keep the final
+        // requested state for each URI, while preserving first-seen order for
+        // the returned ids. Counts below therefore reflect actual files, not
+        // raw input entries.
+        let mut unique: Vec<(Uri, Option<String>)> = Vec::new();
+        let mut positions: HashMap<Uri, usize> = HashMap::new();
         for (uri, text) in files {
-            let file_id = self
-                .lookup_file_id(&uri)
-                .unwrap_or_else(|| self.vfs.allocate_file_id());
-            if let Some(text) = text {
-                let path = uri_to_file_path(&uri);
-                self.vfs.insert_at(file_id, Some(uri), path, text);
+            if let Some(&index) = positions.get(&uri) {
+                unique[index].1 = text;
             } else {
-                self.vfs.remove(file_id);
+                positions.insert(uri.clone(), unique.len());
+                unique.push((uri, text));
             }
-            file_ids.push(file_id);
         }
-        if !file_ids.is_empty() {
+
+        let mut file_ids = Vec::with_capacity(unique.len());
+        let mut updated = 0usize;
+        let mut removed = 0usize;
+        // Existing-file content edits are the common batch shape (multiple
+        // watched files, formatted buffers): apply the same incremental path
+        // as single-file writes instead of rebuilding the whole workspace.
+        if !unique.is_empty()
+            && unique
+                .iter()
+                .all(|(uri, text)| text.is_some() && self.lookup_file_id(uri).is_some())
+        {
+            let mut file_ids = Vec::with_capacity(unique.len());
+            let mut updated = 0usize;
+            let mut full_rebuild = false;
+            for (uri, text) in unique {
+                let Some(text) = text else {
+                    continue;
+                };
+                let file_id = self
+                    .lookup_file_id(&uri)
+                    .expect("incremental batch entries were checked as existing");
+                let path = uri_to_file_path(&uri);
+                if let Some(was_full_rebuild) = self.set_file_inner(file_id, path, Some(uri), text)
+                {
+                    updated += 1;
+                    full_rebuild |= was_full_rebuild;
+                    file_ids.push(file_id);
+                }
+            }
+            return (
+                file_ids,
+                UpdateSummary {
+                    updated,
+                    removed: 0,
+                    full_rebuild,
+                },
+            );
+        }
+
+        let mut changed = false;
+        for (uri, text) in unique {
+            let existing = self.lookup_file_id(&uri);
+            match text {
+                Some(text) => {
+                    let file_id = existing.unwrap_or_else(|| self.vfs.allocate_file_id());
+                    let path = uri_to_file_path(&uri);
+                    if self.vfs.insert_at(file_id, Some(uri), path, text) {
+                        updated += 1;
+                        changed = true;
+                        file_ids.push(file_id);
+                    }
+                }
+                None => {
+                    if let Some(file_id) = existing {
+                        self.vfs.remove(file_id);
+                        removed += 1;
+                        changed = true;
+                        file_ids.push(file_id);
+                    }
+                }
+            }
+        }
+        if changed {
             self.rebuild_all_caches();
         }
-        file_ids
+        (
+            file_ids,
+            UpdateSummary {
+                updated,
+                removed,
+                full_rebuild: changed,
+            },
+        )
     }
 
     #[cfg(test)]
@@ -574,7 +629,7 @@ impl SemanticDatabase {
             .unwrap_or_else(|| self.vfs.allocate_file_id());
         if let Some(text) = text {
             let path = uri_to_file_path(uri);
-            self.set_file_inner(fid, path, Some(uri.clone()), text);
+            let _ = self.set_file_inner(fid, path, Some(uri.clone()), text);
         } else {
             self.remove_file_inner(fid);
         }
@@ -584,7 +639,7 @@ impl SemanticDatabase {
     #[cfg(test)]
     pub(crate) fn set_file(&mut self, file_id: FileId, path: Option<PathBuf>, text: String) {
         let uri = path.as_ref().and_then(file_path_to_uri);
-        self.set_file_inner(file_id, path, uri, text);
+        let _ = self.set_file_inner(file_id, path, uri, text);
     }
 
     fn set_file_inner(
@@ -593,7 +648,7 @@ impl SemanticDatabase {
         path: Option<PathBuf>,
         uri: Option<Uri>,
         text: String,
-    ) {
+    ) -> Option<bool> {
         let old_path = self.vfs.file(file_id).and_then(|file| file.path.clone());
         let old_uri = self.vfs.file(file_id).and_then(|file| file.uri.clone());
         let old_workspace = self.workspace_id_of(file_id);
@@ -603,8 +658,16 @@ impl SemanticDatabase {
             None
         };
         let metadata_changed = old_path != path || old_uri != uri;
-        self.vfs.insert_at(file_id, uri, path, text);
-        self.rebuild_file_after_write(file_id, old_workspace, metadata_changed, old_module_entry);
+        if !self.vfs.insert_at(file_id, uri, path, text) {
+            return None;
+        }
+        self.bump_revision();
+        Some(self.rebuild_file_after_write(
+            file_id,
+            old_workspace,
+            metadata_changed,
+            old_module_entry,
+        ))
     }
 
     /// Reload the workspace file set while preserving existing FileIds and protected files.
@@ -621,7 +684,14 @@ impl SemanticDatabase {
             .filter_map(|(uri, _)| uri_to_file_path(uri))
             .collect();
         let mut kept_paths = open_paths.clone();
-        kept_paths.extend(files.iter().map(|(path, _)| path.clone()));
+        // A `(path, None)` entry removes the file, so its URI must be reported
+        // as stale just like a path that disappeared from the listing.
+        kept_paths.extend(
+            files
+                .iter()
+                .filter(|(_, text)| text.is_some())
+                .map(|(path, _)| path.clone()),
+        );
         kept_paths.extend(self.vfs.protected_paths().iter().cloned());
 
         let old_entries: Vec<(FileId, Option<PathBuf>, Option<Uri>)> = self
@@ -666,15 +736,15 @@ impl SemanticDatabase {
             .filter(|(path, _)| !open_paths.contains(path))
         {
             let uri = file_path_to_uri(&path);
-            let file_id = path_to_id
-                .get(&path)
-                .copied()
-                .unwrap_or_else(|| self.vfs.allocate_file_id());
+            let file_id = path_to_id.get(&path).copied();
             if let Some(text) = text {
+                let file_id = file_id.unwrap_or_else(|| self.vfs.allocate_file_id());
                 path_to_id.insert(path.clone(), file_id);
                 inserts.push((file_id, Some(path), uri, text));
-            } else {
-                removals.push(file_id);
+            } else if let Some(file_id) = file_id {
+                if !removals.contains(&file_id) {
+                    removals.push(file_id);
+                }
                 path_to_id.remove(&path);
             }
         }
@@ -714,12 +784,25 @@ impl SemanticDatabase {
         self.workspace_remove_file(file_id);
     }
 
+    /// Remove all registered workspaces, files and derived caches.
+    ///
+    /// The current [`Emmyrc`] configuration is retained and rebound to the
+    /// fresh VFS, so files written after `clear()` are parsed with the same
+    /// parser configuration. File ids from before the clear are no longer
+    /// valid; register files again before querying them.
     pub fn clear(&mut self) {
         self.workspace_roots = Arc::from(Vec::<WorkspaceRoot>::new());
         self.all_workspace_ids = Arc::from(vec![WorkspaceId::Main]);
         self.workspace_lookup_order = Arc::from(vec![WorkspaceId::Main]);
         self.main_root = None;
+        // Keep the allocator high-water mark monotonic across clear: old
+        // FileIds/SemanticIds must not silently start addressing new files.
+        let next_file_id = self.vfs.next_file_id();
         self.vfs = Vfs::new();
+        self.vfs.set_next_file_id(next_file_id);
+        if let Some(config) = &self.config {
+            self.vfs.update_config(config.clone());
+        }
         self.files = HashMap::new();
 
         self.module_fallback_root = None;

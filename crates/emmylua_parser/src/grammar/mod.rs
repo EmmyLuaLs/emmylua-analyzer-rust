@@ -12,4 +12,6 @@ pub enum ParseFailReason {
     Eof,
     /// Parsing was stopped due to encountering an unexpected token.
     UnexpectedToken,
+    /// Parsing was stopped because the fixed recursion budget was exhausted.
+    RecursionLimit,
 }

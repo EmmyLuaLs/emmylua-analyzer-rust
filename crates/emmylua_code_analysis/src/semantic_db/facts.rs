@@ -7,12 +7,13 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use emmylua_parser::{
-    LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaBlock, LuaCallExpr, LuaChunk,
-    LuaClosureExpr, LuaComment, LuaDocFieldKey, LuaDocGenericDeclList, LuaDocTag,
-    LuaDocTagAttributeUse, LuaDocTagDiagnostic, LuaDocTagField, LuaDocType, LuaDocTypeFlag,
-    LuaExpr, LuaFuncStat, LuaIfClauseStat, LuaIndexExpr, LuaIndexKey, LuaLiteralExpr,
-    LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaNameToken, LuaStat, LuaSyntaxId, LuaSyntaxKind,
-    LuaTableExpr, LuaTableField, LuaVarExpr, LuaVersionCondition, NumberResult, UnaryOperator,
+    BinaryOperator, LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaBlock, LuaCallExpr,
+    LuaChunk, LuaClosureExpr, LuaComment, LuaDocDescriptionOwner, LuaDocFieldKey,
+    LuaDocGenericDeclList, LuaDocTag, LuaDocTagAttributeUse, LuaDocTagDiagnostic, LuaDocTagField,
+    LuaDocType, LuaDocTypeFlag, LuaExpr, LuaFuncStat, LuaIfClauseStat, LuaIndexExpr, LuaIndexKey,
+    LuaLiteralExpr, LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaNameToken, LuaStat, LuaSyntaxId,
+    LuaSyntaxKind, LuaTableExpr, LuaTableField, LuaVarExpr, LuaVersionCondition, NumberResult,
+    UnaryOperator,
 };
 use rowan::{TextRange, TextSize, WalkEvent};
 use smol_str::SmolStr;
@@ -20,14 +21,16 @@ use smol_str::SmolStr;
 use crate::DiagnosticCode;
 use crate::FileId;
 use crate::semantic_db::def::SignatureReturnCast;
+use crate::semantic_db::types::exact_integer;
 
 use super::index::{Bucket, build_buckets, find_bucket};
 
+use super::def::operator::is_operator_name;
 use super::def::{
-    ConstructorAttribute, ConstructorReturnMode, Decl, DeclKind, DocGenericParam, LuaMemberKey,
-    Member, ModuleExport, ModuleVisibility, NameUse, OperatorDef, Scope, ScopeChild, ScopeKind,
-    SemanticId, Signature, SignatureDoc, TypeDef, TypeDefFlags, TypeDefKind, TypeScope,
-    TypeVisibility,
+    AccessPath, ConstructorAttribute, ConstructorReturnMode, Decl, DeclKind, DocGenericParam,
+    LuaMemberKey, Member, MemberSource, MemberUse, ModuleExport, ModuleVisibility, NameUse,
+    OperatorDef, Scope, ScopeChild, ScopeKind, SemanticId, Signature, SignatureDoc, TypeDef,
+    TypeDefFlags, TypeDefKind, TypeScope, TypeVisibility,
 };
 use crate::WorkspaceId;
 use emmylua_parser::VisibilityKind;
@@ -87,7 +90,7 @@ pub struct FileFacts {
     pub name_uses: Vec<NameUse>,
     /// All index-expression use sites in the file (`a.b` / `arr[1]` / `t[k]`).
     /// For on-demand cross-file reference index resolution, avoiding cross-file resolve during FileFacts.
-    pub member_uses: Vec<LuaSyntaxId>,
+    pub member_uses: Vec<MemberUse>,
     pub signatures: Vec<Signature>,
     pub module_export: ModuleExport,
     /// Module export visibility (`---@meta no-require` → Hide; export target `---@internal/@public` tags).
@@ -104,7 +107,7 @@ pub struct FileFacts {
     pub usings: Vec<SmolStr>,
     /// `---@diagnostic disable-next-line/disable-line/disable` annotations (range-matched).
     pub diagnostic_disables: Vec<DiagnosticDisable>,
-    /// File-level `---@diagnostic disable: code`.
+    /// File-level `---@diagnostic disable: code` (all codes when the code list is empty).
     pub file_diagnostic_disabled: HashSet<DiagnosticCode>,
     /// File-level `---@diagnostic enable: code` (force-enable, overriding global config disables).
     pub file_diagnostic_enabled: HashSet<DiagnosticCode>,
@@ -124,6 +127,8 @@ pub struct FileFacts {
     decl_by_name: Vec<Bucket<SmolStr>>,
     decl_by_id: HashMap<SemanticId, usize>,
     member_by_id: HashMap<SemanticId, usize>,
+    member_use_by_syntax: HashMap<LuaSyntaxId, usize>,
+    members_by_receiver: HashMap<AccessPath, HashMap<LuaMemberKey, Vec<usize>>>,
     member_by_value_syntax: HashMap<LuaSyntaxId, usize>,
     type_def_by_id: HashMap<SemanticId, usize>,
     members_by_owner: HashMap<SemanticId, Vec<usize>>,
@@ -217,6 +222,115 @@ impl FileFacts {
     pub fn member_by_id(&self, id: &SemanticId) -> Option<&Member> {
         let index = self.member_by_id.get(id)?;
         self.members.get(*index)
+    }
+
+    pub fn member_use(&self, syntax: LuaSyntaxId) -> Option<&MemberUse> {
+        self.member_uses
+            .get(*self.member_use_by_syntax.get(&syntax)?)
+    }
+
+    fn name_reference(&self, syntax: LuaSyntaxId) -> Option<SemanticId> {
+        let usage = self.name_use_at_offset(syntax.get_range().start())?;
+        if usage.syntax != syntax {
+            return None;
+        }
+        Some(
+            self.find_visible_decl_before_offset(&usage.name, syntax.get_range().start())
+                .filter(|decl| !matches!(decl.kind, DeclKind::Global))
+                .map(|decl| decl.id.clone())
+                .unwrap_or_else(|| SemanticId::name(usage.name.clone())),
+        )
+    }
+
+    /// `owner[key_expr]` 的候选成员: 按键表达式的词法引用关联同一变量声明的字段.
+    /// 变量取值无法静态确定, 结果可能为空或存在多个.
+    pub fn members_of_owner_computed_key(
+        &self,
+        owner: &SemanticId,
+        key_expr: LuaSyntaxId,
+    ) -> impl Iterator<Item = &Member> {
+        let reference = self.name_reference(key_expr);
+        self.members_of_owner(owner).filter(move |member| {
+            let MemberSource::TableField {
+                key_expr: Some(key),
+            } = member.source
+            else {
+                return false;
+            };
+            reference.is_some() && self.name_reference(key) == reference
+        })
+    }
+
+    pub fn member_receiver(&self, member: &Member) -> Option<&AccessPath> {
+        let MemberSource::Runtime { access } = member.source else {
+            return None;
+        };
+        self.member_use(access)?.receiver.as_ref()
+    }
+
+    pub fn members_of_receiver_key(
+        &self,
+        receiver: &AccessPath,
+        key: &LuaMemberKey,
+    ) -> impl Iterator<Item = &Member> {
+        self.members_by_receiver
+            .get(receiver)
+            .and_then(|members| members.get(key))
+            .into_iter()
+            .flatten()
+            .map(|&index| &self.members[index])
+    }
+
+    /// 在本文件内为一次索引访问选定成员; 候选不唯一时以显式注解优先, 其次取源码靠前的声明.
+    pub(crate) fn member_for_use(&self, usage: &MemberUse) -> Option<&Member> {
+        let priority = |member: &&Member| {
+            (
+                member.doc_type_syntax.is_none(),
+                member.id.member_key_range().map(|range| range.start()),
+            )
+        };
+        let runtime = usage.receiver.as_ref().and_then(|receiver| {
+            self.members_of_receiver_key(receiver, &usage.key)
+                .min_by_key(priority)
+        });
+        let Some(owner) = usage.owner.as_ref().filter(|_| usage.has_direct_owner()) else {
+            return runtime;
+        };
+        let is_non_runtime =
+            |member: &&Member| !matches!(member.source, MemberSource::Runtime { .. });
+        let declared = match (&usage.key, usage.key_expr) {
+            (LuaMemberKey::Name(name), _) => self
+                .members_of_owner_named(owner, name)
+                .filter(is_non_runtime)
+                .min_by_key(priority),
+            (LuaMemberKey::None, Some(key_expr)) => self
+                .members_of_owner_computed_key(owner, key_expr)
+                .filter(is_non_runtime)
+                .min_by_key(priority),
+            _ => self
+                .members_of_owner(owner)
+                .filter(is_non_runtime)
+                .filter(|member| member.key == usage.key)
+                .min_by_key(priority),
+        };
+        runtime.into_iter().chain(declared).min_by_key(priority)
+    }
+
+    /// 成员的规范定义; 运行时写入的成员解析到该写入所指向的成员, 其余成员即为自身.
+    pub(crate) fn member_definition(&self, id: &SemanticId) -> Option<&Member> {
+        let member = self.member_by_id(id)?;
+        match member.source {
+            MemberSource::Runtime { access } => self.member_for_use(self.member_use(access)?),
+            _ => Some(member),
+        }
+    }
+
+    /// 成员是否直接属于根容器; 局部变量的嵌套写入 (`local t; t.a.b = 1`) 只算接收者上的成员.
+    pub fn is_direct_member(&self, member: &Member) -> bool {
+        match self.member_receiver(member) {
+            Some(receiver) => receiver.is_exact() && receiver.has_direct_owner(),
+            None => !matches!(member.source, MemberSource::Runtime { .. }),
+        }
     }
 
     pub fn member_by_value_syntax(&self, syntax: LuaSyntaxId) -> Option<&Member> {
@@ -434,6 +548,30 @@ impl FileFacts {
         None
     }
 
+    pub(crate) fn references_to<'a>(
+        &'a self,
+        decl: &'a Decl,
+    ) -> impl Iterator<Item = LuaSyntaxId> + 'a {
+        let start = visible_from(&self.scopes, decl);
+        let end = visibility_end(&self.scopes, decl.scope_id);
+        let first = self
+            .name_use_by_start
+            .partition_point(|(pos, _)| *pos < start);
+        let last = self
+            .name_use_by_start
+            .partition_point(|(pos, _)| *pos <= end);
+        self.name_use_by_start[first..last]
+            .iter()
+            .filter_map(move |&(offset, index)| {
+                let usage = &self.name_uses[index];
+                (usage.name == decl.name
+                    && self
+                        .find_visible_decl_before_offset(&usage.name, offset)
+                        .is_some_and(|candidate| candidate.id == decl.id))
+                .then_some(usage.syntax)
+            })
+    }
+
     /// All declarations lexically visible at `offset` (used by completion env provider).
     pub fn visible_decls_at_offset(&self, offset: TextSize) -> Vec<&Decl> {
         self.decls
@@ -458,10 +596,11 @@ impl FileFacts {
 /// other declarations (including `local function`, registered in the outer scope) are visible from their name position.
 fn visible_from(scopes: &[Scope], decl: &Decl) -> TextSize {
     let scope = &scopes[decl.scope_id as usize];
-    if matches!(scope.kind, ScopeKind::LocalStat) {
-        scope.end
-    } else {
-        decl.name_offset()
+    match scope.kind {
+        ScopeKind::LocalStat => scope.end,
+        // For-loop control variables are only in scope inside the loop body.
+        ScopeKind::ForStat | ScopeKind::ForRangeStat => scope.start,
+        _ => decl.name_offset(),
     }
 }
 
@@ -475,6 +614,8 @@ fn visibility_end(scopes: &[Scope], scope_id: u32) -> TextSize {
             scope.kind,
             ScopeKind::Block
                 | ScopeKind::Chunk
+                | ScopeKind::ForStat
+                | ScopeKind::ForRangeStat
                 | ScopeKind::FuncStat
                 | ScopeKind::Closure
                 | ScopeKind::Repeat
@@ -518,7 +659,8 @@ pub struct FactsBuilder {
     type_defs: Vec<TypeDef>,
     members: Vec<Member>,
     name_uses: Vec<NameUse>,
-    member_uses: Vec<LuaSyntaxId>,
+    member_uses: Vec<MemberUse>,
+    member_use_by_syntax: HashMap<LuaSyntaxId, usize>,
     signatures: Vec<Signature>,
     module_export: ModuleExport,
     operators: Vec<OperatorDef>,
@@ -528,12 +670,16 @@ pub struct FactsBuilder {
     current_owner_syntax: Option<LuaSyntaxId>,
     /// Whether the comment block right after the statement contains `---@deprecated` (consumed by runtime members `T.x = v`; reset after statement processing).
     current_comment_deprecated: bool,
+    /// Message from `---@deprecated [message]` on the current statement's comment block.
+    current_comment_deprecated_message: Option<SmolStr>,
     /// `---@type` annotations: owner statement position → type nodes.
     doc_type_map: HashMap<LuaSyntaxId, Vec<LuaSyntaxId>>,
     /// `---@module "name"` annotations: owner statement position → module name.
     doc_module_map: HashMap<LuaSyntaxId, SmolStr>,
     /// Owner statements of `---@deprecated` annotations (attributed to declarations).
     doc_deprecated_owners: HashSet<LuaSyntaxId>,
+    /// Messages of owner-level `---@deprecated [message]` annotations.
+    doc_deprecated_messages: HashMap<LuaSyntaxId, SmolStr>,
     /// Owner statements of `---@readonly` annotations (attributed to declarations / members).
     doc_readonly_owners: HashSet<LuaSyntaxId>,
     /// Function doc annotations: owner statement → signature doc details.
@@ -565,6 +711,8 @@ pub struct FactsBuilder {
     annotation_errors: Vec<AnnotationError>,
     /// `setmetatable(table, meta)` calls in declaration or member initializers.
     setmetatable_calls: Vec<(TextRange, LuaSyntaxId, LuaSyntaxId)>,
+    /// Declarations that receive a write reference in this file.
+    written_decl_ids: HashSet<SemanticId>,
 }
 
 /// Module return flow (collects only the first reachable `return expr`, for module export).
@@ -600,43 +748,109 @@ enum ModuleConditionState {
 }
 
 fn module_condition_state(expr: &LuaExpr) -> ModuleConditionState {
-    match module_static_truthiness(expr) {
+    match static_truthiness(expr) {
         Some(true) => ModuleConditionState::Truthy,
         Some(false) => ModuleConditionState::Falsy,
         None => ModuleConditionState::Dynamic,
     }
 }
 
-fn module_static_truthiness(expr: &LuaExpr) -> Option<bool> {
+/// Syntax-level constant folding: `1 == 1` / `true` / `{}` / `function() end`.
+/// The VM only gives broad `Boolean` / `Number` types, so comparison results must be computed from literals.
+pub(crate) fn static_truthiness(expr: &LuaExpr) -> Option<bool> {
     match expr {
-        LuaExpr::LiteralExpr(literal_expr) => match literal_expr.get_literal()? {
-            LuaLiteralToken::Bool(bool_token) => Some(bool_token.is_true()),
-            LuaLiteralToken::Nil(_) => Some(false),
-            LuaLiteralToken::String(_) | LuaLiteralToken::Number(_) => Some(true),
-            LuaLiteralToken::Dots(_) | LuaLiteralToken::Question(_) => None,
+        LuaExpr::LiteralExpr(literal) => match literal.get_literal() {
+            Some(LuaLiteralToken::Nil(_)) => Some(false),
+            Some(LuaLiteralToken::Bool(token)) => Some(token.is_true()),
+            Some(LuaLiteralToken::String(_)) | Some(LuaLiteralToken::Number(_)) => Some(true),
+            _ => None,
         },
-        LuaExpr::ParenExpr(paren_expr) => module_static_truthiness(&paren_expr.get_expr()?),
-        LuaExpr::UnaryExpr(unary_expr)
-            if unary_expr
-                .get_op_token()
-                .is_some_and(|op| op.get_op() == UnaryOperator::OpNot) =>
-        {
-            module_static_truthiness(&unary_expr.get_expr()?).map(|truthy| !truthy)
-        }
-        // Table literals / closures are always truthy in Lua.
         LuaExpr::TableExpr(_) | LuaExpr::ClosureExpr(_) => Some(true),
+        LuaExpr::ParenExpr(paren) => paren.get_expr().and_then(|inner| static_truthiness(&inner)),
+        LuaExpr::UnaryExpr(unary) => {
+            if unary
+                .get_op_token()
+                .is_some_and(|op| op.get_op() == UnaryOperator::OpNot)
+            {
+                unary
+                    .get_expr()
+                    .and_then(|inner| static_truthiness(&inner).map(|truthy| !truthy))
+            } else {
+                None
+            }
+        }
+        LuaExpr::BinaryExpr(binary) => {
+            let (left, right) = binary.get_exprs()?;
+            let op = binary.get_op_token()?.get_op();
+            match op {
+                BinaryOperator::OpAnd => match static_truthiness(&left) {
+                    Some(false) => Some(false),
+                    Some(true) => static_truthiness(&right),
+                    _ => None,
+                },
+                BinaryOperator::OpOr => match static_truthiness(&left) {
+                    Some(true) => Some(true),
+                    Some(false) => static_truthiness(&right),
+                    _ => None,
+                },
+                BinaryOperator::OpEq | BinaryOperator::OpNe => {
+                    let (left_value, right_value) = (static_value(&left)?, static_value(&right)?);
+                    let equal = left_value == right_value;
+                    let truthy = if op == BinaryOperator::OpEq {
+                        equal
+                    } else {
+                        !equal
+                    };
+                    Some(truthy)
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
 
-fn module_block_flow(block: LuaBlock) -> ModuleReturnFlow {
+#[derive(Debug, Clone, PartialEq)]
+enum StaticValue {
+    Nil,
+    Bool(bool),
+    Number(f64),
+    String(String),
+}
+
+fn static_value(expr: &LuaExpr) -> Option<StaticValue> {
+    match expr {
+        LuaExpr::LiteralExpr(literal) => match literal.get_literal() {
+            Some(LuaLiteralToken::Nil(_)) => Some(StaticValue::Nil),
+            Some(LuaLiteralToken::Bool(token)) => Some(StaticValue::Bool(token.is_true())),
+            Some(LuaLiteralToken::String(token)) => Some(StaticValue::String(token.get_value())),
+            Some(LuaLiteralToken::Number(token)) => match token.get_number_value() {
+                // A runtime can use integers or doubles. Fold only exact conversions.
+                NumberResult::Int(i) if i.unsigned_abs() <= 1 << 53 => {
+                    Some(StaticValue::Number(i as f64))
+                }
+                NumberResult::Uint(u) if u <= 1 << 53 => Some(StaticValue::Number(u as f64)),
+                NumberResult::Float(f) => Some(StaticValue::Number(f)),
+                _ => None,
+            },
+            _ => None,
+        },
+        LuaExpr::ParenExpr(paren) => paren.get_expr().and_then(|inner| static_value(&inner)),
+        _ => None,
+    }
+}
+
+fn module_block_flow(
+    block: LuaBlock,
+    is_never_call: &impl Fn(&LuaCallExpr) -> bool,
+) -> ModuleReturnFlow {
     let mut flow = ModuleReturnFlow::default();
     let mut can_fall_through = true;
     for stat in block.get_stats() {
         if !can_fall_through {
             break;
         }
-        let stat_flow = module_stat_flow(stat);
+        let stat_flow = module_stat_flow(stat, is_never_call);
         flow.merge_choice(stat_flow.clone());
         can_fall_through = stat_flow.can_fall_through;
     }
@@ -644,16 +858,44 @@ fn module_block_flow(block: LuaBlock) -> ModuleReturnFlow {
     flow
 }
 
-fn module_optional_block_flow(block: Option<LuaBlock>) -> ModuleReturnFlow {
+pub(crate) fn closure_can_fall_through(
+    closure: &LuaClosureExpr,
+    is_never_call: &impl Fn(&LuaCallExpr) -> bool,
+) -> bool {
+    // A jump can skip a return; the structured block analysis does not follow it.
+    if closure
+        .descendants::<emmylua_parser::LuaGotoStat>()
+        .next()
+        .is_some()
+    {
+        return true;
+    }
+    let block = closure.get_block().or_else(|| {
+        closure
+            .syntax()
+            .parent()?
+            .children()
+            .find_map(LuaBlock::cast)
+    });
+    block.is_none_or(|block| module_block_flow(block, is_never_call).can_fall_through)
+}
+
+fn module_optional_block_flow(
+    block: Option<LuaBlock>,
+    is_never_call: &impl Fn(&LuaCallExpr) -> bool,
+) -> ModuleReturnFlow {
     match block {
-        Some(block) => module_block_flow(block),
+        Some(block) => module_block_flow(block, is_never_call),
         None => ModuleReturnFlow::fallthrough(),
     }
 }
 
-fn module_stat_flow(stat: LuaStat) -> ModuleReturnFlow {
+fn module_stat_flow(
+    stat: LuaStat,
+    is_never_call: &impl Fn(&LuaCallExpr) -> bool,
+) -> ModuleReturnFlow {
     match stat {
-        LuaStat::DoStat(do_stat) => module_optional_block_flow(do_stat.get_block()),
+        LuaStat::DoStat(do_stat) => module_optional_block_flow(do_stat.get_block(), is_never_call),
         LuaStat::WhileStat(while_stat) => {
             let Some(condition) = while_stat.get_condition_expr() else {
                 return ModuleReturnFlow::fallthrough();
@@ -661,7 +903,7 @@ fn module_stat_flow(stat: LuaStat) -> ModuleReturnFlow {
             match module_condition_state(&condition) {
                 ModuleConditionState::Falsy => ModuleReturnFlow::fallthrough(),
                 ModuleConditionState::Truthy => {
-                    let body = module_optional_block_flow(while_stat.get_block());
+                    let body = module_optional_block_flow(while_stat.get_block(), is_never_call);
                     ModuleReturnFlow {
                         first_expr: body.first_expr,
                         can_fall_through: body.can_break,
@@ -669,7 +911,7 @@ fn module_stat_flow(stat: LuaStat) -> ModuleReturnFlow {
                     }
                 }
                 ModuleConditionState::Dynamic => {
-                    let body = module_optional_block_flow(while_stat.get_block());
+                    let body = module_optional_block_flow(while_stat.get_block(), is_never_call);
                     ModuleReturnFlow {
                         first_expr: body.first_expr,
                         can_fall_through: true,
@@ -679,7 +921,7 @@ fn module_stat_flow(stat: LuaStat) -> ModuleReturnFlow {
             }
         }
         LuaStat::RepeatStat(repeat_stat) => {
-            let body = module_optional_block_flow(repeat_stat.get_block());
+            let body = module_optional_block_flow(repeat_stat.get_block(), is_never_call);
             let mut flow = ModuleReturnFlow {
                 first_expr: body.first_expr,
                 can_fall_through: body.can_break,
@@ -705,11 +947,14 @@ fn module_stat_flow(stat: LuaStat) -> ModuleReturnFlow {
             if let Some(condition) = if_stat.get_condition_expr() {
                 match module_condition_state(&condition) {
                     ModuleConditionState::Truthy => {
-                        return module_optional_block_flow(if_stat.get_block());
+                        return module_optional_block_flow(if_stat.get_block(), is_never_call);
                     }
                     ModuleConditionState::Falsy => {}
                     ModuleConditionState::Dynamic => {
-                        flow.merge_choice(module_optional_block_flow(if_stat.get_block()));
+                        flow.merge_choice(module_optional_block_flow(
+                            if_stat.get_block(),
+                            is_never_call,
+                        ));
                     }
                 }
             } else {
@@ -726,6 +971,7 @@ fn module_stat_flow(stat: LuaStat) -> ModuleReturnFlow {
                                 ModuleConditionState::Truthy => {
                                     flow.merge_choice(module_optional_block_flow(
                                         clause.get_block(),
+                                        is_never_call,
                                     ));
                                     can_reach_next_clause = false;
                                 }
@@ -733,6 +979,7 @@ fn module_stat_flow(stat: LuaStat) -> ModuleReturnFlow {
                                 ModuleConditionState::Dynamic => {
                                     flow.merge_choice(module_optional_block_flow(
                                         clause.get_block(),
+                                        is_never_call,
                                     ));
                                 }
                             }
@@ -741,7 +988,10 @@ fn module_stat_flow(stat: LuaStat) -> ModuleReturnFlow {
                         }
                     }
                     LuaIfClauseStat::Else(clause) => {
-                        flow.merge_choice(module_optional_block_flow(clause.get_block()));
+                        flow.merge_choice(module_optional_block_flow(
+                            clause.get_block(),
+                            is_never_call,
+                        ));
                         can_reach_next_clause = false;
                     }
                 }
@@ -752,7 +1002,7 @@ fn module_stat_flow(stat: LuaStat) -> ModuleReturnFlow {
             flow
         }
         LuaStat::ForStat(for_stat) => {
-            let body = module_optional_block_flow(for_stat.get_block());
+            let body = module_optional_block_flow(for_stat.get_block(), is_never_call);
             ModuleReturnFlow {
                 first_expr: body.first_expr,
                 can_fall_through: true,
@@ -760,12 +1010,19 @@ fn module_stat_flow(stat: LuaStat) -> ModuleReturnFlow {
             }
         }
         LuaStat::ForRangeStat(for_range_stat) => {
-            let body = module_optional_block_flow(for_range_stat.get_block());
+            let body = module_optional_block_flow(for_range_stat.get_block(), is_never_call);
             ModuleReturnFlow {
                 first_expr: body.first_expr,
                 can_fall_through: true,
                 can_break: false,
             }
+        }
+        LuaStat::CallExprStat(stat)
+            if stat
+                .get_call_expr()
+                .is_some_and(|call| call.is_error() && is_never_call(&call)) =>
+        {
+            ModuleReturnFlow::default()
         }
         LuaStat::BreakStat(_) => ModuleReturnFlow {
             can_break: true,
@@ -794,6 +1051,7 @@ impl FactsBuilder {
             members: Vec::new(),
             name_uses: Vec::new(),
             member_uses: Vec::new(),
+            member_use_by_syntax: HashMap::new(),
             signatures: Vec::new(),
             module_export: ModuleExport::None,
             operators: Vec::new(),
@@ -801,9 +1059,11 @@ impl FactsBuilder {
             usings: Vec::new(),
             current_owner_syntax: None,
             current_comment_deprecated: false,
+            current_comment_deprecated_message: None,
             doc_type_map: HashMap::new(),
             doc_module_map: HashMap::new(),
             doc_deprecated_owners: HashSet::new(),
+            doc_deprecated_messages: HashMap::new(),
             doc_readonly_owners: HashSet::new(),
             signature_doc_map: HashMap::new(),
             doc_comment_owners: HashSet::new(),
@@ -820,6 +1080,7 @@ impl FactsBuilder {
             module_version_conds: Vec::new(),
             annotation_errors: Vec::new(),
             setmetatable_calls: Vec::new(),
+            written_decl_ids: HashSet::new(),
         }
     }
 
@@ -842,6 +1103,11 @@ impl FactsBuilder {
         // Post-processing 2: attach ---@type to declarations by owner.
         self.assign_doc_types();
 
+        // A declaration's effective mutability depends on all write references in the file.
+        for decl in &mut self.decls {
+            decl.has_write = self.written_decl_ids.contains(&decl.id);
+        }
+
         // Post-processing 2.5: apply delayed-definition attributes to declarations.
         for decl in &mut self.decls {
             if decl
@@ -854,8 +1120,9 @@ impl FactsBuilder {
 
         // Post-processing 3: module export from top-level return (needs decls fully collected).
         self.collect_module_export(chunk);
+        self.collect_export_module_version_conds();
 
-        // Post-processing 4: index `setmetatable(table, meta)` initializer calls once.
+        // Post-processing 4: index `setmetatable(table, meta)` calls once.
         self.collect_setmetatable_calls(chunk);
 
         let mut name_use_by_start = self
@@ -931,31 +1198,6 @@ impl FactsBuilder {
             .enumerate()
             .map(|(i, def)| (def.id.clone(), i))
             .collect();
-
-        let mut members_by_owner: HashMap<SemanticId, Vec<usize>> = HashMap::new();
-        let mut members_by_name: HashMap<SmolStr, Vec<usize>> = HashMap::new();
-        let mut field_member_by_type_name: HashMap<(SemanticId, SmolStr), usize> = HashMap::new();
-        let mut members_by_owner_name: HashMap<(SemanticId, SmolStr), Vec<usize>> = HashMap::new();
-        for (index, member) in self.members.iter().enumerate() {
-            members_by_owner
-                .entry(member.owner.clone())
-                .or_default()
-                .push(index);
-            if let Some(name) = member.key.name() {
-                let name_smol = SmolStr::new(name);
-                members_by_name
-                    .entry(name_smol.clone())
-                    .or_default()
-                    .push(index);
-                members_by_owner_name
-                    .entry((member.owner.clone(), name_smol.clone()))
-                    .or_default()
-                    .push(index);
-                field_member_by_type_name
-                    .entry((member.owner.clone(), name_smol))
-                    .or_insert(index);
-            }
-        }
 
         let type_def_by_full_name = self
             .type_defs
@@ -1044,7 +1286,7 @@ impl FactsBuilder {
             .map(|(i, op)| ((op.owner.clone(), op.name.clone()), i))
             .collect::<HashMap<_, _>>();
 
-        FileFacts {
+        let mut facts = FileFacts {
             file_id: self.file_id,
             decls: self.decls,
             scopes: self.scopes,
@@ -1074,11 +1316,13 @@ impl FactsBuilder {
             decl_by_name,
             decl_by_id,
             member_by_id,
+            member_use_by_syntax: self.member_use_by_syntax,
+            members_by_receiver: HashMap::new(),
             member_by_value_syntax,
             type_def_by_id,
-            members_by_owner,
-            members_by_owner_name,
-            members_by_name,
+            members_by_owner: HashMap::new(),
+            members_by_owner_name: HashMap::new(),
+            members_by_name: HashMap::new(),
             type_def_by_full_name,
             type_def_by_name,
             type_defs_by_name_end,
@@ -1089,8 +1333,88 @@ impl FactsBuilder {
             signature_by_closure,
             signature_by_position,
             operator_by_owner_name,
-            field_member_by_type_name,
+            field_member_by_type_name: HashMap::new(),
+        };
+
+        for (index, member) in facts.members.iter().enumerate() {
+            if let Some(receiver) = facts.member_receiver(member)
+                && receiver.is_exact()
+                && !member.key.is_none()
+            {
+                let receiver = receiver.clone();
+                facts
+                    .members_by_receiver
+                    .entry(receiver)
+                    .or_default()
+                    .entry(member.key.clone())
+                    .or_default()
+                    .push(index);
+            }
+            if let Some(name) = member.key.name() {
+                facts
+                    .members_by_name
+                    .entry(SmolStr::new(name))
+                    .or_default()
+                    .push(index);
+            }
+            if !facts.is_direct_member(member) {
+                continue;
+            }
+            facts
+                .members_by_owner
+                .entry(member.owner.clone())
+                .or_default()
+                .push(index);
+            if let Some(name) = member.key.name() {
+                let name_smol = SmolStr::new(name);
+                facts
+                    .members_by_owner_name
+                    .entry((member.owner.clone(), name_smol.clone()))
+                    .or_default()
+                    .push(index);
+                facts
+                    .field_member_by_type_name
+                    .entry((member.owner.clone(), name_smol))
+                    .or_insert(index);
+            }
         }
+        facts
+    }
+
+    fn extend_module_version_conds(
+        &mut self,
+        conditions: impl IntoIterator<Item = LuaVersionCondition>,
+    ) {
+        for condition in conditions {
+            if !self.module_version_conds.contains(&condition) {
+                self.module_version_conds.push(condition);
+            }
+        }
+    }
+
+    /// Version tags on the module export's declaration (`local M = {}` ... `return M`)
+    /// describe the module as a whole, unlike tags on exported members.
+    fn collect_export_module_version_conds(&mut self) {
+        let decl_id = match &self.module_export {
+            ModuleExport::Decl { decl, .. } => decl.clone(),
+            _ => return,
+        };
+        let Some(owner_syntax) = self
+            .decls
+            .iter()
+            .find(|decl| decl.id == decl_id)
+            .and_then(|decl| decl.owner_syntax)
+        else {
+            return;
+        };
+        let Some(versions) = self
+            .signature_doc_map
+            .get(&owner_syntax)
+            .map(|docs| docs.versions.clone())
+        else {
+            return;
+        };
+        self.extend_module_version_conds(versions);
     }
 
     fn collect_doc_comment(&mut self, comment: &LuaComment, text: &str) {
@@ -1100,22 +1424,39 @@ impl FactsBuilder {
             self.doc_comment_owners.insert(owner_syntax);
         }
         let tags: Vec<LuaDocTag> = comment.get_doc_tags().collect();
+        let is_meta_comment = tags.iter().any(|tag| matches!(tag, LuaDocTag::Meta(_)));
         // `---@deprecated` ownership (mirrors old `analyze_deprecated` tag-position semantics):
         // 1) if the next tag is `@field` → only mark that field;
         // 2) otherwise → mark the type (`@class`/`@alias`/`@enum`) + statement owner (decl/member/signature).
         // Consecutive doc lines in one comment block are merged into one LuaComment by the parser; tag order is line order.
-        let mut field_deprecated: HashSet<usize> = HashSet::new();
+        let mut field_deprecated: HashMap<usize, Option<SmolStr>> = HashMap::new();
+        // Set only for owner-level deprecation. A deprecated tag immediately
+        // followed by `@field` is recorded in `field_deprecated` instead and
+        // must not mark the type or signature below.
         let mut owner_type_deprecated = false;
+        let mut owner_type_deprecated_message: Option<SmolStr> = None;
         for (idx, tag) in tags.iter().enumerate() {
-            if matches!(tag, LuaDocTag::Deprecated(_)) {
-                if matches!(tags.get(idx + 1), Some(LuaDocTag::Field(_))) {
-                    field_deprecated.insert(idx + 1);
-                } else {
-                    owner_type_deprecated = true;
+            let Some(message) = deprecated_tag_message(tag) else {
+                continue;
+            };
+            if matches!(tags.get(idx + 1), Some(LuaDocTag::Field(_))) {
+                field_deprecated.insert(idx + 1, message);
+            } else {
+                owner_type_deprecated = true;
+                if message.is_some() {
+                    owner_type_deprecated_message = message;
                 }
             }
         }
         self.current_comment_deprecated = owner_type_deprecated;
+        self.current_comment_deprecated_message = owner_type_deprecated_message.clone();
+        if owner_type_deprecated
+            && let Some(owner_syntax) = owner_syntax
+            && let Some(message) = &owner_type_deprecated_message
+        {
+            self.doc_deprecated_messages
+                .insert(owner_syntax, message.clone());
+        }
         for (idx, tag) in tags.iter().enumerate() {
             match tag {
                 LuaDocTag::Namespace(ns_tag) => {
@@ -1141,6 +1482,7 @@ impl FactsBuilder {
                         supers,
                         collect_generics(class_tag.get_generic_decl()),
                         owner_type_deprecated,
+                        owner_type_deprecated_message.clone(),
                         None,
                         owner_syntax,
                     );
@@ -1153,6 +1495,7 @@ impl FactsBuilder {
                         Vec::new(),
                         collect_generics(alias_tag.get_generic_decl_list()),
                         owner_type_deprecated,
+                        owner_type_deprecated_message.clone(),
                         alias_tag.get_type().map(|t| t.get_syntax_id()),
                         owner_syntax,
                     );
@@ -1165,6 +1508,7 @@ impl FactsBuilder {
                         Vec::new(),
                         Vec::new(),
                         owner_type_deprecated,
+                        owner_type_deprecated_message.clone(),
                         None,
                         owner_syntax,
                     );
@@ -1176,14 +1520,30 @@ impl FactsBuilder {
                             message: SmolStr::new("`@field` must be used under a `@class`"),
                         });
                     }
-                    self.collect_field_member(&field_tag, field_deprecated.contains(&idx));
+                    let deprecated_message = field_deprecated.get(&idx).cloned().flatten();
+                    self.collect_field_member(
+                        &field_tag,
+                        field_deprecated.contains_key(&idx),
+                        deprecated_message,
+                    );
                 }
                 LuaDocTag::Operator(operator_tag) => {
-                    if let (Some(owner), Some(name_token), Some(returns)) = (
-                        self.current_class.clone(),
-                        operator_tag.get_name_token(),
-                        operator_tag.get_return_type(),
-                    ) {
+                    let Some(name_token) = operator_tag.get_name_token() else {
+                        continue;
+                    };
+                    let name = SmolStr::new(name_token.get_name_text());
+                    if !is_operator_name(&name) {
+                        self.annotation_errors.push(AnnotationError {
+                            range: name_token.get_range(),
+                            message: SmolStr::new(format!("unknown operator `{name}`")),
+                        });
+                        // Do not register an invalid operator: downstream
+                        // consumers expect every `OperatorDef` name to be valid.
+                        continue;
+                    }
+                    if let (Some(owner), Some(returns)) =
+                        (self.current_class.clone(), operator_tag.get_return_type())
+                    {
                         let params = operator_tag
                             .get_param_list()
                             .map(|list| {
@@ -1194,7 +1554,7 @@ impl FactsBuilder {
                             .unwrap_or_default();
                         self.operators.push(OperatorDef {
                             owner,
-                            name: name_token.get_name_text().into(),
+                            name,
                             params,
                             returns: returns.get_syntax_id(),
                         });
@@ -1275,6 +1635,15 @@ impl FactsBuilder {
                         if is_lsp_delayed_definition(attribute_use_tag) {
                             self.delayed_definition_owners.insert(owner_syntax);
                         }
+                        // `---@[deprecated]` / `---@[deprecated("message")]`: the attribute form
+                        // of `---@deprecated`. A following `@field` marks only that field (handled
+                        // above); otherwise it applies to the type/signature/declaration owner.
+                        if owner_type_deprecated && deprecated_tag_message(tag).is_some() {
+                            let entry = self.signature_doc_map.entry(owner_syntax).or_default();
+                            entry.deprecated = true;
+                            entry.deprecated_message = owner_type_deprecated_message.clone();
+                            self.doc_deprecated_owners.insert(owner_syntax);
+                        }
                     }
                 }
                 LuaDocTag::Return(return_tag) => {
@@ -1295,15 +1664,24 @@ impl FactsBuilder {
                         }
                     }
                 }
+                LuaDocTag::Raises(raises_tag) => {
+                    if let Some(owner_syntax) = owner_syntax
+                        && let Some(doc_type) = raises_tag.get_type()
+                    {
+                        let entry = self.signature_doc_map.entry(owner_syntax).or_default();
+                        entry.raises.push(doc_type.get_syntax_id());
+                    }
+                }
                 LuaDocTag::ReturnOverload(overload_tag) => {
                     if let Some(owner_syntax) = owner_syntax {
                         let entry = self.signature_doc_map.entry(owner_syntax).or_default();
-                        let types: Vec<_> = overload_tag.get_types().collect();
-                        entry.return_overload_rows.push(types.len());
-                        for doc_type in types {
+                        let slots: Vec<_> = overload_tag.get_info_list();
+                        entry.return_overload_rows.push(slots.len());
+                        for (doc_type, name) in slots {
+                            let name = name.map(|token| token.get_name_text().into());
                             entry
                                 .return_overloads
-                                .push((None, doc_type.get_syntax_id()));
+                                .push((name, doc_type.get_syntax_id()));
                         }
                     }
                 }
@@ -1364,10 +1742,9 @@ impl FactsBuilder {
                     if let Some(owner_syntax) = owner_syntax
                         && owner_type_deprecated
                     {
-                        self.signature_doc_map
-                            .entry(owner_syntax)
-                            .or_default()
-                            .deprecated = true;
+                        let entry = self.signature_doc_map.entry(owner_syntax).or_default();
+                        entry.deprecated = true;
+                        entry.deprecated_message = owner_type_deprecated_message.clone();
                         self.doc_deprecated_owners.insert(owner_syntax);
                     }
                 }
@@ -1399,20 +1776,29 @@ impl FactsBuilder {
                     }
                 }
                 LuaDocTag::Version(version_tag) => {
-                    // `---@version 5.1, > 5.2`: both module-level version conditions;
-                    // when there is an owner, also attach to the signature so members can be filtered by version.
-                    self.module_version_conds.extend(
-                        version_tag
-                            .get_version_list()
-                            .filter_map(|version| version.get_version_condition()),
-                    );
+                    let conditions: Vec<LuaVersionCondition> = version_tag
+                        .get_version_list()
+                        .filter_map(|version| version.get_version_condition())
+                        .collect();
+                    if conditions.is_empty() {
+                        continue;
+                    }
+                    // A comment block with `---@meta` marks the file as a module,
+                    // and a tag on the top-level return or on the exported
+                    // declaration describes the module itself. Tags on ordinary
+                    // declarations/members are declaration-level only.
+                    let is_top_level_return =
+                        matches!(owner.as_ref(), Some(LuaAst::LuaReturnStat(_)))
+                            && comment
+                                .ancestors::<LuaBlock>()
+                                .next()
+                                .is_some_and(|block| block.get_parent::<LuaChunk>().is_some());
+                    if is_meta_comment || is_top_level_return {
+                        self.extend_module_version_conds(conditions.iter().cloned());
+                    }
                     if let Some(owner_syntax) = owner_syntax {
                         let entry = self.signature_doc_map.entry(owner_syntax).or_default();
-                        entry.versions.extend(
-                            version_tag
-                                .get_version_list()
-                                .filter_map(|version| version.get_version_condition()),
-                        );
+                        entry.versions.extend(conditions);
                     }
                 }
                 _ => {}
@@ -1447,9 +1833,12 @@ impl FactsBuilder {
                     .as_ref()
                     .is_some_and(|block| block.get_parent::<LuaChunk>().is_some());
                 if is_file_disable {
-                    for code in codes {
-                        self.file_diagnostic_disabled.insert(code);
-                    }
+                    let codes = if codes.is_empty() {
+                        DiagnosticCode::all()
+                    } else {
+                        codes
+                    };
+                    self.file_diagnostic_disabled.extend(codes);
                 } else if let Some(block) = owner_block {
                     push_diagnostic_disables(
                         &mut self.diagnostic_disables,
@@ -1477,8 +1866,13 @@ impl FactsBuilder {
                 push_diagnostic_disables(&mut self.diagnostic_disables, line_range, codes);
             }
             "enable" => {
-                for code in codes {
-                    self.file_diagnostic_enabled.insert(code);
+                if codes.is_empty() {
+                    self.file_diagnostic_disabled.clear();
+                } else {
+                    for code in codes {
+                        self.file_diagnostic_disabled.remove(&code);
+                        self.file_diagnostic_enabled.insert(code);
+                    }
                 }
             }
             _ => {}
@@ -1495,6 +1889,7 @@ impl FactsBuilder {
         super_types: Vec<LuaDocType>,
         generic_params: Vec<DocGenericParam>,
         deprecated: bool,
+        deprecated_message: Option<SmolStr>,
         alias_type: Option<LuaSyntaxId>,
         owner_syntax: Option<LuaSyntaxId>,
     ) {
@@ -1519,14 +1914,22 @@ impl FactsBuilder {
         def.generic_params = generic_params;
         def.alias_type = alias_type;
         def.deprecated = deprecated;
+        def.deprecated_message = deprecated_message;
         def.owner_syntax = owner_syntax;
         def.flags = type_def_flags(flag, self.is_meta);
+        // Only value enums are masks. An explicit (key) keeps its existing meaning.
+        def.flags.enum_flags &= def.kind == TypeDefKind::Enum && !def.flags.enum_key;
         self.current_class = Some(def.id.clone());
         self.type_defs.push(def);
     }
 
     /// `---@field bar string` → named-type member (owner = current class `TypeDef` id).
-    fn collect_field_member(&mut self, field_tag: &LuaDocTagField, deprecated: bool) {
+    fn collect_field_member(
+        &mut self,
+        field_tag: &LuaDocTagField,
+        deprecated: bool,
+        deprecated_message: Option<SmolStr>,
+    ) {
         let Some(type_def_id) = self.current_class.clone() else {
             return;
         };
@@ -1549,6 +1952,7 @@ impl FactsBuilder {
                 .unwrap_or_else(|| field_tag.get_range()),
             member_key,
             type_def_id,
+            MemberSource::DocField,
         );
         member.index_key_syntax = match &key {
             LuaDocFieldKey::Type(ty) => Some(ty.get_syntax_id()),
@@ -1559,6 +1963,7 @@ impl FactsBuilder {
             .get_type()
             .map(|doc_type| doc_type.get_syntax_id());
         member.deprecated = deprecated;
+        member.deprecated_message = deprecated_message;
         // Access visibility annotation: `---@field private pin string` (prefix) or `---@field x number @private` (trailing).
         member.visibility = field_tag
             .syntax()
@@ -1598,28 +2003,40 @@ impl FactsBuilder {
                 self.current_owner_syntax = Some(stat.get_syntax_id());
                 self.collect_local_stat(stat);
                 self.current_comment_deprecated = false;
+                self.current_comment_deprecated_message = None;
             }
             LuaAst::LuaAssignStat(stat) => {
                 self.push_scope(stat.get_range(), ScopeKind::AssignStat);
                 self.current_owner_syntax = Some(stat.get_syntax_id());
                 self.collect_assign_stat(stat);
                 self.current_comment_deprecated = false;
+                self.current_comment_deprecated_message = None;
             }
             LuaAst::LuaForStat(stat) => {
-                self.push_scope(stat.get_range(), ScopeKind::ForStat);
+                let scope_range = stat
+                    .get_block()
+                    .map(|block| block.get_range())
+                    .unwrap_or_else(|| stat.get_range());
+                self.push_scope(scope_range, ScopeKind::ForStat);
+                self.current_owner_syntax = Some(stat.get_syntax_id());
                 if let Some(var) = stat.get_var_name() {
                     self.add_decl(
                         var.get_name_text().into(),
                         DeclKind::Local {
                             is_const: true,
                             is_iter: true,
+                            is_close: false,
                         },
                         var.get_range(),
                     );
                 }
             }
             LuaAst::LuaForRangeStat(stat) => {
-                self.push_scope(stat.get_range(), ScopeKind::ForRangeStat);
+                let scope_range = stat
+                    .get_block()
+                    .map(|block| block.get_range())
+                    .unwrap_or_else(|| stat.get_range());
+                self.push_scope(scope_range, ScopeKind::ForRangeStat);
                 self.current_owner_syntax = Some(stat.get_syntax_id());
                 for var in stat.get_var_name_list() {
                     self.add_decl(
@@ -1627,6 +2044,7 @@ impl FactsBuilder {
                         DeclKind::Local {
                             is_const: true,
                             is_iter: true,
+                            is_close: false,
                         },
                         var.get_range(),
                     );
@@ -1637,6 +2055,7 @@ impl FactsBuilder {
                 self.current_owner_syntax = Some(stat.get_syntax_id());
                 self.collect_func_stat(stat);
                 self.current_comment_deprecated = false;
+                self.current_comment_deprecated_message = None;
             }
             LuaAst::LuaLocalFuncStat(stat) => {
                 // `local function f`: the name is registered in the **outer scope** (visible after the function ends),
@@ -1652,6 +2071,7 @@ impl FactsBuilder {
                             DeclKind::Local {
                                 is_const: false,
                                 is_iter: false,
+                                is_close: false,
                             },
                             name.get_range(),
                             Some(closure.get_syntax_id()),
@@ -1702,7 +2122,7 @@ impl FactsBuilder {
                 }
             }
             LuaAst::LuaIndexExpr(index_expr) => {
-                self.member_uses.push(index_expr.get_syntax_id());
+                self.collect_member_use(index_expr);
             }
             LuaAst::LuaTableExpr(table) => {
                 // Anonymous table literal: fields are collected into a synthetic owner (`return { x = 1 }` etc.).
@@ -1752,7 +2172,9 @@ impl FactsBuilder {
             let Some(name_token) = local_name.get_name_token() else {
                 continue;
             };
-            let is_const = local_name.get_attrib().is_some_and(|a| a.is_const());
+            let attrib = local_name.get_attrib();
+            let is_const = attrib.as_ref().is_some_and(|a| a.is_const());
+            let is_close = attrib.as_ref().is_some_and(|a| a.is_close());
             // Only record when the name directly corresponds to a value expression (in `local a, b = f()`, b points to the 2nd slot of the whole f()).
             let (value_expr_syntax, multi_return_index) =
                 Self::assignment_value_slot(&value_exprs, index);
@@ -1761,6 +2183,7 @@ impl FactsBuilder {
                 DeclKind::Local {
                     is_const,
                     is_iter: false,
+                    is_close,
                 },
                 name_token.get_range(),
                 value_expr_syntax,
@@ -1788,11 +2211,14 @@ impl FactsBuilder {
                         continue;
                     };
                     let name = name_token.get_name_text();
-                    if name != "_"
-                        && self
-                            .find_visible_decl_before_offset(name, name_expr.get_position())
-                            .is_none()
+                    let existing = self
+                        .find_visible_decl_before_offset(name, name_expr.get_position())
+                        .map(|decl| decl.id.clone());
+                    if let Some(decl_id) = existing
+                        && name != "_"
                     {
+                        self.written_decl_ids.insert(decl_id);
+                    } else if name != "_" {
                         let (value_expr_syntax, multi_return_index) =
                             Self::assignment_value_slot(&value_exprs, idx);
                         let _decl_id = self.add_decl_with_value(
@@ -1827,10 +2253,12 @@ impl FactsBuilder {
             LuaVarExpr::NameExpr(name_expr) => {
                 if let Some(name_token) = name_expr.get_name_token() {
                     let name = name_token.get_name_text();
-                    if self
+                    let existing = self
                         .find_visible_decl_before_offset(name, name_expr.get_position())
-                        .is_none()
-                    {
+                        .map(|decl| decl.id.clone());
+                    if let Some(decl_id) = existing {
+                        self.written_decl_ids.insert(decl_id);
+                    } else {
                         self.add_decl_with_value(
                             name.into(),
                             DeclKind::Global,
@@ -1862,20 +2290,23 @@ impl FactsBuilder {
         value_syntax: Option<LuaSyntaxId>,
         is_method: bool,
     ) {
-        let Some(member_key) = index_expr
-            .get_index_key()
-            .and_then(member_key_from_index_key)
-        else {
+        let use_index = self.collect_member_use(index_expr);
+        let member_use = &mut self.member_uses[use_index];
+        member_use.is_write = true;
+        if member_use.key.is_none() {
+            return;
+        }
+        let member_key = member_use.key.clone();
+        let Some(owner) = member_use.owner.clone() else {
             return;
         };
-        let Some(prefix) = index_expr.get_prefix_expr() else {
-            return;
-        };
-        let mut segments = Vec::new();
-        let Some((owner, implicit_self)) = self.resolve_member_owner_id(prefix, &mut segments)
-        else {
-            return;
-        };
+        let key_range = member_use.key_range;
+        let implicit_self = member_use
+            .access_path
+            .as_ref()
+            .and_then(|path| self.decls.iter().find(|decl| decl.id == path.root))
+            .filter(|decl| decl.is_implicit_self)
+            .and_then(|decl| decl.owner_syntax);
         // `_G.name = value` / `_ENV.name = value` also defines a real global declaration.
         if let Some(LuaExpr::NameExpr(prefix_name)) = index_expr.get_prefix_expr()
             && matches!(prefix_name.get_name_text().as_deref(), Some("_G" | "_ENV"))
@@ -1889,14 +2320,18 @@ impl FactsBuilder {
         }
         let mut member = Member::new(
             self.file_id,
-            member_key_range(index_expr),
+            key_range,
             member_key,
             owner,
+            MemberSource::Runtime {
+                access: index_expr.get_syntax_id(),
+            },
         );
         member.value_syntax = value_syntax;
         member.is_method = is_method;
         member.implicit_self = implicit_self;
         member.deprecated = self.current_comment_deprecated;
+        member.deprecated_message = self.current_comment_deprecated_message.clone();
         // A `---@type` annotation on the assignment statement is also attached to the runtime member, as a fallback annotation for flow member assignment.
         if member.doc_type_syntax.is_none()
             && let Some(owner_syntax) = self.current_owner_syntax
@@ -1908,88 +2343,138 @@ impl FactsBuilder {
         self.members.push(member);
     }
 
-    /// Resolves a member owner's prefix into `(owner, implicit_self)`.
-    /// Local root → `Decl(local)`; global root → `Name(root)` with `segments` collected,
-    /// qualified exactly once by [`Self::resolve_member_owner_id`].
-    ///
-    /// `implicit_self` is the syntax id of the enclosing method closure when the chain is rooted at an
-    /// implicit `self`, so callers can keep per-method grouping (e.g. duplicate-field checks).
-    fn resolve_member_owner(
-        &self,
-        expr: LuaExpr,
-        segments: &mut Vec<SmolStr>,
-    ) -> Option<(SemanticId, Option<LuaSyntaxId>)> {
-        match expr {
-            // `(t).x = v` is equivalent to `t.x = v`; the member belongs to the same underlying declaration.
-            LuaExpr::ParenExpr(paren) => self.resolve_member_owner(paren.get_expr()?, segments),
-            LuaExpr::IndexExpr(parent) => {
-                let segment = parent
-                    .get_index_key()
-                    .map(|k| k.get_path_part())
-                    .and_then(|p| (!p.is_empty()).then(|| SmolStr::new(p)))?;
-                let (owner, implicit_self) =
-                    self.resolve_member_owner(parent.get_prefix_expr()?, segments)?;
-                segments.push(segment);
-                Some((owner, implicit_self))
-            }
-            LuaExpr::NameExpr(name_expr) => {
-                let name = name_expr.get_name_text()?;
-                if name == "_ENV" || name == "_G" {
-                    return Some((SemanticId::name(SmolStr::new(&name)), None));
-                }
-                let offset = name_expr.get_position();
-                if let Some(decl) = self.find_visible_decl_before_offset(&name, offset)
-                    && !matches!(decl.kind, DeclKind::Global)
-                {
-                    if decl.is_implicit_self {
-                        let closure = decl.owner_syntax;
-                        let resolved = implicit_self_receiver_prefix(decl, &name_expr)
-                            .and_then(|receiver| self.resolve_member_owner(receiver, segments));
-                        return match resolved {
-                            Some((owner, _)) => Some((owner, closure)),
-                            None => Some((decl.id.clone(), closure)),
-                        };
-                    }
-                    return Some((decl.id.clone(), None));
-                }
-                Some((SemanticId::name(SmolStr::new(name)), None))
-            }
-            _ => None,
+    fn collect_member_use(&mut self, index: &LuaIndexExpr) -> usize {
+        let syntax = index.get_syntax_id();
+        if let Some(&index) = self.member_use_by_syntax.get(&syntax) {
+            return index;
         }
+        let index_key = index.get_index_key();
+        let key_expr = match &index_key {
+            Some(LuaIndexKey::Expr(expr)) => Some(expr.get_syntax_id()),
+            _ => None,
+        };
+        let key = index_key
+            .as_ref()
+            .and_then(member_key_from_index_key)
+            .unwrap_or(LuaMemberKey::None);
+        let raw = self.access_path(LuaExpr::IndexExpr(index.clone()), false);
+        let receiver = index
+            .get_prefix_expr()
+            .and_then(|expr| self.access_path(expr, true))
+            .map(|(path, _)| path);
+        let owner = receiver.as_ref().map(|receiver| {
+            let SemanticId::Name(root) = &receiver.root else {
+                return receiver.root.clone();
+            };
+            if receiver.keys.is_empty() {
+                return receiver.root.clone();
+            }
+            // 限定名称仅用于既有静态关联, 运行时索引始终保留各段语义键.
+            let mut name = root.as_str().to_owned();
+            for key in &receiver.keys {
+                name.push('.');
+                match key {
+                    LuaMemberKey::Name(part) => name.push_str(part),
+                    key => name.push_str(&key.to_path()),
+                }
+            }
+            SemanticId::name(SmolStr::new(name))
+        });
+        let use_index = self.member_uses.len();
+        self.member_uses.push(MemberUse {
+            syntax,
+            is_write: false,
+            key,
+            key_range: member_key_range(index),
+            key_expr,
+            root_syntax: raw.as_ref().map(|(_, syntax)| *syntax),
+            access_path: raw.map(|(path, _)| path),
+            receiver,
+            owner,
+        });
+        self.member_use_by_syntax.insert(syntax, use_index);
+        use_index
     }
 
-    ///  `M` + `["N", "O"]` → `Name("M.N.O")`
-    fn resolve_member_owner_id(
+    /// 将表达式解析为「根 + 成员键路径」; 根按词法可见声明确定, 不做类型推断或别名展开.
+    /// `resolve_self` 为 true 时, `self` 会解析为所在方法的隐含接收者.
+    fn access_path(
         &self,
-        expr: LuaExpr,
-        segments: &mut Vec<SmolStr>,
-    ) -> Option<(SemanticId, Option<LuaSyntaxId>)> {
-        let (owner, implicit_self) = self.resolve_member_owner(expr, segments)?;
-        let owner = match &owner {
-            SemanticId::Name(root) => {
-                let mut path = root.as_str().to_string();
-                for segment in segments.iter() {
-                    path.push('.');
-                    path.push_str(segment);
+        mut expr: LuaExpr,
+        resolve_self: bool,
+    ) -> Option<(AccessPath, LuaSyntaxId)> {
+        let mut keys = Vec::new();
+        loop {
+            match expr {
+                LuaExpr::ParenExpr(paren) => expr = paren.get_expr()?,
+                LuaExpr::IndexExpr(index) => {
+                    keys.push(
+                        index
+                            .get_index_key()
+                            .as_ref()
+                            .and_then(member_key_from_index_key)
+                            .unwrap_or(LuaMemberKey::None),
+                    );
+                    expr = index.get_prefix_expr()?;
                 }
-                SemanticId::name(SmolStr::new(path))
+                LuaExpr::NameExpr(name_expr) => {
+                    let name = name_expr.get_name_text()?;
+                    keys.reverse();
+                    let decl = self
+                        .find_visible_decl_before_offset(&name, name_expr.get_position())
+                        .filter(|decl| !matches!(decl.kind, DeclKind::Global));
+                    if resolve_self
+                        && let Some(decl) = decl.filter(|decl| decl.is_implicit_self)
+                        && let Some(receiver) = implicit_self_receiver_prefix(decl, &name_expr)
+                        && let Some((mut path, root_syntax)) = self.access_path(receiver, true)
+                    {
+                        path.keys.extend(keys);
+                        return Some((path, root_syntax));
+                    }
+                    // Dot-defined table functions often use `self` as the owning table
+                    // as well. They have no implicit `self` declaration, so resolve
+                    // `self` to the member owner that the VM already uses for them.
+                    if decl.is_none()
+                        && name == "self"
+                        && let Some(closure) = name_expr.ancestors::<LuaClosureExpr>().next()
+                        && let Some(member) = self
+                            .members
+                            .iter()
+                            .find(|member| member.value_syntax == Some(closure.get_syntax_id()))
+                    {
+                        return Some((
+                            AccessPath {
+                                root: member.owner.clone(),
+                                keys,
+                            },
+                            name_expr.get_syntax_id(),
+                        ));
+                    }
+                    let root = decl
+                        .map(|decl| decl.id.clone())
+                        .unwrap_or_else(|| SemanticId::name(SmolStr::new(name)));
+                    return Some((AccessPath { root, keys }, name_expr.get_syntax_id()));
+                }
+                _ => return None,
             }
-            _ => owner,
-        };
-        Some((owner, implicit_self))
+        }
     }
 
     /// Direct fields of `{ foo = 1, ... }` → owner = the local declaring the table (`Decl`).
     fn collect_table_fields(&mut self, table: &LuaTableExpr, owner: SemanticId) {
         for (field, key) in table.get_fields_with_keys() {
-            let path_part = SmolStr::new(key.get_path_part());
-            let member_key =
-                member_key_from_index_key(key).unwrap_or(LuaMemberKey::Name(path_part));
+            let key_expr = match &key {
+                LuaIndexKey::Expr(expr) => Some(expr.get_syntax_id()),
+                _ => None,
+            };
+            let member_key = member_key_from_index_key(&key)
+                .unwrap_or_else(|| LuaMemberKey::Name(SmolStr::new(key.get_path_part())));
             let mut member = Member::new(
                 self.file_id,
                 field_key_range(&field),
                 member_key,
                 owner.clone(),
+                MemberSource::TableField { key_expr },
             );
             member.value_syntax = field.get_value_expr().map(|expr| expr.get_syntax_id());
             self.mark_member(&mut member);
@@ -2126,6 +2611,15 @@ impl FactsBuilder {
         decl.scope_id = scope_id;
         decl.value_expr_syntax = value_expr_syntax;
         decl.owner_syntax = self.current_owner_syntax;
+        // `@version` docs are collected for every doc-comment owner (not only
+        // closures), so table globals such as `bit = {}` keep their version
+        // conditions too. Signature docs are consumed later for functions; copy
+        // the conditions now.
+        decl.version_conds = decl
+            .owner_syntax
+            .and_then(|owner| self.signature_doc_map.get(&owner))
+            .map(|docs| docs.versions.clone())
+            .unwrap_or_default();
         let decl_id = decl.id.clone();
         self.scopes[scope_id as usize]
             .children
@@ -2166,9 +2660,23 @@ impl FactsBuilder {
     }
 
     /// Inline `---@type` / `---@module` on table fields or member assignment
-    /// statements: attach to the LHS member(s) by key range.
+    /// statements, and `---@deprecated` on table fields: attach to the LHS
+    /// member(s) by key range.
+    ///
+    /// Table fields are collected before the comments inside the table are
+    /// visited during the tree walk, so their `---@deprecated` ownership is
+    /// resolved here, after the walk.
     fn assign_member_doc_types(&mut self, chunk: &LuaChunk) {
-        if self.doc_type_map.is_empty() && self.doc_module_map.is_empty() {
+        let has_table_field_deprecation = self.doc_deprecated_owners.iter().any(|owner| {
+            matches!(
+                owner.get_kind(),
+                LuaSyntaxKind::TableFieldAssign | LuaSyntaxKind::TableFieldValue
+            )
+        });
+        if self.doc_type_map.is_empty()
+            && self.doc_module_map.is_empty()
+            && !has_table_field_deprecation
+        {
             return;
         }
         let root = chunk.get_root();
@@ -2275,8 +2783,37 @@ impl FactsBuilder {
         for (index, type_syntax) in doc_type_assignments {
             self.members[index].doc_type_syntax = Some(type_syntax);
         }
+        let mut deprecated_assignments: Vec<(usize, Option<SmolStr>)> = Vec::new();
+        for owner in &self.doc_deprecated_owners {
+            if !matches!(
+                owner.get_kind(),
+                LuaSyntaxKind::TableFieldAssign | LuaSyntaxKind::TableFieldValue
+            ) {
+                continue;
+            }
+            let Some(node) = owner.to_node_from_root(&root) else {
+                continue;
+            };
+            let Some(field) = LuaTableField::cast(node) else {
+                continue;
+            };
+            let key_range = field_key_range(&field);
+            let Some(index) = self.members.iter().position(|member| {
+                matches!(member.source, MemberSource::TableField { .. })
+                    && member.id.member_key_range() == Some(key_range)
+            }) else {
+                continue;
+            };
+            deprecated_assignments.push((index, self.doc_deprecated_messages.get(owner).cloned()));
+        }
+
         for (index, module_path) in module_assignments {
             self.members[index].module_path = Some(module_path);
+        }
+        for (index, message) in deprecated_assignments {
+            let member = &mut self.members[index];
+            member.deprecated = true;
+            member.deprecated_message = message;
         }
     }
 
@@ -2292,6 +2829,7 @@ impl FactsBuilder {
                 }
                 decl.module_path = self.doc_module_map.get(&owner).cloned();
                 decl.deprecated = self.doc_deprecated_owners.contains(&owner);
+                decl.deprecated_message = self.doc_deprecated_messages.get(&owner).cloned();
                 decl.readonly = self.doc_readonly_owners.contains(&owner);
             }
         }
@@ -2299,32 +2837,19 @@ impl FactsBuilder {
         // assigning by member id's key_range here is not feasible, so it is set at the collection point).
     }
 
-    /// Top-level `return X` → module export target (the last top-level return wins).
-    /// Indexes `setmetatable(table, meta)` calls that initialize a declaration or member.
+    /// Indexes `setmetatable(table, meta)` calls, including arguments and returns.
     ///
     /// Table member lookup otherwise has to scan every declaration to find the
     /// matching `setmetatable` call for a table literal.
     fn collect_setmetatable_calls(&mut self, chunk: &LuaChunk) {
-        let root = chunk.get_root();
-        let values = self
-            .decls
-            .iter()
-            .filter_map(|decl| decl.value_expr_syntax)
-            .chain(self.members.iter().filter_map(|member| member.value_syntax));
-        for value_syntax in values {
-            let Some(node) = value_syntax.to_node_from_root(&root) else {
-                continue;
-            };
-            let Some(call) = LuaCallExpr::cast(node) else {
-                continue;
-            };
+        for call in chunk.descendants::<LuaCallExpr>() {
             let is_setmetatable = match call.get_prefix_expr() {
                 Some(LuaExpr::NameExpr(name_expr)) => {
                     name_expr.get_name_text().as_deref() == Some("setmetatable")
                 }
                 Some(LuaExpr::IndexExpr(index_expr)) => index_expr
                     .get_index_name_token()
-                    .is_some_and(|name| name.text() == "setmetatable"),
+                    .is_some_and(|name| name.get_name_text() == "setmetatable"),
                 _ => false,
             };
             if !is_setmetatable {
@@ -2362,7 +2887,7 @@ impl FactsBuilder {
         }
 
         // Module export takes the first "reachable" return expression (including truthy while/if control flow).
-        let flow = module_block_flow(block);
+        let flow = module_block_flow(block, &|_| false);
         let Some(expr) = flow.first_expr else {
             self.module_export = ModuleExport::None;
             return;
@@ -2453,16 +2978,18 @@ fn is_scope_owner(node: &LuaAst) -> bool {
 }
 
 /// `LuaIndexKey` → file-independent member key.
-fn member_key_from_index_key(key: LuaIndexKey) -> Option<LuaMemberKey> {
+fn member_key_from_index_key(key: &LuaIndexKey) -> Option<LuaMemberKey> {
     match key {
         LuaIndexKey::Name(_) | LuaIndexKey::String(_) => {
             Some(LuaMemberKey::Name(SmolStr::new(key.get_path_part())))
         }
         LuaIndexKey::Integer(num) => match num.get_number_value() {
             NumberResult::Int(i) => Some(LuaMemberKey::Integer(i)),
+            NumberResult::Uint(i) => Some(LuaMemberKey::Integer(i as i64)),
+            NumberResult::Float(value) => exact_integer(value).map(LuaMemberKey::Integer),
             _ => None,
         },
-        LuaIndexKey::Idx(idx) => Some(LuaMemberKey::Integer(idx as i64)),
+        LuaIndexKey::Idx(idx) => Some(LuaMemberKey::Integer(*idx as i64)),
         LuaIndexKey::Expr(_) => None,
     }
 }
@@ -2477,6 +3004,12 @@ fn member_key_range(index_expr: &LuaIndexExpr) -> TextRange {
 
 /// Table-field key token range, falling back to the whole field range.
 fn field_key_range(field: &LuaTableField) -> TextRange {
+    // Array-style value fields (`{ "a", value }`) have no source key token. Give
+    // them an empty identity at the value start instead of the whole field range,
+    // so tokens inside the value expression do not resolve as the field's key.
+    if field.is_value_field() {
+        return TextRange::empty(field.get_range().start());
+    }
     field
         .get_field_key()
         .and_then(|key| key.get_range())
@@ -2524,9 +3057,6 @@ fn doc_type_name(doc_type: &LuaDocType) -> Option<SmolStr> {
     }
 }
 
-/// `---@[constructor("init", "Base", false, "doc")]` → constructor attributes.
-/// Only the built-in `constructor` is recognized; positional args match std lib `Attribute.constructor`'s
-/// `---@operator call(name, root_class, strip_self, return_mode)`.
 /// Whether `---@[lsp_optimization("delayed_definition")]` is the delayed-definition attribute.
 fn is_lsp_delayed_definition(tag: &LuaDocTagAttributeUse) -> bool {
     for attribute_use in tag.get_attribute_uses() {
@@ -2553,6 +3083,69 @@ fn is_lsp_delayed_definition(tag: &LuaDocTagAttributeUse) -> bool {
     false
 }
 
+/// If the tag is `---@deprecated [message]` or `---@[deprecated("message")]`,
+/// returns `Some(message)` where `None` means deprecated without a message.
+fn deprecated_tag_message(tag: &LuaDocTag) -> Option<Option<SmolStr>> {
+    match tag {
+        LuaDocTag::Deprecated(deprecated) => {
+            Some(deprecated.get_description().and_then(|description| {
+                normalize_deprecation_message(&description.get_description_text())
+            }))
+        }
+        LuaDocTag::AttributeUse(attribute_use_tag) => {
+            for attribute_use in attribute_use_tag.get_attribute_uses() {
+                let is_deprecated = attribute_use
+                    .get_type()
+                    .and_then(|name_type| name_type.get_name_text())
+                    .is_some_and(|name| name == "deprecated");
+                if is_deprecated {
+                    let message = attribute_use
+                        .get_arg_list()
+                        .and_then(|list| list.get_args().next())
+                        .and_then(literal_string)
+                        .and_then(|message| normalize_deprecation_message(message.as_str()));
+                    return Some(message);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn normalize_deprecation_message(text: &str) -> Option<SmolStr> {
+    let description = text.trim_start_matches(['#', '@']);
+    let mut result = String::new();
+    let mut start_with_one_space = None;
+    for mut line in description.lines() {
+        let indent_count = line.chars().take_while(|c| c.is_whitespace()).count();
+        if indent_count == line.len() {
+            result.push('\n');
+            continue;
+        }
+        if start_with_one_space.is_none() {
+            start_with_one_space = Some(indent_count == 1);
+        }
+        if let Some(true) = start_with_one_space
+            && let Some(c) = line.chars().next()
+            && c.is_whitespace()
+        {
+            line = &line[c.len_utf8()..];
+        }
+        result.push_str(line);
+        result.push('\n');
+    }
+    let trimmed = result.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(SmolStr::new(trimmed))
+    }
+}
+
+/// `---@[constructor("init", "Base", false, "doc")]` → constructor attributes.
+/// Only the built-in `constructor` is recognized; positional args match std lib `Attribute.constructor`'s
+/// `---@operator call(name, root_class, strip_self, return_mode)`.
 fn collect_constructor_attribute(tag: &LuaDocTagAttributeUse) -> Option<ConstructorAttribute> {
     for attribute_use in tag.get_attribute_uses() {
         let name = attribute_use.get_type()?.get_name_text()?;
@@ -2610,7 +3203,7 @@ fn type_visibility(flag: Option<LuaDocTypeFlag>) -> TypeVisibility {
     visibility
 }
 
-/// Type definition flags (mirrors old `get_type_flag_value`: partial / constructor + file-level meta).
+/// Type definition flags
 fn type_def_flags(flag: Option<LuaDocTypeFlag>, is_meta: bool) -> TypeDefFlags {
     let mut flags = TypeDefFlags {
         meta: is_meta,
@@ -2623,6 +3216,8 @@ fn type_def_flags(flag: Option<LuaDocTypeFlag>, is_meta: bool) -> TypeDefFlags {
         match token.get_name_text() {
             "partial" => flags.partial = true,
             "constructor" => flags.constructor = true,
+            "key" => flags.enum_key = true,
+            "flags" => flags.enum_flags = true,
             _ => {}
         }
     }

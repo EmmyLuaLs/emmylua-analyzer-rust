@@ -7,12 +7,14 @@
 //! Values = `LuaType` + optional owner (for member lookup). Cross-file member/declaration
 //! resolution is delegated to semantic queries.
 
+use crate::semantic_db;
+use crate::semantic_model;
 use std::collections::HashSet;
 use std::rc::Rc;
 
 use emmylua_parser::{
-    BinaryOperator, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaDocType, LuaExpr, LuaIndexKey,
-    LuaReturnStat, LuaSyntaxId,
+    BinaryOperator, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaDocFuncType, LuaDocType, LuaExpr,
+    LuaIndexKey, LuaReturnStat, LuaSyntaxId,
 };
 
 use hashbrown::HashMap;
@@ -23,8 +25,11 @@ use crate::semantic_db::def::{
     SignatureDoc,
 };
 use crate::semantic_db::types::PrimitiveType;
+use crate::semantic_model::doc_types::DocTypeScope;
 use crate::semantic_model::flow::{ExprCastMode, type_of_expr_with_cast};
-use crate::semantic_model::member::{MemberInfo, table_const_class_type, table_metatable_type};
+use crate::semantic_model::member::{
+    MemberInfo, metatable_type, table_const_class_type, table_metatable_index_info,
+};
 use crate::semantic_model::type_eval::{
     class_generic_map, eval_conditionals, expand_alias_generic, expand_alias_head,
     sanitize_unresolved_generics, sanitize_unresolved_generics_with_model, substitute_named_refs,
@@ -32,8 +37,7 @@ use crate::semantic_model::type_eval::{
 use crate::{
     AsyncState, FileId, GenericTpl, GenericTplId, InFiled, LuaAliasCallKind, LuaArrayType,
     LuaFunctionType, LuaGenericType, LuaMemberKey, LuaObjectType, LuaTupleStatus, LuaTupleType,
-    LuaType, LuaTypeDeclId, LuaTypeNode, LuaUnionType, TypeDef, TypeDefKind, TypeScope,
-    VariadicType,
+    LuaType, LuaTypeDeclId, LuaTypeNode, TypeDef, TypeDefKind, TypeScope, VariadicType,
 };
 
 use super::callable::CallableCandidateSet;
@@ -80,7 +84,7 @@ pub enum Instr {
         offset: rowan::TextSize,
     },
     /// Pop owner (and dynamic key, if any), then push the member value.
-    IndexMember(IndexKey),
+    IndexMember(IndexKey, LuaSyntaxId),
     /// Pop callee + n args -> call inference (unify and substitute return).
     Call {
         arg_count: usize,
@@ -131,7 +135,7 @@ impl Value {
 enum CTask {
     Expr(LuaExpr),
     AdjustToOne,
-    Index(IndexKey),
+    Index(IndexKey, LuaSyntaxId),
     Call {
         arg_count: usize,
         colon_call: bool,
@@ -162,7 +166,7 @@ pub fn compile(expr: LuaExpr, file_id: FileId, out: &mut Vec<Instr>) {
         match task {
             CTask::Expr(expr) => compile_expr(&expr, file_id, out, &mut stack),
             CTask::AdjustToOne => out.push(Instr::AdjustToOne),
-            CTask::Index(key) => out.push(Instr::IndexMember(key)),
+            CTask::Index(key, site) => out.push(Instr::IndexMember(key, site)),
             CTask::Call {
                 arg_count,
                 colon_call,
@@ -281,13 +285,19 @@ fn compile_expr(expr: &LuaExpr, file_id: FileId, out: &mut Vec<Instr>, stack: &m
             if let Some(prefix) = index_expr.get_prefix_expr() {
                 if let Some(LuaIndexKey::Expr(key_expr)) = index_key {
                     // Dynamic key: prefix, key, IndexMember(dynamic).
-                    stack.push(CTask::Index(IndexKey::Dynamic(key_expr.get_syntax_id())));
+                    stack.push(CTask::Index(
+                        IndexKey::Dynamic(key_expr.get_syntax_id()),
+                        index_expr.get_syntax_id(),
+                    ));
                     stack.push(CTask::Expr(key_expr));
                     stack.push(CTask::Expr(prefix));
                 } else {
                     // Preserve the unknown-member fallback for incomplete Lua syntax.
                     let key = key.unwrap_or_else(|| LuaMemberKey::Name(SmolStr::new("")));
-                    stack.push(CTask::Index(IndexKey::Static(key)));
+                    stack.push(CTask::Index(
+                        IndexKey::Static(key),
+                        index_expr.get_syntax_id(),
+                    ));
                     stack.push(CTask::Expr(prefix));
                 }
             } else {
@@ -486,7 +496,7 @@ impl<'a> InferVm<'a> {
                 let value = self.load_name(&name, offset);
                 self.stack.push(value);
             }
-            Instr::IndexMember(IndexKey::Dynamic(syntax)) => {
+            Instr::IndexMember(IndexKey::Dynamic(syntax), site) => {
                 debug_assert!(
                     self.stack.len() >= 2,
                     "dynamic index needs an owner and key"
@@ -505,9 +515,9 @@ impl<'a> InferVm<'a> {
                 }
                 key_value.ty = key_value.ty.get_result_slot_type(0).unwrap_or(LuaType::Nil);
                 let value = self.index_member_dynamic(owner_value, key_value);
-                self.stack.push(value);
+                self.push_indexed_value(value, site);
             }
-            Instr::IndexMember(IndexKey::Static(key)) => {
+            Instr::IndexMember(IndexKey::Static(key), site) => {
                 debug_assert!(!self.stack.is_empty(), "static index needs an owner");
                 let owner_value = self.stack.pop().unwrap_or(Value::plain(LuaType::Unknown));
                 if let LuaMemberKey::Integer(_) = &key
@@ -522,7 +532,7 @@ impl<'a> InferVm<'a> {
                     self.stack.push(Value::plain(ty));
                 } else {
                     let value = self.index_member(owner_value, &key);
-                    self.stack.push(value);
+                    self.push_indexed_value(value, site);
                 }
             }
             Instr::Call {
@@ -589,7 +599,13 @@ impl<'a> InferVm<'a> {
                         }
                     }
                 }
-                let ty = binary_type(self.model, op, &left.ty, &right.ty);
+                let ty = binary_type(
+                    self.model,
+                    op,
+                    &left.ty,
+                    &right.ty,
+                    left_syntax.zip(right_syntax),
+                );
                 self.stack.push(Value::plain(ty));
             }
             Instr::Result => {}
@@ -812,7 +828,7 @@ impl<'a> InferVm<'a> {
             LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
                 self.index_member(owner, &LuaMemberKey::Name(SmolStr::new(s.as_str())))
             }
-            LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
+            LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) | LuaType::FlagConst(_, i) => {
                 if let LuaType::Array(array) = &owner.ty {
                     let base = array.get_base().clone();
                     return Value::plain(if self.model.strict_array_index() {
@@ -827,7 +843,7 @@ impl<'a> InferVm<'a> {
                 let mut types = Vec::new();
                 let mut any_string = false;
                 let mut any_numeric = false;
-                for component in union.into_vec() {
+                for component in union.iter() {
                     match component {
                         LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
                             any_string = true;
@@ -841,9 +857,12 @@ impl<'a> InferVm<'a> {
                                 }
                             }
                         }
-                        LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
+                        LuaType::IntegerConst(i)
+                        | LuaType::DocIntegerConst(i)
+                        | LuaType::FlagConst(_, i) => {
                             any_numeric = true;
-                            let value = self.index_member(owner.clone(), &LuaMemberKey::Integer(i));
+                            let value =
+                                self.index_member(owner.clone(), &LuaMemberKey::Integer(*i));
                             if !matches!(value.ty, LuaType::Unknown) && !types.contains(&value.ty) {
                                 types.push(value.ty);
                             }
@@ -876,6 +895,9 @@ impl<'a> InferVm<'a> {
                 Value::plain(LuaType::Unknown)
             }
             LuaType::Ref(_) | LuaType::Def(_) => {
+                if self.model.flag_enum(&key.ty).is_some() {
+                    return self.index_member_dynamic(owner, Value::plain(LuaType::Integer));
+                }
                 if is_enum_like_dynamic_key(self.model, &key.ty) {
                     // Enum member used as a key: resolve owner fields by each enum member name.
                     let Some(def) = self.model.type_def_of(match &key.ty {
@@ -884,7 +906,7 @@ impl<'a> InferVm<'a> {
                     }) else {
                         return Value::plain(LuaType::Unknown);
                     };
-                    let Some(enum_owner) = enum_runtime_owner(self.model, &def) else {
+                    let Some(enum_owner) = self.model.enum_table_owner(&def) else {
                         return Value::plain(LuaType::Unknown);
                     };
                     let mut types = Vec::new();
@@ -920,10 +942,8 @@ impl<'a> InferVm<'a> {
                         base
                     });
                 }
-                // Dynamic integer key on a table literal: return the union of all
-                // integer-keyed fields plus nil. This preserves exact shapes for runtime
-                // integer indexing like `Pos[cur]` or `points[index]`.
-                if let LuaType::TableConst(_) = &owner.ty {
+                // A missing stored key can be supplied by an __index function.
+                if let LuaType::TableConst(table) = &owner.ty {
                     let mut types = Vec::new();
                     for info in self.model.member_infos(&owner.ty) {
                         if matches!(info.key, LuaMemberKey::Integer(_))
@@ -932,16 +952,14 @@ impl<'a> InferVm<'a> {
                             types.push(info.typ.clone());
                         }
                     }
-                    if !types.contains(&LuaType::Nil) {
-                        types.push(LuaType::Nil);
-                    }
+                    types.push(self.table_missing_index_type(table));
                     return Value::plain(LuaType::from_vec(types));
                 }
                 if let LuaType::Union(union) = &owner.ty {
                     let mut types = Vec::new();
-                    for component in union.into_vec() {
+                    for component in union.iter() {
                         let component_owner = Value {
-                            ty: component,
+                            ty: component.clone(),
                             owner: owner.owner.clone(),
                             closure_syntax: None,
                             receiver: owner.receiver.clone(),
@@ -963,14 +981,53 @@ impl<'a> InferVm<'a> {
         }
     }
 
+    fn table_missing_index_type(&self, table: &InFiled<rowan::TextRange>) -> LuaType {
+        let Some(info) = table_metatable_index_info(self.model, table) else {
+            return LuaType::Nil;
+        };
+        let LuaType::DocFunction(fun) = &info.typ else {
+            return LuaType::Nil;
+        };
+        let ret = fun
+            .get_ret()
+            .get_result_slot_type(0)
+            .unwrap_or(LuaType::Nil);
+        let ret = expand_alias_head(self.model, &ret)
+            .unwrap_or_else(|| LuaType::from_vec(vec![LuaType::Unknown, LuaType::Nil]));
+        // A forwarded generic can remain an unresolved name here. It cannot
+        // prove that the missing key has a value.
+        let unresolved = |ty: &LuaType| {
+            matches!(ty, LuaType::Ref(id) | LuaType::Def(id)
+                if self.model.type_def_of(id).is_none())
+        };
+        let may_be_missing = match &ret {
+            LuaType::Union(union) => union.iter().any(unresolved),
+            _ => unresolved(&ret),
+        };
+        if may_be_missing {
+            LuaType::make_nullable(ret)
+        } else {
+            ret
+        }
+    }
+
     /// Dynamic string-key access on a table literal:
-    /// with named fields, return the union of those field types plus nil; when there are
+    /// with named fields, include the missing-key type; when there are
     /// only `[key]` computed keys (currently recorded as `Name("")`), return the index
     /// signature's value type without adding nil.
     fn index_member_dynamic_string(&mut self, owner: Value) -> Value {
-        if !matches!(&owner.ty, LuaType::TableConst(_)) {
-            return Value::plain(LuaType::Unknown);
-        }
+        let LuaType::TableConst(table) = &owner.ty else {
+            let ty = self
+                .model
+                .applicable_index_infos(&owner.ty, &LuaType::String)
+                .ok()
+                .filter(|infos| !infos.is_empty())
+                .map(|infos| {
+                    LuaType::from_vec(infos.into_iter().map(|info| info.value_type).collect())
+                })
+                .unwrap_or(LuaType::Unknown);
+            return Value::plain(ty);
+        };
         let infos = self.model.member_infos(&owner.ty);
         let mut named_types = Vec::new();
         let mut empty_key_types = Vec::new();
@@ -987,37 +1044,13 @@ impl<'a> InferVm<'a> {
             }
         }
         if !named_types.is_empty() {
-            if !named_types.contains(&LuaType::Nil) {
-                named_types.push(LuaType::Nil);
-            }
+            named_types.push(self.table_missing_index_type(table));
             return Value::plain(LuaType::from_vec(named_types));
         }
         if !empty_key_types.is_empty() {
             return Value::plain(LuaType::from_vec(empty_key_types));
         }
-        Value::plain(LuaType::Nil)
-    }
-
-    /// Whether an anonymous table literal already has a known member shape.
-    /// An empty `{}` with no fields/runtime members is treated as "unknown shape"; missing
-    /// keys return Unknown instead of a definite Nil so not-yet-initialized members are not
-    /// treated as missing (issue 600).
-    fn table_literal_has_members(model: &SemanticModel<'_>, ty: &LuaType) -> bool {
-        let LuaType::TableConst(table) = ty else {
-            return true;
-        };
-        let table_owner = SemanticId::member(table.file_id, table.value);
-        if !model.members_of_owner(&table_owner).is_empty() {
-            return true;
-        }
-        if let Some(decl) = model
-            .file_facts_of(table.file_id)
-            .and_then(|facts| facts.decl_by_value_range(table.value))
-            && !model.members_of_owner(&decl.id).is_empty()
-        {
-            return true;
-        }
-        false
+        Value::plain(self.table_missing_index_type(table))
     }
 
     /// Find a generic param's constraint type by name in the current file's signatures
@@ -1030,10 +1063,18 @@ impl<'a> InferVm<'a> {
             };
             return Some(
                 self.model
-                    .doc_type_lua_rich_in(self.model.file_id(), constraint),
+                    .project_doc_type(self.model.file_id(), constraint, &[]),
             );
         }
         None
+    }
+
+    fn push_indexed_value(&mut self, mut value: Value, site: LuaSyntaxId) {
+        // A folded mask must use the value at the read, not the definition.
+        if matches!(value.ty, LuaType::FlagConst(..)) {
+            value.ty = self.model.type_of_expr_at(site, site.get_range().start());
+        }
+        self.stack.push(value);
     }
 
     fn index_member(&mut self, owner: Value, key: &LuaMemberKey) -> Value {
@@ -1082,7 +1123,7 @@ impl<'a> InferVm<'a> {
             && let Some(decl) = facts.decl_by_id(&SemanticId::Decl(decl_key.clone()))
             && matches!(decl.kind, DeclKind::Global)
         {
-            let name_owner = SemanticId::Name(decl.name.clone().into());
+            let name_owner = SemanticId::Name(decl.name.clone());
             if !owners.contains(&name_owner) {
                 owners.push(name_owner);
             }
@@ -1130,17 +1171,34 @@ impl<'a> InferVm<'a> {
             if type_has_member {
                 continue;
             }
-            // Cross-file member association.
+            // Cross-file member association. Several declarations may share one key
+            // (version-gated stdlib overloads); prefer the declaration visible in the
+            // configured runtime version.
+            //
+            // An unversioned declaration is always visible, so it never reaches the
+            // fallback. The fallback only runs when every candidate is version-gated
+            // and hidden in this runtime; then the choice follows member-index order
+            // (workspace/discovery order) and keeps a type so the call still reports
+            // Unknown instead of dropping the member entirely.
             let members = self.model.members_of_owner(&owner_id);
-            if let Some(member) = members.into_iter().find(|m| match key {
-                LuaMemberKey::Name(name) => &m.name == name,
-                LuaMemberKey::Integer(_) => self
-                    .model
-                    .file_facts_of(m.file_id)
-                    .and_then(|facts| facts.member_by_id(&m.id))
-                    .is_some_and(|member| &member.key == key),
-                _ => false,
-            }) {
+            let matching: Vec<_> = members
+                .into_iter()
+                .filter(|m| match key {
+                    LuaMemberKey::Name(name) => &m.name == name,
+                    LuaMemberKey::Integer(_) => self
+                        .model
+                        .file_facts_of(m.file_id)
+                        .and_then(|facts| facts.member_by_id(&m.id))
+                        .is_some_and(|member| &member.key == key),
+                    _ => false,
+                })
+                .collect();
+            let member = matching
+                .iter()
+                .find(|m| self.model.member_ref_versions_visible(m))
+                .cloned()
+                .or_else(|| matching.into_iter().next());
+            if let Some(member) = member {
                 if self.computing.contains(&member.id) {
                     return Value::plain(LuaType::Unknown);
                 }
@@ -1297,7 +1355,7 @@ impl<'a> InferVm<'a> {
             && let Some(facts) = self.model.file_facts_of(decl_key.file_id)
             && let Some(decl) = facts.decl_by_id(&SemanticId::Decl(decl_key.clone()))
         {
-            let name_owner = SemanticId::Name(decl.name.clone().into());
+            let name_owner = SemanticId::Name(decl.name.clone());
             let members = self.model.members_of_owner(&name_owner);
             let member = match key {
                 LuaMemberKey::Name(name) => members.into_iter().find(|m| &m.name == name),
@@ -1337,18 +1395,11 @@ impl<'a> InferVm<'a> {
                 receiver: receiver_ty,
             };
         }
-        // Named table literals / declared class instances return nil for missing keys (Lua
-        // member-index semantics), not Unknown; `t.missing` / `other.extra` should not
-        // degrade to "cannot infer". For empty table literals with no known member shape,
-        // still return Unknown because whether such fields are missing cannot be decided
-        // from the type side, and nil would treat not-yet-initialized members as definitely
-        // missing (issue 600).
-        let missing_is_known = match &owner.ty {
-            LuaType::TableConst(_) => Self::table_literal_has_members(self.model, &owner.ty),
-            LuaType::Ref(_) | LuaType::Def(_) | LuaType::Object(_) => true,
-            _ => false,
-        };
-        if missing_is_known {
+        // Only named types have a closed member surface where a missing key is
+        // definitely `nil`. Table literals and structural table types are open:
+        // their fields may be added later or the inferred shape may be incomplete,
+        // so a missing key is `Unknown`, not the worst-case `nil`.
+        if self.model.has_closed_member_surface(&owner.ty) {
             return Value::plain(LuaType::Nil);
         }
         Value::plain(LuaType::Unknown)
@@ -1491,11 +1542,12 @@ impl<'a> InferVm<'a> {
                         return Value::plain(self.model.require_module_type(&module_name));
                     }
                 }
-                // assert(x, ...): returns x when truthy (removing nil) and passes through
+                // assert(x, ...): returns x when truthy (removing nil and false) and passes through
                 // any following multi-returns.
                 "assert" => {
                     if let Some(arg) = args.first() {
                         let ty = remove_nil_from_type(arg.ty.clone());
+                        let ty = remove_false_from_type(ty);
                         return Value::plain(ty);
                     }
                     return Value::plain(LuaType::Unknown);
@@ -1593,9 +1645,9 @@ impl<'a> InferVm<'a> {
                     let n = args
                         .first()
                         .and_then(|arg| match arg.ty {
-                            LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
-                                Some(i as usize)
-                            }
+                            LuaType::IntegerConst(i)
+                            | LuaType::DocIntegerConst(i)
+                            | LuaType::FlagConst(_, i) => Some(i as usize),
                             _ => None,
                         })
                         .unwrap_or(1)
@@ -2135,12 +2187,21 @@ impl<'a> InferVm<'a> {
                 types.push(ty);
             }
         }
+        if self.model.file_facts().is_some_and(|facts| !facts.is_meta)
+            && semantic_db::query::closure_can_fall_through(
+                self.model.db(),
+                self.model.file_id(),
+                &closure,
+            )
+        {
+            types.push(LuaType::Variadic(Rc::new(VariadicType::Multi(Vec::new()))));
+        }
         if types.is_empty() {
             LuaType::Unknown
         } else if types.len() == 1 {
-            types.pop().expect("len checked")
+            super::return_value_type(types.pop().expect("len checked"))
         } else {
-            LuaType::from_vec(types)
+            super::return_value_type(LuaType::from_vec(types))
         }
     }
 
@@ -2382,13 +2443,8 @@ impl<'a> InferVm<'a> {
                 && let Some(docs) = signature.docs.as_ref()
                 && !docs.return_overload_rows.is_empty()
             {
-                let generic_params = docs.generic_params.clone();
-                return self.return_overload_types_lua(
-                    file_id,
-                    docs,
-                    &generic_params,
-                    Some(bindings),
-                );
+                let scope = self.model.doc_type_scope(file_id, &docs.generic_params);
+                return self.return_overload_types_lua(docs, &scope, Some(bindings));
             }
         }
         let ret = bind_signature_generics(callee_fun.get_ret(), callee_fun.get_generic_params());
@@ -2472,7 +2528,7 @@ impl<'a> InferVm<'a> {
         model: &SemanticModel,
         table: &InFiled<rowan::TextRange>,
     ) -> Option<LuaFunctionType> {
-        let metatable_ty = table_metatable_type(model, table)?;
+        let metatable_ty = metatable_type(model, None, Some(table))?;
         let call_info =
             model.member_info(&metatable_ty, &LuaMemberKey::Name(SmolStr::new("__call")))?;
         let call_file = call_info.file_id?;
@@ -2589,6 +2645,14 @@ impl<'a> InferVm<'a> {
         };
         let facts = self.model.file_facts_of(file_id)?;
         let signature = facts.signature_by_closure(value_syntax)?;
+        // `---@version`-hidden declarations must not contribute call candidates.
+        if signature
+            .docs
+            .as_ref()
+            .is_some_and(|docs| !self.model.versions_visible(&docs.versions))
+        {
+            return None;
+        }
         // Runtime member methods without doc annotations: use signature projection (param
         // names + inferred return + is_colon_define). Decls (plain functions) still prefer
         // the existing `callee.ty` DocFunction (generic docs etc.) to avoid a no-doc body
@@ -2615,38 +2679,24 @@ impl<'a> InferVm<'a> {
         signature: &Signature,
     ) -> Option<SignatureProjection> {
         let docs = signature.docs.as_ref()?;
-        let generic_params = &docs.generic_params;
+        let scope = self.model.doc_type_scope(file_id, &docs.generic_params);
         let mut overloads = Vec::new();
         for overload_syntax in &docs.overloads {
-            if let Some(fun) =
-                self.doc_func_from_syntax(file_id, *overload_syntax, generic_params, false)
-            {
+            if let Some(fun) = self.doc_func_from_syntax(*overload_syntax, &scope, false) {
                 overloads.push(fun);
             }
         }
         Some(SignatureProjection {
-            main: self.main_signature_function(file_id, signature, generic_params),
+            main: self.main_signature_function(signature, &scope),
             overloads,
         })
-    }
-
-    /// Build `GenericTpl`s with default/constraint metadata from `DocGenericParam`.
-    /// Delegates uniformly to `SemanticModel`, sharing the same implementation as other
-    /// signature-projection paths.
-    fn generic_tpls_with_metadata(
-        &self,
-        file_id: FileId,
-        params: &[DocGenericParam],
-    ) -> Vec<GenericTpl> {
-        self.model.generic_tpls_with_metadata(file_id, params)
     }
 
     /// Main signature (`---@param` + `---@return`), preserving variadic params and multi-returns.
     fn main_signature_function(
         &self,
-        file_id: FileId,
         signature: &Signature,
-        generic_params: &[DocGenericParam],
+        scope: &DocTypeScope,
     ) -> Option<LuaFunctionType> {
         let docs = signature.docs.as_ref()?;
         let is_variadic = signature.is_variadic;
@@ -2656,40 +2706,33 @@ impl<'a> InferVm<'a> {
                 .param_types
                 .iter()
                 .find(|(param_name, _)| param_name == name)
-                .map(|(_, syntax)| {
-                    self.doc_type_lua_with_generics(file_id, *syntax, generic_params)
-                })
+                .map(|(_, syntax)| self.model.project_doc_type_in_scope(*syntax, scope))
                 .unwrap_or(LuaType::Any);
-            if docs.nullable_params.iter().any(|n| n == name) && !ty.is_nullable() {
-                ty = LuaType::Union(Rc::new(LuaUnionType::from_vec(vec![ty, LuaType::Nil])));
+            if docs.nullable_params.iter().any(|n| n == name) {
+                ty = LuaType::make_nullable(ty);
             }
             params.push((name.to_string(), Some(ty)));
         }
 
-        let mut ret = self.return_overload_types_lua(file_id, docs, generic_params, None);
+        let mut ret = self.return_overload_types_lua(docs, scope, None);
         // Parameter docs must not hide inferred return slots.
         if matches!(ret, LuaType::Unknown)
             && docs.returns.is_empty()
             && docs.return_overloads.is_empty()
         {
-            let generic_names: Vec<_> = generic_params
+            let generic_names: Vec<_> = scope
+                .params
                 .iter()
                 .map(|param| param.name.clone())
                 .collect();
             ret = self.model.signature_return_type(
-                file_id,
+                scope.file_id,
                 signature.closure_syntax,
                 signature,
                 &generic_names,
             );
+            ret = bind_signature_generics(&ret, &scope.templates);
         }
-        let generic_tpls = self.generic_tpls_with_metadata(file_id, generic_params);
-        for (_, ty) in &mut params {
-            if let Some(ty) = ty {
-                *ty = bind_signature_generics(ty, &generic_tpls);
-            }
-        }
-        ret = bind_signature_generics(&ret, &generic_tpls);
         let async_state = if docs.is_async {
             AsyncState::Async
         } else {
@@ -2701,45 +2744,23 @@ impl<'a> InferVm<'a> {
             is_variadic,
             params,
             ret,
-            Some(generic_tpls),
+            Some(scope.templates.clone()),
         ))
-    }
-
-    /// Multi-return projection: a single return keeps its type; multiple / variadic returns
-    /// are packed as `Variadic::Multi`.
-    fn return_types_lua(
-        &self,
-        file_id: FileId,
-        returns: &[LuaSyntaxId],
-        generic_params: &[DocGenericParam],
-    ) -> LuaType {
-        if returns.is_empty() {
-            return LuaType::Unknown;
-        }
-        let mut types = returns
-            .iter()
-            .map(|syntax| self.doc_type_lua_with_generics(file_id, *syntax, generic_params))
-            .collect::<Vec<_>>();
-        if types.len() == 1 {
-            return types.pop().unwrap_or(LuaType::Unknown);
-        }
-        LuaType::Variadic(Rc::new(VariadicType::Multi(types)))
     }
 
     /// `---@return_overload` multi-return slot merge (union across rows, missing slots
     /// filled with nil).
     fn return_overload_types_lua(
         &self,
-        file_id: FileId,
         docs: &SignatureDoc,
-        generic_params: &[DocGenericParam],
+        scope: &DocTypeScope,
         bindings: Option<&unify::TplBindings>,
     ) -> LuaType {
         if docs.return_overload_rows.is_empty() {
-            return self.return_types_lua(file_id, &docs.returns, generic_params);
+            return self
+                .model
+                .project_return_types_in_scope(&docs.returns, scope);
         }
-
-        let generic_tpls = self.generic_tpls_with_metadata(file_id, generic_params);
 
         fn flatten_row_types(
             types: &[LuaType],
@@ -2771,8 +2792,7 @@ impl<'a> InferVm<'a> {
             let raw_row: Vec<LuaType> = docs.return_overloads[index..end]
                 .iter()
                 .map(|(_, syntax)| {
-                    let ty = self.doc_type_lua_with_generics(file_id, *syntax, generic_params);
-                    let ty = bind_signature_generics(&ty, &generic_tpls);
+                    let ty = self.model.project_doc_type_in_scope(*syntax, scope);
                     if let Some(bindings) = bindings {
                         unify::substitute(&ty, bindings)
                     } else {
@@ -2792,8 +2812,7 @@ impl<'a> InferVm<'a> {
             .returns
             .iter()
             .map(|syntax| {
-                let ty = self.doc_type_lua_with_generics(file_id, *syntax, generic_params);
-                let ty = bind_signature_generics(&ty, &generic_tpls);
+                let ty = self.model.project_doc_type_in_scope(*syntax, scope);
                 if let Some(bindings) = bindings {
                     unify::substitute(&ty, bindings)
                 } else {
@@ -2839,9 +2858,9 @@ impl<'a> InferVm<'a> {
                 };
                 match ty {
                     LuaType::Union(union) => {
-                        for member in union.into_vec() {
-                            if !components.contains(&member) {
-                                components.push(member);
+                        for member in union.iter() {
+                            if !components.contains(member) {
+                                components.push(member.clone());
                             }
                         }
                     }
@@ -2852,11 +2871,7 @@ impl<'a> InferVm<'a> {
                     }
                 }
             }
-            if components.len() == 1 {
-                slots.push(components.pop().expect("len checked"));
-            } else {
-                slots.push(LuaType::Union(Rc::new(LuaUnionType::from_vec(components))));
-            }
+            slots.push(LuaType::union(components));
         }
 
         if has_variadic {
@@ -2874,9 +2889,9 @@ impl<'a> InferVm<'a> {
                 if let Some(base) = tail {
                     match base {
                         LuaType::Union(union) => {
-                            for member in union.into_vec() {
-                                if !tail_components.contains(&member) {
-                                    tail_components.push(member);
+                            for member in union.iter() {
+                                if !tail_components.contains(member) {
+                                    tail_components.push(member.clone());
                                 }
                             }
                         }
@@ -2890,11 +2905,7 @@ impl<'a> InferVm<'a> {
                     tail_components.push(LuaType::Nil);
                 }
             }
-            let tail_ty = if tail_components.len() == 1 {
-                tail_components.pop().expect("len checked")
-            } else {
-                LuaType::Union(Rc::new(LuaUnionType::from_vec(tail_components)))
-            };
+            let tail_ty = LuaType::union(tail_components);
             slots.push(LuaType::Variadic(Rc::new(VariadicType::Base(tail_ty))));
         }
 
@@ -2908,31 +2919,27 @@ impl<'a> InferVm<'a> {
     /// `---@overload fun(...)` / `fun(...)` doc node -> function type.
     fn doc_func_from_syntax(
         &self,
-        file_id: FileId,
         syntax: LuaSyntaxId,
-        generic_params: &[DocGenericParam],
+        scope: &DocTypeScope,
         is_method: bool,
     ) -> Option<LuaFunctionType> {
-        let tree = self.model.syntax_tree_of(file_id)?;
+        let tree = self.model.syntax_tree_of(scope.file_id)?;
         let root = tree.get_red_root();
         let node = syntax.to_node_from_root(&root)?;
         let doc_ty = LuaDocType::cast(node)?;
         match doc_ty {
-            LuaDocType::Func(func) => {
-                self.doc_func_from_ast(file_id, &func, generic_params, is_method)
-            }
+            LuaDocType::Func(func) => Some(self.doc_func_from_ast(&func, scope, is_method)),
             _ => None,
         }
     }
 
     /// Build a function type from the `LuaDocType::Func` AST.
-    fn doc_func_from_ast(
+    pub(crate) fn doc_func_from_ast(
         &self,
-        file_id: FileId,
-        func: &emmylua_parser::LuaDocFuncType,
-        outer_generics: &[DocGenericParam],
+        func: &LuaDocFuncType,
+        outer_scope: &DocTypeScope,
         is_method: bool,
-    ) -> Option<LuaFunctionType> {
+    ) -> LuaFunctionType {
         // A function type's own generic declarations shadow same-named outer generics (when
         // `fun<T>(value: T): T` is returned inside an outer `---@generic T`, T is the returned
         // function's generic, not the outer T).
@@ -2951,11 +2958,11 @@ impl<'a> InferVm<'a> {
             }
         }
         let has_own_generics = !own_generics.is_empty();
-        let generic_params = if has_own_generics {
-            own_generics
-        } else {
-            outer_generics.to_vec()
-        };
+        let own_scope = has_own_generics.then(|| {
+            self.model
+                .doc_type_scope(outer_scope.file_id, &own_generics)
+        });
+        let scope = own_scope.as_ref().unwrap_or(outer_scope);
 
         let mut params = Vec::new();
         let mut is_variadic = false;
@@ -2973,14 +2980,13 @@ impl<'a> InferVm<'a> {
                         String::new()
                     }
                 });
-            let ty = match param.get_type() {
-                Some(doc_ty) => self.doc_type_lua_with_generics(
-                    file_id,
-                    doc_ty.get_syntax_id(),
-                    &generic_params,
-                ),
+            let mut ty = match param.get_type() {
+                Some(doc_ty) => self.model.project_doc_type_node(&doc_ty, scope),
                 None => LuaType::Unknown,
             };
+            if param.is_nullable() && !ty.is_nullable() {
+                ty = LuaType::from_vec(vec![ty, LuaType::Nil]);
+            }
             params.push((name, Some(ty)));
         }
 
@@ -2989,11 +2995,7 @@ impl<'a> InferVm<'a> {
                 let mut types = Vec::new();
                 for ret in list.get_return_type_list() {
                     if let (_, Some(ret_type)) = ret.get_name_and_type() {
-                        types.push(self.doc_type_lua_with_generics(
-                            file_id,
-                            ret_type.get_syntax_id(),
-                            &generic_params,
-                        ));
+                        types.push(self.model.project_doc_type_node(&ret_type, scope));
                     }
                 }
                 if types.is_empty() {
@@ -3007,9 +3009,12 @@ impl<'a> InferVm<'a> {
             None => LuaType::Unknown,
         };
 
+        // Overloads need the same nested generic bindings as the main signature.
         let mut fun = LuaFunctionType::new(
             if func.is_async() {
                 AsyncState::Async
+            } else if func.is_sync() {
+                AsyncState::Sync
             } else {
                 AsyncState::None
             },
@@ -3017,72 +3022,12 @@ impl<'a> InferVm<'a> {
             is_variadic,
             params,
             ret,
-            Some(self.generic_tpls_with_metadata(file_id, &generic_params)),
+            Some(scope.templates.clone()),
         );
         if has_own_generics {
             fun = reassign_function_generics_to_func_ids(fun);
         }
-        Some(fun)
-    }
-
-    /// Doc type projection: `T...` / `fun(...)` go through AST, everything else uses semantic
-    /// projection.
-    fn doc_type_lua_with_generics(
-        &self,
-        file_id: FileId,
-        type_syntax: LuaSyntaxId,
-        generic_params: &[DocGenericParam],
-    ) -> LuaType {
-        let Some(tree) = self.model.syntax_tree_of(file_id) else {
-            return self
-                .model
-                .analysis()
-                .doc_type_lua(file_id, type_syntax, generic_params);
-        };
-        let root = tree.get_red_root();
-        let Some(node) = type_syntax.to_node_from_root(&root) else {
-            return self
-                .model
-                .analysis()
-                .doc_type_lua(file_id, type_syntax, generic_params);
-        };
-        let Some(doc_ty) = LuaDocType::cast(node) else {
-            return self
-                .model
-                .analysis()
-                .doc_type_lua(file_id, type_syntax, generic_params);
-        };
-
-        match doc_ty {
-            LuaDocType::Variadic(variadic) => {
-                let inner = match variadic.get_type() {
-                    Some(inner) => self.doc_type_lua_with_generics(
-                        file_id,
-                        inner.get_syntax_id(),
-                        generic_params,
-                    ),
-                    None => LuaType::Unknown,
-                };
-                LuaType::Variadic(Rc::new(VariadicType::Base(inner)))
-            }
-            LuaDocType::Func(func) => {
-                match self.doc_func_from_ast(file_id, &func, generic_params, false) {
-                    Some(fun) => LuaType::DocFunction(Rc::new(fun)),
-                    None => LuaType::Unknown,
-                }
-            }
-            LuaDocType::Literal(_)
-            | LuaDocType::Object(_)
-            | LuaDocType::Binary(_)
-            | LuaDocType::IndexAccess(_)
-            | LuaDocType::Mapped(_)
-            | LuaDocType::Unary(_)
-            | LuaDocType::Conditional(_) => self.model.doc_type_lua_rich_in(file_id, type_syntax),
-            _ => self
-                .model
-                .analysis()
-                .doc_type_lua(file_id, type_syntax, generic_params),
-        }
+        fun
     }
 
     /// Expand function candidates in named aliases / unions / intersections /
@@ -3119,14 +3064,12 @@ impl<'a> InferVm<'a> {
                 if out.is_empty()
                     && let Some(def) = self.model.type_def_of(id)
                 {
-                    for syntax in &def.call_overloads {
-                        if let Some(fun) = self.doc_func_from_syntax(
-                            def.file_id,
-                            *syntax,
-                            &def.generic_params,
-                            false,
-                        ) {
-                            out.push(fun);
+                    if !def.call_overloads.is_empty() {
+                        let scope = self.model.doc_type_scope(def.file_id, &def.generic_params);
+                        for syntax in &def.call_overloads {
+                            if let Some(fun) = self.doc_func_from_syntax(*syntax, &scope, false) {
+                                out.push(fun);
+                            }
                         }
                     }
                     if let Some(facts) = self.model.file_facts_of(def.file_id)
@@ -3154,14 +3097,12 @@ impl<'a> InferVm<'a> {
                 if out.is_empty()
                     && let Some(def) = self.model.type_def_of(&base_id)
                 {
-                    for syntax in &def.call_overloads {
-                        if let Some(fun) = self.doc_func_from_syntax(
-                            def.file_id,
-                            *syntax,
-                            &def.generic_params,
-                            false,
-                        ) {
-                            out.push(fun);
+                    if !def.call_overloads.is_empty() {
+                        let scope = self.model.doc_type_scope(def.file_id, &def.generic_params);
+                        for syntax in &def.call_overloads {
+                            if let Some(fun) = self.doc_func_from_syntax(*syntax, &scope, false) {
+                                out.push(fun);
+                            }
                         }
                     }
                     if let Some(facts) = self.model.file_facts_of(def.file_id)
@@ -3278,22 +3219,43 @@ fn constructor_candidate(
     let member = facts.member_by_id(&member_id)?;
     let value_syntax = member.value_syntax?;
     let method_fun = model.type_of_signature_in_file(member_file, value_syntax)?;
+    // `member.value_syntax` is the closure-syntax key used by `signature_by_closure`.
+    // `return_mode = "default"` prefers the constructor's documented return type and
+    // falls back to the class instance when the method has no explicit `@return`.
+    let has_documented_return = facts
+        .signature_by_closure(value_syntax)
+        .and_then(|signature| signature.docs.as_ref())
+        .is_some_and(|docs| !docs.returns.is_empty());
 
     let class_generics = model.generic_tpls_with_metadata(def.file_id, &def.generic_params);
 
     let mut params = Vec::new();
+    let mut has_self_param = false;
     for (name, ty) in method_fun.get_params() {
-        if name == "self" || matches!(&ty, Some(LuaType::SelfInfer)) {
+        let is_self = name == "self" || matches!(&ty, Some(LuaType::SelfInfer));
+        has_self_param |= is_self;
+        if attribute.strip_self && is_self {
             continue;
         }
         let ty = ty
             .as_ref()
-            .map(|ty| bind_signature_generics(ty, &class_generics));
+            .map(|ty| bind_signature_generics(ty, &class_generics))
+            // An implicit `self` parameter often has no declared type; give the
+            // retained receiver an explicit `self` type so arity/type checks see it.
+            .or_else(|| is_self.then_some(LuaType::SelfInfer));
         params.push((name.clone(), ty));
+    }
+    // Colon-defined methods (`function Class:init(...)`) do not list the implicit
+    // receiver in their signature; add it back when `self` is not stripped.
+    if !attribute.strip_self && member_info.is_method && !has_self_param {
+        params.insert(0, ("self".to_string(), Some(LuaType::SelfInfer)));
     }
 
     let ret = match attribute.return_mode {
         ConstructorReturnMode::Doc => {
+            bind_signature_generics(method_fun.get_ret(), &class_generics)
+        }
+        ConstructorReturnMode::Default if has_documented_return => {
             bind_signature_generics(method_fun.get_ret(), &class_generics)
         }
         ConstructorReturnMode::SelfType | ConstructorReturnMode::Default => {
@@ -3309,6 +3271,20 @@ fn constructor_candidate(
         ret,
         Some(class_generics),
     ))
+}
+
+/// Constructor call candidate for a class-table callee, using the `---@[constructor("name")]`
+/// attribute attached to the `meta`-style factory that created the class.
+pub(crate) fn constructor_call_candidate(
+    model: &SemanticModel<'_>,
+    class_ty: &LuaType,
+) -> Option<LuaFunctionType> {
+    let def = match class_ty {
+        LuaType::Ref(id) | LuaType::Def(id) => model.type_def_of(id)?,
+        _ => return None,
+    };
+    let attribute = model.constructor_attribute_of_type(&def.id)?;
+    constructor_candidate(model, class_ty, &attribute)
 }
 
 fn constructor_return_instance(class_ty: &LuaType, generics: &[GenericTpl]) -> LuaType {
@@ -3328,6 +3304,7 @@ fn constructor_return_instance(class_ty: &LuaType, generics: &[GenericTpl]) -> L
 pub(crate) fn widen_const(ty: &LuaType) -> LuaType {
     match ty {
         LuaType::StringConst(_) | LuaType::DocStringConst(_) => LuaType::String,
+        LuaType::FlagConst(id, _) => LuaType::Ref(id.clone()),
         LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_) => LuaType::Integer,
         _ => ty.clone(),
     }
@@ -3507,13 +3484,7 @@ pub(crate) fn replace_self_type(ty: &LuaType, self_ty: &LuaType) -> LuaType {
                 })
                 .collect(),
         ))),
-        Union(union) => Union(Rc::new(LuaUnionType::from_vec(
-            union
-                .into_vec()
-                .iter()
-                .map(|t| replace_self_type(t, self_ty))
-                .collect(),
-        ))),
+        Union(union) => LuaType::union(union.iter().map(|t| replace_self_type(t, self_ty))),
         Intersection(intersection) => Intersection(Rc::new(LuaIntersectionType::new(
             intersection
                 .get_types()
@@ -3597,13 +3568,9 @@ fn resolve_function_ret_defaults(ty: &LuaType, fun: &LuaFunctionType) -> LuaType
             }
             ty.clone()
         }
-        LuaType::Union(union) => LuaType::Union(Rc::new(LuaUnionType::from_vec(
-            union
-                .into_vec()
-                .iter()
-                .map(|t| resolve_function_ret_defaults(t, fun))
-                .collect(),
-        ))),
+        LuaType::Union(union) => {
+            LuaType::union(union.iter().map(|t| resolve_function_ret_defaults(t, fun)))
+        }
         LuaType::Variadic(variadic) => {
             let resolved = match variadic.as_ref() {
                 VariadicType::Base(base) => {
@@ -3640,7 +3607,7 @@ fn primitive_accepts_const(param: &LuaType, arg: &LuaType) -> bool {
         ) | (
             LuaType::Boolean,
             LuaType::BooleanConst(_) | LuaType::DocBooleanConst(_)
-        )
+        ) | (LuaType::Integer | LuaType::Number, LuaType::FlagConst(..))
     )
 }
 
@@ -3701,6 +3668,37 @@ pub(crate) fn unify_call_bindings(
     bindings: &mut unify::TplBindings,
 ) -> bool {
     use LuaType::*;
+    if let Some(value) = arg.as_integer_const() {
+        if let Some(expected) = param.as_integer_const()
+            && (matches!(arg, FlagConst(..)) || matches!(param, FlagConst(..)))
+        {
+            return expected == value;
+        }
+        if let Some(flags) = model.display_flag_enum(param) {
+            return flags.contains(value);
+        }
+    }
+    // Concrete masks use the same subset check as assignments. Unifying
+    // unions by position or accepting just one arm loses invalid alternatives.
+    if let (Array(expected), Array(actual)) = (param, arg)
+        && !param.contain_tpl()
+        && model.has_flag_branch(actual.get_base())
+    {
+        return model.type_check_subtype(actual.get_base(), expected.get_base());
+    }
+    if matches!(arg, Ref(_) | Def(_) | Generic(_) | Union(_)) {
+        if (model.has_flag_branch(param) || model.display_flag_enum(param).is_some())
+            && !param.contain_tpl()
+        {
+            return model.type_check_subtype(arg, param);
+        }
+        if matches!(param, Integer | Number | Union(_))
+            && !param.contain_tpl()
+            && expand_alias_head(model, arg).is_some_and(|ty| model.has_flag_branch(&ty))
+        {
+            return model.type_check_subtype(arg, param);
+        }
+    }
     match param {
         Unknown | Any => true,
         TplRef(tpl) => {
@@ -3872,25 +3870,23 @@ pub(crate) fn unify_call_bindings(
             }
         }
         DocFunction(param_fun) => {
+            let expanded_arg = match arg {
+                Ref(_) | Def(_) | Generic(_) => expand_alias_head(model, arg),
+                _ => None,
+            };
+            let arg = expanded_arg.as_ref().unwrap_or(arg);
             if let DocFunction(arg_fun) = arg {
                 let param_params = param_fun.get_params();
                 let arg_params = arg_fun.get_params();
-                let mut i = 0;
                 let mut arg_index = 0;
-                while i < param_params.len() {
-                    let Some((param_name, param_ty)) =
-                        param_params.get(i).map(|p| (p.0.as_str(), p.1.clone()))
+                for (i, (param_name, param_ty)) in param_params.iter().enumerate() {
+                    let Some(param_ty) =
+                        param_ty.as_ref().filter(|ty| !matches!(ty, Unknown | Any))
                     else {
-                        break;
-                    };
-                    let Some(param_ty) = param_ty else {
-                        i += 1;
+                        // An untyped fixed parameter still occupies a slot before the pack.
+                        arg_index += usize::from(param_name != "...");
                         continue;
                     };
-                    if matches!(param_ty, Unknown | Any) {
-                        i += 1;
-                        continue;
-                    }
                     // Param is a variadic slot (`fun(...: T..., cb: ...)`): the variadic only
                     // consumes the actual function's params that come before the later ordinary
                     // params; remaining ordinary params continue matching.
@@ -3899,17 +3895,19 @@ pub(crate) fn unify_call_bindings(
                             .iter()
                             .filter(|(n, ty)| n != "..." && !matches!(ty, Some(Variadic(_))))
                             .count();
-                        let consume = if let Variadic(variadic) = &param_ty
+                        let consume = if let Variadic(variadic) = param_ty
                             && let VariadicType::Base(base) = variadic.as_ref()
                             && let TplRef(tpl) = base
                             && let Some(bound) = bindings.get(&tpl.get_tpl_id())
                         {
                             match bound {
                                 Tuple(tuple) => tuple.get_types().len(),
-                                Variadic(v) => match v.as_ref() {
-                                    VariadicType::Multi(types) => types.len(),
-                                    VariadicType::Base(_) | VariadicType::Repeat(_) => 1,
-                                },
+                                Variadic(v) => {
+                                    v.get_max_len().unwrap_or_else(|| match v.as_ref() {
+                                        VariadicType::Multi(types) => types.len(),
+                                        VariadicType::Base(_) | VariadicType::Repeat(_) => 1,
+                                    })
+                                }
                                 _ => 1,
                             }
                         } else {
@@ -3918,17 +3916,38 @@ pub(crate) fn unify_call_bindings(
                                 .saturating_sub(arg_index)
                                 .saturating_sub(trailing)
                         };
-                        let consume = consume.min(arg_params.len().saturating_sub(arg_index));
-                        let remaining: Vec<LuaType> = arg_params[arg_index..arg_index + consume]
+                        // `arg_index` can be past the end: the ordinary params before this
+                        // slot advance it even when the callback declares fewer params.
+                        let start = arg_index.min(arg_params.len());
+                        let consume = consume.min(arg_params.len() - start);
+                        let remaining: Vec<LuaType> = arg_params[start..start + consume]
                             .iter()
-                            .filter_map(|p| p.1.clone())
+                            .enumerate()
+                            .map(|(offset, (_, ty))| {
+                                let ty = ty.clone().unwrap_or(Unknown);
+                                if arg_fun.is_variadic()
+                                    && start + offset + 1 == arg_params.len()
+                                    && !matches!(ty, Variadic(_))
+                                {
+                                    Variadic(Rc::new(VariadicType::Repeat(ty)))
+                                } else {
+                                    ty
+                                }
+                            })
                             .collect();
-                        if let Variadic(variadic) = &param_ty
+                        // A fixed signature can establish the prefix length even
+                        // if the prefix is empty or its parameters are untyped.
+                        let has_fixed_suffix = trailing > 0
+                            && !arg_fun.is_variadic()
+                            && arg_params.len() - start >= trailing;
+                        if let Variadic(variadic) = param_ty
                             && let VariadicType::Base(base) = variadic.as_ref()
                             && let TplRef(tpl) = base
                             && !bindings.contains_key(&tpl.get_tpl_id())
-                            && !remaining.is_empty()
-                            && remaining.iter().any(|t| !matches!(t, Unknown | Any))
+                            && (has_fixed_suffix
+                                || arg_params[start..start + consume].iter().any(|(_, ty)| {
+                                    ty.as_ref().is_some_and(|t| !matches!(t, Unknown | Any))
+                                }))
                             && !remaining.iter().any(|t| {
                                 matches!(
                                     t,
@@ -3941,44 +3960,31 @@ pub(crate) fn unify_call_bindings(
                                 )
                             })
                         {
-                            if remaining.len() == 1 {
-                                if !unify_call_bindings(
-                                    model,
-                                    &TplRef(tpl.clone()),
-                                    &remaining[0],
-                                    bindings,
-                                ) {
-                                    return false;
-                                }
+                            // 固定参数保留参数包长度, 可变尾部保留重复或展开语义.
+                            let pack_ty = if remaining.iter().any(|ty| matches!(ty, Variadic(_))) {
+                                Variadic(Rc::new(VariadicType::Multi(remaining)))
                             } else {
-                                let tuple_ty = Tuple(Rc::new(LuaTupleType::new(
+                                Tuple(Rc::new(LuaTupleType::new(
                                     remaining,
                                     LuaTupleStatus::InferResolve,
-                                )));
-                                if !unify_call_bindings(
-                                    model,
-                                    &TplRef(tpl.clone()),
-                                    &tuple_ty,
-                                    bindings,
-                                ) {
-                                    return false;
-                                }
+                                )))
+                            };
+                            if !unify_call_bindings(model, &TplRef(tpl.clone()), &pack_ty, bindings)
+                            {
+                                return false;
                             }
                         }
-                        // The variadic slot only consumes actual function params; the param index
-                        // still advances by 1 (later ordinary params like `cb` may still match).
-                        i += 1;
-                        arg_index += consume.max(1);
+                        // An empty pack leaves the next actual parameter for the suffix.
+                        arg_index += consume;
                         continue;
                     }
                     let arg_ty = arg_params
                         .get(arg_index)
-                        .and_then(|p| p.1.clone())
-                        .unwrap_or(Unknown);
-                    if !unify_call_bindings(model, &param_ty, &arg_ty, bindings) {
+                        .and_then(|p| p.1.as_ref())
+                        .unwrap_or(&Unknown);
+                    if !unify_call_bindings(model, param_ty, arg_ty, bindings) {
                         return false;
                     }
-                    i += 1;
                     arg_index += 1;
                 }
                 // When the actual function is the same generic function value (e.g.
@@ -4000,7 +4006,12 @@ pub(crate) fn unify_call_bindings(
                     true
                 } else {
                     let arg_ret = resolve_function_ret_defaults(arg_fun.get_ret(), arg_fun);
-                    unify_call_bindings(model, param_fun.get_ret(), &arg_ret, bindings)
+                    if !param_fun.get_ret().contain_tpl() {
+                        // Check every return row, filling missing results with nil.
+                        model.type_check(&arg_ret, param_fun.get_ret())
+                    } else {
+                        unify_call_bindings(model, param_fun.get_ret(), &arg_ret, bindings)
+                    }
                 }
             } else if matches!(arg, Function) {
                 // Erased `function` can be a fallback for any callback param.
@@ -4032,9 +4043,6 @@ pub(crate) fn unify_call_bindings(
                 }
             } else {
                 let pv = param_union.into_vec();
-                // A generic union like `` `T`|T `` allows T to be bound through any generic
-                // component; ordinary unions still require all non-nil components to be
-                // compatible (caller may pass any member).
                 if matches!(arg, Function | DocFunction(_) | Signature(_)) {
                     pv.iter()
                         .any(|p| unify_call_bindings(model, p, arg, bindings))
@@ -4047,15 +4055,16 @@ pub(crate) fn unify_call_bindings(
                     } else {
                         true
                     }
-                } else if pv.iter().any(|p| matches!(p, TplRef(_))) {
-                    pv.iter()
-                        .any(|p| unify_call_bindings(model, p, arg, bindings))
-                } else if pv.contains(&Nil) {
-                    pv.iter()
-                        .filter(|t| !matches!(t, Nil))
-                        .all(|p| unify_call_bindings(model, p, arg, bindings))
                 } else {
-                    false
+                    pv.iter().any(|p| {
+                        let mut trial = bindings.clone();
+                        if unify_call_bindings(model, p, arg, &mut trial) {
+                            *bindings = trial;
+                            true
+                        } else {
+                            false
+                        }
+                    })
                 }
             }
         }
@@ -4105,7 +4114,11 @@ pub(crate) fn unify_call_bindings(
     }
 }
 
-pub(crate) fn score_param_match(param_ty: &LuaType, arg_ty: &LuaType) -> i32 {
+pub(crate) fn score_param_match(
+    model: &SemanticModel,
+    param_ty: &LuaType,
+    arg_ty: &LuaType,
+) -> i32 {
     use LuaType::*;
     match (param_ty, arg_ty) {
         (DocFunction(_), DocFunction(_)) => 100,
@@ -4115,12 +4128,25 @@ pub(crate) fn score_param_match(param_ty: &LuaType, arg_ty: &LuaType) -> i32 {
         (IntegerConst(a), DocIntegerConst(b)) if a == b => 200,
         (DocIntegerConst(a), IntegerConst(b)) if a == b => 200,
         (DocIntegerConst(a), DocIntegerConst(b)) if a == b => 200,
+        (a, b) if a.same_integer_value(b) => 200,
         (StringConst(a), StringConst(b)) if a == b => 200,
         (StringConst(a), DocStringConst(b)) if a == b => 200,
         (DocStringConst(a), StringConst(b)) if a == b => 200,
         (DocStringConst(a), DocStringConst(b)) if a == b => 200,
         (Variadic(_), _) => 2,
         (a, b) if a == b => 80,
+        // A compatible mask is more specific than integer. Prefer an exact
+        // enum match, including through aliases, over a wider flag type.
+        (Ref(_) | Def(_), _)
+            if let Some(target) = model.display_flag_enum(param_ty)
+                && let Some(source) = model.display_flag_enum(arg_ty) =>
+        {
+            if target.id == source.id {
+                80
+            } else {
+                60
+            }
+        }
         _ => 20,
     }
 }
@@ -4160,17 +4186,6 @@ fn is_variadic_tuple_return(fun: &LuaFunctionType, _ret: &LuaType) -> bool {
 // ──────────────────────────────────────────────
 // Convenience: compile + run
 // ──────────────────────────────────────────────
-
-/// Build a `LuaFunctionType` from an inline `fun<T>(...): ...` doc type (rich projection
-/// version).
-pub fn infer_doc_func(
-    model: &SemanticModel,
-    file_id: FileId,
-    type_syntax: LuaSyntaxId,
-) -> Option<LuaFunctionType> {
-    let vm = InferVm::new(model, &[]);
-    vm.doc_func_from_syntax(file_id, type_syntax, &[], false)
-}
 
 /// Infer an expression (VM): compile -> interpret. Result = LuaType.
 pub fn infer_expr_vm(model: &SemanticModel, expr_syntax: LuaSyntaxId) -> LuaType {
@@ -4382,10 +4397,12 @@ fn type_fully_covered_by(model: &SemanticModel, ty: &LuaType, target: &LuaType) 
             | LuaType::DocStringConst(_)
             | LuaType::IntegerConst(_)
             | LuaType::DocIntegerConst(_)
+            | LuaType::FlagConst(..)
     ) {
+        let same = |value: &LuaType| value == target || value.same_integer_value(target);
         return match ty {
-            LuaType::Union(union) => union.into_vec().iter().all(|c| c == target),
-            other => other == target,
+            LuaType::Union(union) => union.iter().all(same),
+            other => same(other),
         };
     }
 
@@ -4460,6 +4477,7 @@ pub(crate) fn binary_type(
     op: BinaryOperator,
     left: &LuaType,
     right: &LuaType,
+    operands: Option<(LuaSyntaxId, LuaSyntaxId)>,
 ) -> LuaType {
     use BinaryOperator::*;
     // Operator-overload dispatch: check the left operand first, then the right operand.
@@ -4512,7 +4530,8 @@ pub(crate) fn binary_type(
                             | LuaType::DocIntegerConst(_)
                             | LuaType::StringConst(_)
                             | LuaType::DocStringConst(_)
-                    ) && matches!(left_truthy, LuaType::Ref(_) | LuaType::Def(_));
+                    ) && matches!(left_truthy, LuaType::Ref(_) | LuaType::Def(_))
+                        && model.display_flag_enum(&left_truthy).is_none();
                 if type_fully_covered_by(model, &right, &left_truthy) || right_is_enum_literal {
                     left_truthy
                 } else {
@@ -4522,12 +4541,59 @@ pub(crate) fn binary_type(
                 }
             }
         }
+        OpBOr | OpBAnd | OpBXor | OpShl | OpShr
+            if model.display_flag_enum(left).is_some()
+                || model.display_flag_enum(&right).is_some() =>
+        {
+            let operand = |ty: &LuaType, id: Option<LuaSyntaxId>| {
+                if !matches!(
+                    ty,
+                    LuaType::FlagConst(..) | LuaType::Ref(_) | LuaType::Def(_)
+                ) && let Some(expr) = id
+                    .and_then(|id| id.to_node(model.syntax_tree()?))
+                    .and_then(LuaExpr::cast)
+                {
+                    model.mask_operand(&expr, ty.clone())
+                } else {
+                    ty.clone()
+                }
+            };
+            let left = &operand(left, operands.map(|pair| pair.0));
+            let right = operand(&right, operands.map(|pair| pair.1));
+            let integer =
+                |ty: &LuaType| ty.as_integral_value().is_some() || integer_operand(model, ty);
+            if !integer(left) || !integer(&right) {
+                return LuaType::Unknown;
+            }
+            let value = left
+                .as_integral_value()
+                .zip(right.as_integral_value())
+                .and_then(|(a, b)| semantic_model::flags::bitwise(op, a, b));
+            if matches!(op, OpBOr | OpBAnd | OpBXor)
+                && let Some(flags) = model.bitwise_flag_mask(op, left, &right)
+            {
+                return match value {
+                    Some(n) => LuaType::FlagConst(flags.id.clone(), n),
+                    None => LuaType::Ref(flags.id.clone()),
+                };
+            }
+            value.map(LuaType::IntegerConst).unwrap_or(LuaType::Integer)
+        }
         OpConcat => LuaType::String,
         OpLt | OpLe | OpGt | OpGe | OpEq | OpNe => {
+            // A flag local can change before the next iteration. Its initializer
+            // alone cannot prove that a loop condition is constant.
+            if (matches!(left, LuaType::FlagConst(..)) || matches!(right, LuaType::FlagConst(..)))
+                && model
+                    .flow_tree()
+                    .is_some_and(|tree| tree.has_complex_control())
+            {
+                return LuaType::Boolean;
+            }
             // Integer-const comparison folding: `1 < 2` stays BooleanConst (consistent with
             // the old path).
             if let (Some(left_i), Some(right_i)) =
-                (integer_const_value(left), integer_const_value(&right))
+                (left.as_integer_const(), right.as_integer_const())
             {
                 let result = match op {
                     OpLt => left_i < right_i,
@@ -4552,15 +4618,14 @@ pub(crate) fn binary_type(
             // Integer-const folding: `1 + 1` stays IntegerConst (consistent with deep-chain
             // tests and the old path).
             if let (Some(left_i), Some(right_i)) =
-                (integer_const_value(left), integer_const_value(&right))
+                (left.as_integer_const(), right.as_integer_const())
             {
-                let value =
-                    crate::semantic_db::types::checked_integer_arithmetic(op, left_i, right_i);
+                let value = semantic_db::types::checked_integer_arithmetic(op, left_i, right_i);
                 return value.map(LuaType::IntegerConst).unwrap_or(LuaType::Number);
             }
             // Addition like `integer + 1` (one side is the integer base type, the other is an
             // integer literal) still stays integer.
-            if integer_operand(left) && integer_operand(&right) {
+            if integer_operand(model, left) && integer_operand(model, &right) {
                 LuaType::Integer
             } else {
                 LuaType::Number
@@ -4571,16 +4636,16 @@ pub(crate) fn binary_type(
                 LuaType::Any
             } else if matches!(op, OpDiv)
                 && let (Some(left), Some(right)) =
-                    (integer_const_value(left), integer_const_value(&right))
+                    (left.as_integer_const(), right.as_integer_const())
                 && right != 0
             {
                 // Lua `/` converts both operands to floating-point before division.
-                crate::semantic_db::types::checked_integer_arithmetic(op, left, right)
+                semantic_db::types::checked_integer_arithmetic(op, left, right)
                     .map(LuaType::IntegerConst)
                     .unwrap_or(LuaType::Number)
             } else if matches!(op, OpIDiv | OpMod)
-                && integer_operand(left)
-                && integer_operand(&right)
+                && integer_operand(model, left)
+                && integer_operand(model, &right)
             {
                 LuaType::Integer
             } else {
@@ -4807,15 +4872,21 @@ pub(crate) fn bind_signature_generics(ty: &LuaType, generics: &[GenericTpl]) -> 
                     .collect(),
             )))
         }
-        LuaType::Union(union) => LuaType::Union(Rc::new(LuaUnionType::from_vec(
+        LuaType::Union(union) => LuaType::union(
             union
-                .into_vec()
                 .iter()
-                .map(|component| bind_signature_generics(component, generics))
-                .collect(),
-        ))),
+                .map(|component| bind_signature_generics(component, generics)),
+        ),
         LuaType::Array(array) => LuaType::Array(Rc::new(LuaArrayType::from_base_type(
             bind_signature_generics(array.get_base(), generics),
+        ))),
+        LuaType::Tuple(tuple) => LuaType::Tuple(Rc::new(LuaTupleType::new(
+            tuple
+                .get_types()
+                .iter()
+                .map(|ty| bind_signature_generics(ty, generics))
+                .collect(),
+            tuple.status,
         ))),
         LuaType::Variadic(variadic) => {
             let resolved = match variadic.as_ref() {
@@ -4869,17 +4940,16 @@ pub(crate) fn bind_signature_generics(ty: &LuaType, generics: &[GenericTpl]) -> 
     }
 }
 
-fn integer_const_value(ty: &LuaType) -> Option<i64> {
+/// Whether an arithmetic operand yields an integer. A nil member does not count: arithmetic on nil
+/// raises, so `integer? - 1` that yields a value yields an integer (`need-check-nil` reports the nil).
+fn integer_operand(model: &SemanticModel, ty: &LuaType) -> bool {
+    let is_integer = |ty: &LuaType| ty.is_integer() || model.display_flag_enum(ty).is_some();
     match ty {
-        LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => Some(*i),
-        _ => None,
-    }
-}
-
-fn integer_operand(ty: &LuaType) -> bool {
-    match ty {
-        LuaType::Union(union) => union.iter().all(LuaType::is_integer),
-        _ => ty.is_integer(),
+        LuaType::Union(union) => {
+            let mut values = union.iter().filter(|ty| !ty.is_nil()).peekable();
+            values.peek().is_some() && values.all(is_integer)
+        }
+        _ => is_integer(ty),
     }
 }
 
@@ -4893,31 +4963,34 @@ fn is_enum_like_dynamic_key(model: &SemanticModel, ty: &LuaType) -> bool {
     matches!(def.kind, TypeDefKind::Enum)
 }
 
-/// `---@enum T` usually decorates a runtime table (`local Op = {...}`); use
-/// `def.owner_syntax` to find the corresponding declaration, on which enum members hang.
-fn enum_runtime_owner(model: &SemanticModel, def: &TypeDef) -> Option<SemanticId> {
-    let facts = model.file_facts_of(def.file_id)?;
-    let decl = facts.decl_by_owner_syntax(def.owner_syntax?)?;
-    // A global enum table `Op = { ... }`'s fields hang on the synthetic table identity.
-    let value_syntax = decl.value_expr_syntax?;
-    Some(SemanticId::member(def.file_id, value_syntax.get_range()))
-}
-
 /// Unary operation (including operator overloads unm/len).
-fn unary_type(
+pub(crate) fn unary_type(
     model: &SemanticModel,
     op: emmylua_parser::UnaryOperator,
     operand: &LuaType,
 ) -> LuaType {
     use emmylua_parser::UnaryOperator::*;
     if op == OpLen {
-        return length_type(model, operand).unwrap_or_else(|| operand.clone());
+        return length_type(model, operand).unwrap_or_else(|| raised_on_nil(operand));
+    }
+    if op == OpBNot
+        && let Some(flags) = model.display_flag_enum(operand)
+    {
+        if let Some(value) = operand.as_integral_value() {
+            return LuaType::IntegerConst(!value);
+        }
+        // A complement sets every bit outside a partial mask. It can still
+        // be used as the right-hand operand of a clearing operation.
+        if flags.mask != -1 {
+            return LuaType::Integer;
+        }
     }
     if op == OpUnm {
         if let Some(ty) = model.operator_type("unm", operand) {
             return ty;
         }
         match operand {
+            LuaType::FlagConst(_, n) => return LuaType::IntegerConst(n.wrapping_neg()),
             LuaType::IntegerConst(value) | LuaType::DocIntegerConst(value) => {
                 return value
                     .checked_neg()
@@ -4925,21 +4998,37 @@ fn unary_type(
                     .unwrap_or(LuaType::Number);
             }
             LuaType::FloatConst(value) => return LuaType::FloatConst(-value),
+            _ if model.display_flag_enum(operand).is_some() => return LuaType::Integer,
             _ => {}
         }
+        return raised_on_nil(operand);
     }
     operand.clone()
+}
+
+/// The operand of `#` or `-` where the result is not resolved further. Both raise on nil, so a
+/// result is never nil (`need-check-nil` reports the operand, undefined-field a missing member):
+/// a nullable union loses its nil, a bare nil leaves nothing known.
+fn raised_on_nil(operand: &LuaType) -> LuaType {
+    match operand {
+        LuaType::Union(_) | LuaType::Nil if operand.is_nullable() => {
+            remove_nil_from_type(operand.clone())
+        }
+        _ => operand.clone(),
+    }
 }
 
 /// Resolve only the outer operand shape. Expanding array elements or restarting
 /// the recursive alias evaluator here can lose flow bounds or grow aliases forever.
 fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
-    let operand = crate::semantic_model::type_eval::expand_alias_branches(model, operand)?;
+    let operand = semantic_model::type_eval::expand_alias_branches(model, operand)?;
     let mut pending = vec![operand];
     let mut results = Vec::new();
     while let Some(ty) = pending.pop() {
         if let LuaType::Union(union) = ty {
-            pending.extend(union.into_vec());
+            pending.extend(union.iter().cloned());
+        } else if ty.is_nil() {
+            // `#nil` raises: a nullable operand's length is the length of the rest (need-check-nil reports it).
         } else if ty.is_table() || ty.is_object() || ty.is_string() {
             results.push(LuaType::Integer);
         } else {
@@ -4998,6 +5087,45 @@ fn remove_nil_from_type(ty: LuaType) -> LuaType {
     }
 }
 
+/// Remove `false` from a type (for `assert`): a successful assert guarantees
+/// that the value is neither nil nor false.
+fn remove_false_from_type(ty: LuaType) -> LuaType {
+    match ty {
+        LuaType::Boolean => LuaType::BooleanConst(true),
+        LuaType::BooleanConst(false) | LuaType::DocBooleanConst(false) => LuaType::Never,
+        LuaType::Union(union) => {
+            let types = union
+                .into_vec()
+                .into_iter()
+                .filter_map(|ty| match ty {
+                    LuaType::Boolean => Some(LuaType::BooleanConst(true)),
+                    LuaType::BooleanConst(false) | LuaType::DocBooleanConst(false) => None,
+                    other => Some(other),
+                })
+                .collect::<Vec<_>>();
+            LuaType::union(types)
+        }
+        // Mirror `remove_nil_from_type`: for `assert(f())` the first value of a
+        // multi-return is the one whose falsy result aborts the call.
+        LuaType::Variadic(variadic) => match variadic.as_ref() {
+            VariadicType::Multi(types) => {
+                let mut new_types = types.clone();
+                if let Some(first) = new_types.first_mut() {
+                    *first = remove_false_from_type(first.clone());
+                }
+                LuaType::Variadic(Rc::new(VariadicType::Multi(new_types)))
+            }
+            VariadicType::Base(base) => LuaType::Variadic(Rc::new(VariadicType::Base(
+                remove_false_from_type(base.clone()),
+            ))),
+            VariadicType::Repeat(base) => LuaType::Variadic(Rc::new(VariadicType::Repeat(
+                remove_false_from_type(base.clone()),
+            ))),
+        },
+        _ => ty,
+    }
+}
+
 fn string_const_of(ty: &LuaType) -> Option<String> {
     match ty {
         LuaType::StringConst(s) | LuaType::DocStringConst(s) => Some(s.as_ref().to_string()),
@@ -5011,12 +5139,12 @@ fn merge(a: LuaType, b: LuaType) -> LuaType {
     }
     let mut types = Vec::new();
     match &a {
-        LuaType::Union(union) => types.extend(union.into_vec()),
+        LuaType::Union(union) => types.extend(union.iter().cloned()),
         _ => types.push(a),
     }
     match &b {
-        LuaType::Union(union) => types.extend(union.into_vec()),
+        LuaType::Union(union) => types.extend(union.iter().cloned()),
         _ => types.push(b),
     }
-    LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
+    LuaType::union(types)
 }

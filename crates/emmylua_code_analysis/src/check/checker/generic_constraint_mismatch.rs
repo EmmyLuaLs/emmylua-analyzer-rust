@@ -10,20 +10,22 @@ use std::rc::Rc;
 
 use std::collections::HashMap;
 
-use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaDocType, LuaExpr, LuaIndexExpr};
+use emmylua_parser::{
+    LuaAssignStat, LuaAstNode, LuaCallExpr, LuaDocType, LuaExpr, LuaIndexExpr, LuaVarExpr,
+};
 
 use crate::DiagnosticCode;
-use crate::semantic_db::def::{DocGenericParam, SemanticId, TypeDef};
+use crate::semantic_db::def::{DeclKind, DocGenericParam, SemanticId, TypeDef};
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::infer::unify;
 use crate::semantic_model::type_check::is_compatible;
 use crate::{
     FileId, GenericTpl, GenericTplId, LuaFunctionType, LuaIntersectionType, LuaStringTplType,
-    LuaType, LuaUnionType,
+    LuaType, LuaTypeNode,
 };
 
 use super::param_count::first_param_is_self;
-use super::{CheckContext, Checker};
+use super::{CheckContext, Checker, is_unresolved_named_type};
 use crate::semantic_model::render::humanize_type;
 
 pub struct GenericConstraintMismatchChecker;
@@ -207,6 +209,10 @@ fn check_call(
         return;
     }
     let signatures = semantic_model.call_site_signatures(call_expr);
+    let arg_exprs: Vec<LuaExpr> = call_expr
+        .get_args_list()
+        .map(|list| list.get_args().collect())
+        .unwrap_or_default();
     for (fun, bindings) in &signatures {
         // Constraints carried by the signature's generic parameters. Prefer re-projecting from the signature doc syntax using bindings:
         // `K extends keyof T` / conditional-type constraints require AST-level evaluation.
@@ -292,6 +298,20 @@ fn check_call(
             // In a method of `GCNode<T: table>`, passing obj: T to `add(obj: T)`:
             // when the actual argument is still an uninstantiated Ref("T"), check against T's constraint on the owner class.
             let actual = unbound_generic_actual(actual, &owner_constraints, &fun);
+            // A missing field on a named type is inferred as `Nil` (and reported by
+            // undefined-field). Do not turn that inference gap into a generic
+            // constraint error when the missing-field value is passed through a local.
+            if matches!(actual, LuaType::Nil)
+                && nil_binding_from_missing_member(
+                    semantic_model,
+                    call_expr,
+                    &fun,
+                    &arg_exprs,
+                    &tpl_id,
+                )
+            {
+                continue;
+            }
             // When the constraint references an uninferred T, substitute the call binding; otherwise fall back to `---@generic T = default`.
             let resolved_constraint = match &constraint {
                 LuaType::TplRef(tpl) => bindings
@@ -532,19 +552,135 @@ fn bind_owner_generic_type(
                 Some(ty.clone())
             }
         }
-        LuaType::Union(union) => {
-            let types = union
-                .into_vec()
-                .iter()
-                .map(|component| {
-                    bind_owner_generic_type(component, owner_constraints)
-                        .unwrap_or_else(|| component.clone())
-                })
-                .collect();
-            Some(LuaType::Union(Rc::new(LuaUnionType::from_vec(types))))
-        }
+        LuaType::Union(union) => Some(LuaType::union(union.iter().map(|component| {
+            bind_owner_generic_type(component, owner_constraints)
+                .unwrap_or_else(|| component.clone())
+        }))),
         _ => Some(ty.clone()),
     }
+}
+
+/// True when `tpl_id` is bound from an argument that is `Nil` only because it
+/// reads a missing member on a named type (possibly through a local initializer).
+/// Every argument contributing to `tpl_id` must be such a missing-member read,
+/// so an explicit `nil` passed to the same generic parameter is still reported.
+fn nil_binding_from_missing_member(
+    semantic_model: &SemanticModel<'_>,
+    call_expr: &LuaCallExpr,
+    fun: &LuaFunctionType,
+    arg_exprs: &[LuaExpr],
+    tpl_id: &GenericTplId,
+) -> bool {
+    let self_param = first_param_is_self(fun);
+    let param_start = usize::from(call_expr.is_colon_call() && self_param);
+    let mut matched = false;
+    for ((_, param_ty), arg) in fun.get_params()[param_start..].iter().zip(arg_exprs.iter()) {
+        let Some(param_ty) = param_ty else {
+            continue;
+        };
+        if param_ty.any_type(|ty| matches!(ty, LuaType::TplRef(tpl) if tpl.get_tpl_id() == *tpl_id))
+        {
+            matched = true;
+            if !is_missing_member_nil_arg(semantic_model, arg) {
+                return false;
+            }
+        }
+    }
+    matched
+}
+
+fn is_missing_member_nil_arg(semantic_model: &SemanticModel<'_>, expr: &LuaExpr) -> bool {
+    fn check(semantic_model: &SemanticModel<'_>, expr: &LuaExpr, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match expr {
+            LuaExpr::ParenExpr(paren) => paren
+                .get_expr()
+                .is_some_and(|inner| check(semantic_model, &inner, depth + 1)),
+            LuaExpr::IndexExpr(index_expr) => {
+                let Some(prefix) = index_expr.get_prefix_expr() else {
+                    return false;
+                };
+                let prefix_is_named = match semantic_model.type_of_expr(prefix.get_syntax_id()) {
+                    LuaType::Ref(id) | LuaType::Def(id) => {
+                        semantic_model.type_def_of(&id).is_some()
+                    }
+                    LuaType::Generic(generic) => semantic_model
+                        .type_def_of(&generic.get_base_type_id_ref())
+                        .is_some(),
+                    _ => false,
+                };
+                let missing = prefix_is_named
+                    && semantic_model
+                        .resolve_member(index_expr)
+                        .is_some_and(|resolved| resolved.member_id.is_none());
+                missing
+                    && matches!(
+                        semantic_model.type_of_expr(index_expr.get_syntax_id()),
+                        LuaType::Nil
+                    )
+            }
+            LuaExpr::NameExpr(name_expr) => {
+                let Some(decl_id) = semantic_model.resolve_name(name_expr.get_position()) else {
+                    return false;
+                };
+                let SemanticId::Decl(decl_key) = decl_id else {
+                    return false;
+                };
+                if decl_key.file_id != semantic_model.file_id() {
+                    return false;
+                }
+                let Some(facts) = semantic_model.file_facts() else {
+                    return false;
+                };
+                let Some(decl) = facts.decl_by_id(&SemanticId::Decl(decl_key)) else {
+                    return false;
+                };
+                if decl.doc_type_syntax.is_some()
+                    || !matches!(
+                        decl.kind,
+                        DeclKind::Local { is_iter: false, .. } | DeclKind::Param
+                    )
+                {
+                    return false;
+                }
+                let Some(value_syntax) = decl.value_expr_syntax else {
+                    return false;
+                };
+                let Some(tree) = semantic_model.syntax_tree() else {
+                    return false;
+                };
+                let root = tree.get_red_root();
+                // A local reassigned after its initializer may hold an explicit nil;
+                // do not follow its original initializer in that case.
+                let has_direct_writes = facts.references_to(decl).any(|syntax| {
+                    let Some(node) = syntax.to_node_from_root(&root) else {
+                        return true;
+                    };
+                    let Some(assign) = node.parent().and_then(LuaAssignStat::cast) else {
+                        return false;
+                    };
+                    let (vars, _) = assign.get_var_and_expr_list();
+                    vars.iter().any(
+                        |var| matches!(var, LuaVarExpr::NameExpr(name) if name.syntax() == &node),
+                    )
+                });
+                if has_direct_writes {
+                    return false;
+                }
+                let Some(node) = value_syntax.to_node_from_root(&root) else {
+                    return false;
+                };
+                let Some(initializer) = LuaExpr::cast(node) else {
+                    return false;
+                };
+                check(semantic_model, &initializer, depth + 1)
+            }
+            _ => false,
+        }
+    }
+    check(semantic_model, expr, 0)
 }
 
 /// `---@param t \`T\``: the string argument must be a declared type name; if constrained, also check it against that constraint.
@@ -655,8 +791,8 @@ fn collect_tpl_refs(ty: &LuaType, out: &mut Vec<Rc<GenericTpl>>, depth: usize) {
     match ty {
         LuaType::TplRef(tpl) => out.push(tpl.clone()),
         LuaType::Union(union) => {
-            for component in union.into_vec() {
-                collect_tpl_refs(&component, out, depth + 1);
+            for component in union.iter() {
+                collect_tpl_refs(component, out, depth + 1);
             }
         }
         LuaType::Intersection(intersection) => {
@@ -682,8 +818,8 @@ fn collect_str_tpl_refs(ty: &LuaType, out: &mut Vec<Rc<LuaStringTplType>>, depth
     match ty {
         LuaType::StrTplRef(str_tpl) => out.push(str_tpl.clone()),
         LuaType::Union(union) => {
-            for component in union.into_vec() {
-                collect_str_tpl_refs(&component, out, depth + 1);
+            for component in union.iter() {
+                collect_str_tpl_refs(component, out, depth + 1);
             }
         }
         _ => {}
@@ -711,18 +847,18 @@ fn project_doc_type_with(
     substitutions: &HashMap<String, LuaType>,
 ) -> LuaType {
     let Some(tree) = semantic_model.syntax_tree_of(file_id) else {
-        return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+        return semantic_model.project_doc_type(file_id, syntax, &[]);
     };
     let Some(node) = syntax.to_node_from_root(&tree.get_red_root()) else {
-        return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+        return semantic_model.project_doc_type(file_id, syntax, &[]);
     };
     let Some(doc_ty) = LuaDocType::cast(node) else {
-        return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+        return semantic_model.project_doc_type(file_id, syntax, &[]);
     };
     match &doc_ty {
         LuaDocType::Name(name_ty) => {
             let Some(name) = name_ty.get_name_text() else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             if let Some(bound) = substitutions.get(&name) {
                 return bound.clone();
@@ -741,23 +877,23 @@ fn project_doc_type_with(
                     None,
                 )));
             }
-            semantic_model.doc_type_lua_rich_in(file_id, syntax)
+            semantic_model.project_doc_type(file_id, syntax, &[])
         }
         LuaDocType::Unary(unary) => {
             if !unary
                 .get_op_token()
                 .is_some_and(|op| op.get_op() == emmylua_parser::LuaTypeUnaryOperator::Keyof)
             {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             }
             let Some(target) = unary.get_type() else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             let LuaDocType::Name(name_ty) = &target else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             let Some(name) = name_ty.get_name_text() else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             if let Some(bound) = substitutions.get(&name) {
                 return keyof_type(semantic_model, bound);
@@ -778,11 +914,28 @@ fn project_doc_type_with(
                 )));
             }
             keyof_name(semantic_model, file_id, &name)
-                .unwrap_or_else(|| semantic_model.doc_type_lua_rich_in(file_id, syntax))
+                .unwrap_or_else(|| semantic_model.project_doc_type(file_id, syntax, &[]))
+        }
+        LuaDocType::Union(union) => {
+            let mut types = Vec::new();
+            for ty in union.get_types() {
+                let projected = project_doc_type_with(
+                    semantic_model,
+                    file_id,
+                    ty.get_syntax_id(),
+                    generics,
+                    substitutions,
+                );
+                match projected {
+                    LuaType::Union(inner) => types.extend(inner.iter().cloned()),
+                    other => types.push(other),
+                }
+            }
+            LuaType::union(types)
         }
         LuaDocType::Binary(binary) => {
             let Some((left, right)) = binary.get_types() else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             let left_ty = project_doc_type_with(
                 semantic_model,
@@ -804,22 +957,12 @@ fn project_doc_type_with(
                         left_ty, right_ty,
                     ])))
                 }
-                Some(emmylua_parser::LuaTypeBinaryOperator::Union) => {
-                    let mut types = Vec::new();
-                    for ty in [left_ty, right_ty] {
-                        match ty {
-                            LuaType::Union(union) => types.extend(union.into_vec()),
-                            other => types.push(other),
-                        }
-                    }
-                    LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
-                }
-                _ => semantic_model.doc_type_lua_rich_in(file_id, syntax),
+                _ => semantic_model.project_doc_type(file_id, syntax, &[]),
             }
         }
         LuaDocType::Conditional(conditional) => {
             let Some((condition, true_ty, false_ty)) = conditional.get_types() else {
-                return semantic_model.doc_type_lua_rich_in(file_id, syntax);
+                return semantic_model.project_doc_type(file_id, syntax, &[]);
             };
             let take_true = if let LuaDocType::Binary(condition_binary) = &condition {
                 condition_binary.get_types().is_some_and(|(left, right)| {
@@ -855,7 +998,7 @@ fn project_doc_type_with(
                 substitutions,
             )
         }
-        _ => semantic_model.doc_type_lua_rich_in(file_id, syntax),
+        _ => semantic_model.project_doc_type(file_id, syntax, &[]),
     }
 }
 
@@ -881,11 +1024,10 @@ fn keyof_type_def(semantic_model: &SemanticModel<'_>, def: &TypeDef) -> LuaType 
     if keys.is_empty() {
         return LuaType::Unknown;
     }
-    let types = keys
-        .into_iter()
-        .map(|name| LuaType::StringConst(smol_str::SmolStr::new(name).into()))
-        .collect();
-    LuaType::Union(Rc::new(LuaUnionType::from_vec(types)))
+    LuaType::union(
+        keys.into_iter()
+            .map(|name| LuaType::StringConst(smol_str::SmolStr::new(name).into())),
+    )
 }
 
 fn collect_key_names(
@@ -1003,6 +1145,16 @@ fn constraint_compatible(
     if actual == constraint {
         return true;
     }
+    // Synthetic module-export names can remain as unresolved `Ref`s (a
+    // self-requiring module's `local name = require(...)`). They have no
+    // `TypeDef`, so do not cascade them into generic constraint diagnostics.
+    // Generic parameters are excluded by `is_unresolved_named_type` so their
+    // constraints are still checked.
+    if is_unresolved_named_type(semantic_model, actual)
+        || is_unresolved_named_type(semantic_model, constraint)
+    {
+        return true;
+    }
     if let (LuaType::StringConst(a), LuaType::StringConst(b)) = (actual, constraint) {
         return a == b;
     }
@@ -1013,15 +1165,21 @@ fn constraint_compatible(
             .all(|component| constraint_compatible(semantic_model, component, constraint));
     }
     if let LuaType::Union(constraint_union) = constraint {
-        return constraint_union
-            .into_vec()
-            .iter()
-            .any(|component| constraint_compatible(semantic_model, actual, component));
+        // Ignore unresolved alternatives in a mixed constraint union: they
+        // must not make the whole constraint accept any actual type.
+        let mut had_resolved = false;
+        for component in constraint_union.iter() {
+            if is_unresolved_named_type(semantic_model, component) {
+                continue;
+            }
+            had_resolved = true;
+            if constraint_compatible(semantic_model, actual, component) {
+                return true;
+            }
+        }
+        return !had_resolved;
     }
-    if is_compatible(semantic_model, actual, constraint) {
-        return true;
-    }
-    false
+    is_compatible(semantic_model, actual, constraint)
 }
 
 fn doc_syntax_range(

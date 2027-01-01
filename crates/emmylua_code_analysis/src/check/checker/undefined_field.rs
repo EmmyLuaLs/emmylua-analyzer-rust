@@ -8,7 +8,8 @@
 //! - Class runtime value bound to a table literal: check against the class member surface.
 
 use emmylua_parser::{
-    LuaAstNode, LuaDocType, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaSyntaxKind, LuaTokenKind,
+    LuaAssignStat, LuaAstNode, LuaDocType, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaSyntaxKind,
+    LuaTokenKind,
 };
 use rowan::TextRange;
 
@@ -16,8 +17,8 @@ use crate::DiagnosticCode;
 use crate::semantic_db::def::{
     Decl, DeclKind, ModuleExport, SemanticId, TypeDef, TypeDefKind, TypeVisibility,
 };
-use crate::semantic_model::SemanticModel;
 use crate::semantic_model::type_check::is_compatible;
+use crate::semantic_model::{SemanticModel, type_eval};
 use crate::{FileId, InFiled, LuaMemberKey, LuaType, LuaTypeDeclId};
 
 use super::{CheckContext, Checker};
@@ -43,9 +44,30 @@ fn check_index(
     semantic_model: &SemanticModel<'_>,
     index_expr: &LuaIndexExpr,
 ) {
+    // `function C.hidden()` / `C.hidden = value`: the member definition target is not an access.
+    if is_definition_index_expr(index_expr) {
+        return;
+    }
     let Some(resolved) = semantic_model.resolve_member(index_expr) else {
         return;
     };
+    // The member exists, but only in declarations hidden by `---@version`.
+    // Report it instead of silently accepting an API that is absent from this runtime.
+    if semantic_model.is_version_hidden_member_access(index_expr) {
+        if let Some(index_key) = index_expr.get_index_key() {
+            context.add_diagnostic(
+                DiagnosticCode::UndefinedField,
+                index_key
+                    .get_range()
+                    .unwrap_or_else(|| index_expr.get_range()),
+                t!(
+                    "Undefined field: `%{name}`",
+                    name = index_key.get_path_part()
+                ),
+            );
+        }
+        return;
+    }
     if resolved.member_id.is_some() {
         return;
     }
@@ -90,6 +112,28 @@ fn check_index(
     );
 }
 
+/// Whether the index expression is a declaration/assignment target rather than a read.
+fn is_definition_index_expr(index_expr: &LuaIndexExpr) -> bool {
+    let mut current = index_expr.syntax().clone();
+    while let Some(parent) = current.parent() {
+        if LuaIndexExpr::cast(parent.clone()).is_some() {
+            current = parent;
+            continue;
+        }
+        if parent.kind() == LuaSyntaxKind::FuncStat.into() {
+            return true;
+        }
+        if let Some(assign) = LuaAssignStat::cast(parent) {
+            let (vars, _) = assign.get_var_and_expr_list();
+            return vars
+                .iter()
+                .any(|var| var.syntax().text_range() == current.text_range());
+        }
+        break;
+    }
+    false
+}
+
 fn is_invalid_prefix_type(ty: &LuaType) -> bool {
     match ty {
         LuaType::Any
@@ -105,6 +149,7 @@ fn is_invalid_prefix_type(ty: &LuaType) -> bool {
         | LuaType::Thread
         | LuaType::StringConst(_)
         | LuaType::IntegerConst(_)
+        | LuaType::FlagConst(..)
         | LuaType::FloatConst(_)
         | LuaType::BooleanConst(_)
         | LuaType::DocStringConst(_)
@@ -165,7 +210,7 @@ fn is_valid_member(
             let Some((decl, def)) = table_binding(semantic_model, table.file_id, table.value)
             else {
                 // Unbound table: a local export table is still checked against the export surface (old check_export semantics).
-                return !is_export_surface_missing(semantic_model, table, index_expr, index_key);
+                return !is_export_surface_missing(semantic_model, table, index_key);
             };
             // Members of std built-in tables (table/string/...) are not checked for undefined fields.
             if matches!(
@@ -220,7 +265,7 @@ fn is_valid_member(
         LuaType::Intersection(intersection) => intersection.get_types().iter().any(|component| {
             is_valid_member(semantic_model, component, prefix, index_expr, index_key)
         }),
-        LuaType::Union(union) => union.into_vec().iter().any(|component| {
+        LuaType::Union(union) => union.iter().any(|component| {
             is_valid_member(semantic_model, component, prefix, index_expr, index_key)
         }),
         LuaType::Object(_) => {
@@ -263,7 +308,7 @@ fn valid_named_member(
     {
         // Only the enum's runtime table exposes constructor keys. An enum-typed
         // value resolves to None and remains invalid, including in conditions.
-        return enum_runtime_decl(semantic_model, prefix)
+        return enum_runtime_decl(semantic_model, prefix, &def)
             .is_some_and(|decl| enum_table_access(semantic_model, decl, &def, index_key));
     }
 
@@ -294,16 +339,13 @@ fn valid_named_member(
         return true;
     }
     // `[]` inside a conditional expression is allowed broadly (old check_field semantics).
-    if in_conditional_statement(index_expr) && has_bracket(index_expr) {
-        return true;
-    }
-    false
+    in_conditional_statement(index_expr) && has_bracket(index_expr)
 }
 
 fn enum_table_access(
     semantic_model: &SemanticModel<'_>,
     decl: &Decl,
-    _def: &TypeDef,
+    def: &TypeDef,
     index_key: &LuaIndexKey,
 ) -> bool {
     // Preserve permissive handling of expression keys before static lookup;
@@ -312,12 +354,13 @@ fn enum_table_access(
         return true;
     }
     // Constructor members are owned by the table syntax, not by its variable
-    // declaration. Query that runtime surface in the declaration's source file.
-    if let Some(value) = decl.value_expr_syntax
+    // declaration. Resolve the enum's runtime table (which may be an argument
+    // to a constructor such as `local value = constructor { ... }`) and query it there.
+    if let Some(SemanticId::Member(table_key)) = semantic_model.enum_table_owner(def)
         && let Some(key) = static_member_key(semantic_model, index_key)
         && semantic_model
             .member_info(
-                &LuaType::TableConst(InFiled::new(decl.file_id, value.get_range())),
+                &LuaType::TableConst(InFiled::new(table_key.file_id, table_key.key_range)),
                 &key,
             )
             .is_some()
@@ -389,7 +432,7 @@ fn is_string_key(ty: &LuaType) -> bool {
         | LuaType::StringConst(_)
         | LuaType::DocStringConst(_)
         | LuaType::StrTplRef(_) => true,
-        LuaType::Union(union) => union.into_vec().iter().any(is_string_key),
+        LuaType::Union(union) => union.iter().any(is_string_key),
         _ => false,
     }
 }
@@ -400,10 +443,11 @@ fn numeric_key(ty: &LuaType) -> bool {
         | LuaType::Integer
         | LuaType::IntegerConst(_)
         | LuaType::FloatConst(_)
+        | LuaType::FlagConst(..)
         | LuaType::DocIntegerConst(_) => true,
-        LuaType::Union(union) => union.into_vec().iter().any(numeric_key),
+        LuaType::Union(union) => union.iter().any(numeric_key),
         LuaType::MultiLineUnion(union) => match union.to_union() {
-            LuaType::Union(union) => union.into_vec().iter().any(numeric_key),
+            LuaType::Union(union) => union.iter().any(numeric_key),
             _ => false,
         },
         LuaType::Ref(_) | LuaType::Def(_) => false,
@@ -443,7 +487,7 @@ fn numeric_key_expanded_inner(
             .base_types(&def.type_decl_id())
             .iter()
             .any(|ty| matches!(ty, LuaType::Integer | LuaType::Number)),
-        TypeDefKind::Enum => false,
+        TypeDefKind::Enum => semantic_model.flag_enum(ty).is_some(),
     }
 }
 
@@ -452,6 +496,9 @@ fn key_matches(semantic_model: &SemanticModel<'_>, key: &LuaType, table_key: &Lu
     if table_key.is_unknown() || table_key.is_any() {
         return true;
     }
+    if let Some(expanded) = expand_alias_type(semantic_model, key) {
+        return key_matches(semantic_model, &expanded, table_key);
+    }
     match table_key {
         LuaType::String | LuaType::StringConst(_) | LuaType::DocStringConst(_) => {
             is_string_key(key)
@@ -459,6 +506,7 @@ fn key_matches(semantic_model: &SemanticModel<'_>, key: &LuaType, table_key: &Lu
         LuaType::Integer
         | LuaType::Number
         | LuaType::IntegerConst(_)
+        | LuaType::FlagConst(..)
         | LuaType::DocIntegerConst(_) => numeric_key_expanded(semantic_model, key),
         LuaType::Union(union) => union
             .into_vec()
@@ -517,6 +565,7 @@ fn is_mapped_alias(semantic_model: &SemanticModel<'_>, def: &TypeDef) -> bool {
 fn enum_runtime_decl<'db>(
     semantic_model: &SemanticModel<'db>,
     prefix: &LuaExpr,
+    def: &TypeDef,
 ) -> Option<&'db Decl> {
     let LuaExpr::NameExpr(name_expr) = prefix else {
         return None;
@@ -534,10 +583,11 @@ fn enum_runtime_decl<'db>(
     {
         return None;
     }
-    let syntax = decl.value_expr_syntax?;
-    let tree = semantic_model.syntax_tree_of(decl.file_id)?;
-    let node = syntax.to_node_from_root(&tree.get_red_root())?;
-    matches!(LuaExpr::cast(node), Some(LuaExpr::TableExpr(_))).then_some(decl)
+    let owner_syntax = def.owner_syntax?;
+    facts
+        .decls_by_owner_syntax(owner_syntax)
+        .any(|associated| associated.id == decl_id)
+        .then_some(decl)
 }
 
 /// Generic parameter projection fallback (`Ref("T")`): replace with the constraint type declared in the signature doc.
@@ -604,7 +654,6 @@ fn is_enum_like_key_inner(
 fn is_export_surface_missing(
     semantic_model: &SemanticModel<'_>,
     table: &InFiled<TextRange>,
-    index_expr: &LuaIndexExpr,
     index_key: &LuaIndexKey,
 ) -> bool {
     let Some(facts) = semantic_model.file_facts_of(table.file_id) else {
@@ -628,7 +677,7 @@ fn is_export_surface_missing(
         return semantic_model.member_info(&export_ty, &key).is_none();
     }
     // Dynamic keys are not checked against the export surface.
-    !in_conditional_statement(index_expr) && false
+    false
 }
 
 fn static_member_key(
@@ -643,15 +692,9 @@ fn static_member_key(
             _ => None,
         },
         LuaIndexKey::Idx(idx) => Some(LuaMemberKey::Integer(*idx as i64)),
-        LuaIndexKey::Expr(expr) => match semantic_model.type_of_expr(expr.get_syntax_id()) {
-            LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
-                Some(LuaMemberKey::Name(s.as_ref().clone()))
-            }
-            LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => {
-                Some(LuaMemberKey::Integer(i))
-            }
-            _ => None,
-        },
+        LuaIndexKey::Expr(expr) => {
+            type_eval::member_key_from_literal(&semantic_model.type_of_expr(expr.get_syntax_id()))
+        }
     }
 }
 

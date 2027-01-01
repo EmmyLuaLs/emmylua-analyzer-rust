@@ -11,9 +11,11 @@ use emmylua_parser::{LuaAstNode, LuaExpr, LuaSyntaxId};
 
 use crate::semantic_db::def::SemanticId;
 use crate::semantic_model::SemanticModel;
+use crate::semantic_model::table_constructor::member_key;
+use crate::semantic_model::table_value::TableValue;
 use crate::{
     LuaArrayType, LuaFunctionType, LuaGenericType, LuaMemberKey, LuaObjectType, LuaTupleStatus,
-    LuaTupleType, LuaType, LuaTypeDeclId, TypeDefKind, VariadicType,
+    LuaTupleType, LuaType, LuaTypeDeclId, LuaTypeNode, TypeDefKind, VariadicType,
 };
 
 use super::unify::{self, TplBindings};
@@ -69,6 +71,35 @@ pub fn structural_table_type(model: &SemanticModel, ty: &LuaType) -> LuaType {
         fields.insert(key, member_ty);
     }
     LuaType::Object(Rc::new(LuaObjectType::new_with_fields(fields, Vec::new())))
+}
+
+/// A flag parameter needs exact constructor values. Ordinary structural
+/// matching widens integers before overload selection and loses their bits.
+fn matches_flag_table(model: &SemanticModel, arg: &LuaType, param: &LuaType) -> Option<bool> {
+    let LuaType::TableConst(table) = arg else {
+        return Some(model.type_check_subtype(arg, param));
+    };
+    let constructor = TableValue::new(model, table, Some(table)).ok()?;
+    let mut fields = hashbrown::HashMap::new();
+    for entry in constructor.field_entries() {
+        let (key, value) = entry.ok()?;
+        fields.insert(member_key(&key)?, value.typ);
+    }
+    let target = match param {
+        LuaType::Union(parts) if parts.len() == 2 && parts.iter().any(LuaType::is_nil) => {
+            parts.iter().find(|ty| !ty.is_nil())?
+        }
+        _ => param,
+    };
+    if let LuaType::Array(array) = target {
+        return Some(
+            fields.iter().all(|(key, ty)| {
+                key.is_integer() && model.type_check_subtype(ty, array.get_base())
+            }),
+        );
+    }
+    let actual = LuaType::Object(Rc::new(LuaObjectType::new_with_fields(fields, Vec::new())));
+    Some(model.type_check_subtype(&actual, param))
 }
 
 /// Table literal -> Array (for structural unification with `T[]` params).
@@ -131,10 +162,45 @@ fn expand_non_generic_alias(model: &SemanticModel, ty: &LuaType) -> LuaType {
     model.alias_target(&def).unwrap_or_else(|| ty.clone())
 }
 
+/// Expand aliases nested in a union parameter type.
+///
+/// Optional alias parameters (`---@param mode? MyAlias`) are projected as
+/// `Alias | nil`, so the union hides the alias from the top-level `Ref`/`Def`
+/// head expansion. Expanding the members and re-flattening the union lets the
+/// argument match the alias target (`MyAlias`'s literal union) instead of the
+/// bare reference.
+fn expand_union_alias_members(model: &SemanticModel, ty: &mut LuaType) {
+    let LuaType::Union(union) = ty else {
+        return;
+    };
+    let has_alias = union.iter().any(|member| {
+        let (LuaType::Ref(id) | LuaType::Def(id)) = member else {
+            return false;
+        };
+        model
+            .type_def_of(id)
+            .is_some_and(|def| def.kind == TypeDefKind::Alias)
+    });
+    if !has_alias {
+        return;
+    }
+    let mut changed = false;
+    let members: Vec<LuaType> = union
+        .iter()
+        .map(|member| {
+            let expanded = expand_non_generic_alias(model, member);
+            changed |= expanded != *member;
+            expanded
+        })
+        .collect();
+    if changed {
+        *ty = LuaType::from_vec(members);
+    }
+}
+
 /// Resolve the `self` type of a callable type.
 ///
-/// Mirrors the old `call_operator_self_type`: only `---@overload` /
-/// `---@operator call` on a `---@class` provides `self`; plain function types do not.
+/// Only `---@overload` / `---@operator call` on a `---@class` provides `self`; plain function types do not.
 /// A union keeps only callable members, aliases pass through to the real callable type,
 /// and if an intersection is callable as a whole, `self` is the whole intersection.
 pub(crate) fn call_operator_self_type(model: &SemanticModel, ty: &LuaType) -> Option<LuaType> {
@@ -195,8 +261,8 @@ fn call_operator_self_type_inner(
         }
         LuaType::Union(union) => {
             let mut callable = Vec::new();
-            for member in union.into_vec() {
-                if let Some(self_ty) = call_operator_self_type_inner(model, &member, visited) {
+            for member in union.iter() {
+                if let Some(self_ty) = call_operator_self_type_inner(model, member, visited) {
                     if !callable.contains(&self_ty) {
                         callable.push(self_ty);
                     }
@@ -356,7 +422,7 @@ fn type_contains_tpl_ref(ty: &LuaType) -> bool {
         TplRef(_) => true,
         Array(array) => type_contains_tpl_ref(array.get_base()),
         Tuple(tuple) => tuple.get_types().iter().any(type_contains_tpl_ref),
-        Union(union) => union.into_vec().iter().any(type_contains_tpl_ref),
+        Union(union) => union.iter().any(type_contains_tpl_ref),
         Intersection(intersection) => intersection.get_types().iter().any(type_contains_tpl_ref),
         Generic(generic) => generic.get_params().iter().any(type_contains_tpl_ref),
         TableGeneric(generic) => generic.iter().any(type_contains_tpl_ref),
@@ -387,6 +453,14 @@ fn type_contains_tpl_ref(ty: &LuaType) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a parameter type contains a named (`Ref`/`Def`/`Generic`) component that
+/// can accept a structurally compatible table literal. Optional named parameters are
+/// projected as `T | nil`, so the check must visit union/intersection members and any
+/// other nested type structure.
+fn has_named_type_component(ty: &LuaType) -> bool {
+    ty.any_type(|ty| matches!(ty, LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)))
 }
 
 fn match_call_candidate_impl(
@@ -465,6 +539,11 @@ fn match_call_candidate_impl(
         } else if type_eval::contains_conditional_infer(&expanded) {
             param_ty = type_eval::eval_conditionals(model, &expanded);
         }
+        // Optional alias parameters (`---@param mode? MyAlias`) are projected as
+        // `Alias | nil`, so the top-level type is a union and the `Ref`/`Def`
+        // branch above never sees the alias. Expand aliases nested in the union
+        // so the argument matches the alias target rather than the bare `Ref`.
+        expand_union_alias_members(model, &mut param_ty);
         if name == "..." || matches!(param_ty, LuaType::Variadic(_)) {
             let base = variadic_base_type(&param_ty).unwrap_or(LuaType::Unknown);
             // `T...` variadic generic (param itself is Variadic): bind the remaining args
@@ -582,12 +661,14 @@ fn match_call_candidate_impl(
             // default/constraint filling, otherwise `---@param a T?` returns would turn
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
-        } else if matches!(arg_ty, LuaType::Object(_))
-            && matches!(
-                raw_param_ty,
-                LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)
-            )
+        } else if matches!(arg_ty, LuaType::Object(_) | LuaType::Array(_))
+            && !param_ty.contain_tpl()
+            && param_ty.any_type(|ty| model.display_flag_enum(ty).is_some())
         {
+            // Named table parameters normally defer shape checking. When a
+            // mask is involved, check the original literals before widening.
+            matches_flag_table(model, &arg?.ty, &param_ty)?
+        } else if matches!(arg_ty, LuaType::Object(_)) && has_named_type_component(&raw_param_ty) {
             // Named-type param + table-literal arg: structural matching is handled by type
             // checking/context inference, so accept here to avoid generic unification
             // rejecting `fnA({ hook = function(obj) ... end })`.
@@ -599,7 +680,7 @@ fn match_call_candidate_impl(
             return None;
         }
         score += if arg.is_some() {
-            score_param_match(&param_ty, &arg_ty)
+            score_param_match(model, &param_ty, &arg_ty)
         } else {
             -50
         };
@@ -687,13 +768,16 @@ pub fn pcall_return_type(callback_ret: LuaType, include_error_string: bool) -> L
     }
 
     // Only Multi lists separate result slots. Keep a repeated tail as a sequence.
-    let callback_slots = if let LuaType::Variadic(variadic) = &callback_ret
+    let mut callback_slots = if let LuaType::Variadic(variadic) = &callback_ret
         && let VariadicType::Multi(types) = variadic.as_ref()
     {
         types.clone()
     } else {
         vec![callback_ret]
     };
+    if callback_slots.is_empty() && include_error_string {
+        callback_slots.push(LuaType::Nil);
+    }
     let mut slots = vec![LuaType::Boolean];
     for (index, ty) in callback_slots.into_iter().enumerate() {
         let slot = if index == 0 && include_error_string {
@@ -734,15 +818,15 @@ fn pcall_callback_ret_inner(
         LuaType::Any | LuaType::Unknown => Some((LuaType::Unknown, true)),
         LuaType::Union(union) => {
             let mut types = Vec::new();
-            for component in union.into_vec() {
-                if let LuaType::DocFunction(fun) = &component
+            for component in union.iter() {
+                if let LuaType::DocFunction(fun) = component
                     && !call_args.is_empty()
                     && match_call_candidate(model, fun, call_args, false, None).is_none()
                 {
                     continue;
                 }
                 if let Some((ret, _)) =
-                    pcall_callback_ret_inner(model, &component, owner, closure_syntax, call_args)
+                    pcall_callback_ret_inner(model, component, owner, closure_syntax, call_args)
                 {
                     if !types.contains(&ret) {
                         types.push(ret);

@@ -1,9 +1,13 @@
 pub(crate) mod cache;
+pub mod flags;
 pub mod flow;
 pub mod index_signature;
 pub mod infer;
 pub mod member;
 pub mod render;
+pub(crate) mod result_pack;
+pub(crate) mod table_constructor;
+pub(crate) mod table_value;
 pub mod type_check;
 pub mod type_eval;
 
@@ -23,8 +27,8 @@ use std::rc::Rc;
 use emmylua_parser::{LuaSyntaxId, VisibilityKind};
 use smol_str::SmolStr;
 
-use crate::semantic_db::def::SemanticId;
-use crate::semantic_db::{AnalysisView, FileView, SemanticDatabase};
+use crate::semantic_db::def::{AccessPath, LuaMemberKey, SemanticId};
+use crate::semantic_db::{AnalysisView, FileView, SemanticDatabase, SemanticRevision};
 use crate::{FileId, LuaFunctionType, LuaType};
 
 /// Lazily allocated query cache shared by a model and its file views.
@@ -88,6 +92,8 @@ pub struct ResolvedMember {
     pub file_id: Option<FileId>,
     /// Owner before resolution (`SemanticId`).
     pub owner: SemanticId,
+    pub receiver: Option<AccessPath>,
+    pub key: LuaMemberKey,
     /// Member name.
     pub name: SmolStr,
     /// Member declaration type (`type_of_member` projection).
@@ -140,6 +146,11 @@ impl<'db> SemanticModel<'db> {
 
     pub(crate) fn db(&self) -> &'db SemanticDatabase {
         self.view.db()
+    }
+
+    /// Revision of the database this model was created from.
+    pub fn revision(&self) -> SemanticRevision {
+        self.view.db().revision()
     }
     pub(crate) fn analysis(&self) -> AnalysisView<'db> {
         self.view.analysis()

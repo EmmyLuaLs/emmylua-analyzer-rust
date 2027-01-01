@@ -6,14 +6,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Intra-doc links**: Support Rust-like `[`Widget`]` references in documentation comments. The language server resolves them for goto definition, completion and document links, and `emmylua_doc_cli` renders them as links in HTML/Markdown output.
+- **`@raises` annotation**: Document thrown error types and
+  descriptions on functions. `@raises` is supported by the parser,
+  completion/semantic tokens, and `emmylua_doc_cli` Markdown, HTML
+  and JSON output.
+
 ### Changed
 
 - **Performance**: Avoid rebuilding large inferred unions during analysis.
+- **Parser API**: `LuaKind::from_raw` was removed in favour of the validated `LuaKind::try_from_raw` / `TryFrom<u16>` (also available for `LuaSyntaxKind` and `LuaTokenKind`); raw encodings are unchanged. `LuaSyntaxId` deserialization now reports invalid kinds and reversed ranges as an error instead of invoking undefined behaviour or panicking.
+- **Parser API**: `LuaIndexExpr::get_index_name_token` now skips trivia and returns a validated `LuaNameToken`.
+- **Parser**: Right-associative operator chains are parsed iteratively instead of recursively; `LuaAstPtr` derives `Send`/`Sync` automatically instead of using `unsafe impl`s.
+- **Flow analysis**: The branch-merge recursion budget is now an explicit `walk_depth` parameter threaded through the trace helpers instead of thread-local state, so independent queries and re-entrant calls remain isolated.
+- **State API**: `SemanticDatabase::clear()` now keeps the current `Emmyrc` and rebinds it to the fresh VFS; `update_config()` reparses existing files with the new `ParserConfig`; workspace root caches stay in sync after `add_main_workspace` / `clear_non_std_workspaces`.
+- **Incremental invalidation**: ordinary same-path edits now rebuild only the changed file's facts/flow/exports/references and update its workspace-index contribution in place. Its complete old and new export key surfaces, including require-alias target modules, are over-published to the dependency index, so consumers refresh on same-identity semantic payload changes too; unchanged export surfaces skip dependent refreshes, while structural changes (file add/remove, path/workspace/module identity) keep the conservative full rebuild.
+- **Identity API**: `EmmyLuaAnalysis` fields are private with read-only accessors and controlled mutation helpers. `FileId::new` is an unchecked infallible constructor, `FileId::try_new` performs range validation, `FileChange` entry points reject foreign/virtual ids, and `apply_file_change` returns `Result<UpdateSummary, InvalidFileId>`.
+- **VFS lifecycle**: the file table is kept dense and O(1)-indexed using per-chunk storage (removed slots remain virtual tombstones as before), so fresh databases can reserve a high file-id watermark and still accept their first files. Orphaned path/URI map entries are ownership-checked on delete, and `FileId` is non-exhaustive with a documented `MAX_ID` bound. `next_file_id` stays monotonic across `clear()` and is carried across panic-supervisor rebuilds so stale LSP cache entries cannot address new files.
+- **Memory lifecycle**: the interning `NodeCache` is discarded after a bounded number of mutable-file parses (64), so long edit sessions no longer retain every historical green tree indefinitely.
 
 ### Fixed
 
+- Merge dotted and nested configuration settings consistently across project and editor layers, preserving exclusions from both.
+- **Parser safety**: Index and table-field key accessors skip whitespace, newlines and comments in both parsed-node and raw-token form, and no longer panic on malformed or trivia-shaped input.
+- **Parser robustness**: Added a fixed recursion budget for expressions, blocks and EmmyLua doc types, plus a right-associative chain depth budget. Deeply nested malformed input now returns a recoverable parse error instead of overflowing small thread stacks.
+- **Flow analysis**: Bounded recursive branch-merge expansion so long chains of correlated return-overload guards no longer overflow the default test stack while keeping the existing memoization.
+- **Language server**: Added a panic supervisor for request handlers, notifications and the update worker. After a caught panic the analysis is marked poisoned, old diagnostics and request tokens are cancelled, and a fresh database is rebuilt from disk plus open-document text before new queries proceed. Rebuild failures report an explicit `window/showMessage` error and exit the server loop with an error.
+- **Config**: Tilde expansion only accepts `~`, `~/...` and `~\...`; invalid or non-ASCII paths starting with `~` no longer panic.
+- **Language server**: Request and notification handler panics are logged with the request id or notification method before returning the JSON-RPC internal error.
 - **Flow analysis**: Handle array length guards that compare against smaller lengths.
+- **Incremental correctness**: added differential regressions covering class→runtime-global, namespace runtime values, version conditions, overload ordering, duplicate global names, open-file overrides, and 200 deterministic random operations compared against fresh databases.
+- **Incremental determinism**: require alias contributions are emitted in source order instead of hash-map iteration order.
+- **Incremental performance**: batch member removal per owner bucket instead of rescanning `order`/named buckets for every removed member, avoiding quadratic work when one file contributes many members to the same owner.
+- **Incremental index maintenance**: same-file edits replace the member contribution with one owner/path cache rebuild instead of rebuilding twice, and skip dependency-index/reference-index churn when the computed references, dependencies and export surfaces are unchanged.
+- **Workspace scanning**: the initial workspace scan and watched-file reads now run on blocking workers instead of the async executor; watched files are read after releasing the workspace lock, and filesystem walk/scan errors are logged instead of silently dropped.
+- **Workspace matching**: compiled include/exclude globs are cached per matcher and interned across matcher rebuilds, so watcher and open-file checks no longer recompile `wax` patterns on every path.
+- **Batch edits**: batches consisting only of existing-file content updates now use the per-file incremental path (`full_rebuild: false`) instead of rebuilding the whole workspace; structural batches keep the single full rebuild.
+- **Config updates**: parser-relevant settings are compared explicitly; diagnostic-only configuration changes keep existing syntax trees instead of reparsing every file.
+- **Workspace scans**: workspace symbol, implementation and emmy-gutter scans now iterate files sequentially on the existing blocking query thread instead of spawning worker threads; the custom compute executor and `parallel_for_each_file` were removed.
+- **Revision tracking**: added `SemanticRevision` (`epoch` + `generation`) on `SemanticDatabase`/`EmmyLuaAnalysis`. Epoch identifies a database instance; generation advances on file/workspace/config/clear mutations; `is_current` validates captured revisions. Completion items carry their producing revision and stale resolve requests return without resolving against newer state.
 - **Member id description**: Fixed an issue with member id description rendering.
+- **emmylua_doc_cli**: Render Markdown tables in HTML documentation descriptions.
+- **emmylua_doc_cli**: Sort HTML member lists and type index groups alphabetically.
+- **emmylua_doc_cli**: Render all return values of function-typed fields.
+- **luafmt**: Format statements inside LuaJIT `|| -> do ... end` lambdas like any other block, instead of joining nested blocks onto one line.
 
 ### Removed
 

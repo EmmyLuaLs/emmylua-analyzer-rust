@@ -37,13 +37,13 @@ pub fn inlay_hint(
     file_id: FileId,
     client_id: ClientId,
 ) -> Option<Vec<InlayHint>> {
-    if !analysis.get_emmyrc().hint.enable {
+    let emmyrc = analysis.get_emmyrc();
+    if !emmyrc.hint.enable {
         return Some(vec![]);
     }
     let model = analysis.semantic_model(file_id);
-    let enum_param_hint = analysis.get_emmyrc().hint.enum_param_hint;
 
-    build_inlay_hints(&model, &analysis.db, client_id, enum_param_hint)
+    build_inlay_hints(&model, analysis.db(), client_id, &emmyrc.hint)
 }
 
 #[allow(unused_variables)]

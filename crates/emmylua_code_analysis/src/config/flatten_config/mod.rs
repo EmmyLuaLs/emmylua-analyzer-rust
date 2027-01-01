@@ -1,18 +1,21 @@
 mod test;
 
-use hashbrown::HashMap;
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use crate::config::Emmyrc;
+
 #[derive(Debug, Clone)]
 pub struct FlattenConfigObject {
-    config: HashMap<String, Value>,
+    config: BTreeMap<String, Value>,
 }
 
 impl FlattenConfigObject {
     pub fn parse(luals_json: Value) -> Self {
-        let mut config = HashMap::new();
-        flatten_object("", &luals_json, &mut config);
+        let defaults = serde_json::to_value(Emmyrc::default()).unwrap_or(Value::Null);
+        let mut config = BTreeMap::new();
+        flatten_object("", &luals_json, &defaults, &mut config);
         Self { config }
     }
 
@@ -21,16 +24,21 @@ impl FlattenConfigObject {
     }
 }
 
-fn flatten_object(prefix: &str, val: &Value, config: &mut HashMap<String, Value>) {
+fn flatten_object(
+    prefix: &str,
+    val: &Value,
+    defaults: &Value,
+    config: &mut BTreeMap<String, Value>,
+) {
     match val {
-        Value::Object(map) => {
+        Value::Object(map) if !is_map_setting(prefix, defaults) => {
             for (k, v) in map.iter() {
                 let new_key = if prefix.is_empty() {
                     k.to_owned()
                 } else {
                     format!("{}.{}", prefix, k)
                 };
-                flatten_object(&new_key, v, config);
+                flatten_object(&new_key, v, defaults, config);
             }
         }
         _ => {
@@ -39,23 +47,28 @@ fn flatten_object(prefix: &str, val: &Value, config: &mut HashMap<String, Value>
     }
 }
 
+/// Whether `path` names a map setting such as `runtime.special`. Its keys are data, so they
+/// are kept whole instead of being split into nested setting names at each `.`.
+fn is_map_setting(path: &str, defaults: &Value) -> bool {
+    path.split('.')
+        .try_fold(defaults, |node, key| node.get(key))
+        .and_then(Value::as_object)
+        .is_some_and(|map| map.is_empty())
+}
+
 fn to_emmyrc_json(config: &FlattenConfigObject) -> Value {
     let mut emmyrc = Value::Object(Default::default());
-    for (k, v) in &config.config {
-        let keys: Vec<&str> = k.split('.').collect();
-        let mut current = &mut emmyrc;
-        for i in 0..keys.len() {
-            let key = keys[i];
-            if i == keys.len() - 1 {
-                current[key] = v.clone();
-            } else {
-                current = current
-                    .as_object_mut()
-                    .expect("always an object")
-                    .entry(key.to_string())
-                    .or_insert(Value::Object(Default::default()));
+    // The sorted paths visit a parent before any dotted children. A more
+    // specific setting can therefore replace an invalid scalar parent.
+    for (path, value) in &config.config {
+        let mut node = &mut emmyrc;
+        for key in path.split('.') {
+            if !node.is_object() {
+                *node = Value::Object(Default::default());
             }
+            node = &mut node[key];
         }
+        *node = value.clone();
     }
     emmyrc
 }

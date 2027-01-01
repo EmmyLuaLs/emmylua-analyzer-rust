@@ -61,6 +61,250 @@ m.foo()
 
         Ok(())
     }
+
+    #[gtest]
+    fn reassigned_require_alias_is_not_readonly() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file("mod.lua", "return {}");
+        let data = ws.get_semantic_token_data(
+            r#"local m = require("mod")
+m = require("mod")
+print(m)
+"#,
+        )?;
+        let tokens = decode(&data);
+        let class_idx = SemanticTokenTypeKind::Class.to_u32();
+
+        verify_that!(
+            &tokens,
+            all![
+                contains(eq(&(0, 6, 1, class_idx, 0))),
+                contains(eq(&(1, 0, 1, class_idx, 0))),
+                contains(eq(&(2, 6, 1, class_idx, 0))),
+            ]
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn enum_table_members_use_enum_member_tokens() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let data = ws.get_semantic_token_data(
+            r#"---@enum MyEnum
+MyEnum = {
+    AAA = 1,
+    BBB = 2,
+}
+local x = MyEnum.AAA
+"#,
+        )?;
+        let tokens = decode(&data);
+        let enum_member = SemanticTokenTypeKind::EnumMember.to_u32();
+        let declaration = SemanticTokenModifierKind::DECLARATION.to_u32();
+
+        verify_that!(
+            &tokens,
+            all![
+                contains(eq(&(2, 4, 3, enum_member, declaration))),
+                contains(eq(&(3, 4, 3, enum_member, declaration))),
+                contains(eq(&(5, 17, 3, enum_member, 0))),
+            ]
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn member_assigned_enum_definition_is_property() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let data = ws.get_semantic_token_data(
+            r#"local registry = {}
+---@enum Choice
+registry.Choice = {
+    first = 13,
+}
+local value = registry.Choice.first
+"#,
+        )?;
+        let tokens = decode(&data);
+        let enum_member = SemanticTokenTypeKind::EnumMember.to_u32();
+        let property = SemanticTokenTypeKind::Property.to_u32();
+        let declaration = SemanticTokenModifierKind::DECLARATION.to_u32();
+
+        verify_that!(
+            &tokens,
+            all![
+                contains(eq(&(2, 9, 6, property, declaration))),
+                contains(eq(&(3, 4, 5, enum_member, declaration))),
+                contains(eq(&(5, 23, 6, property, 0))),
+                contains(eq(&(5, 30, 5, enum_member, 0))),
+            ]
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn readonly_variables_include_const_and_loop_bindings() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let data = ws.get_semantic_token_data(
+            r#"local x <const> = 1
+print(x)
+for i = 1, 10 do
+    print(i)
+end
+for k, v in pairs({}) do
+    print(k, v)
+end
+---@readonly
+local doc_const = {}
+print(doc_const)
+local mutable = 1
+mutable = 2
+print(mutable)
+local untouched = 1
+print(untouched)
+"#,
+        )?;
+        let tokens = decode(&data);
+        let variable = SemanticTokenTypeKind::Variable.to_u32();
+        let declaration = SemanticTokenModifierKind::DECLARATION.to_u32();
+        let readonly = SemanticTokenModifierKind::READONLY.to_u32();
+
+        verify_that!(
+            &tokens,
+            all![
+                contains(eq(&(0, 6, 1, variable, declaration | readonly))),
+                contains(eq(&(1, 6, 1, variable, readonly))),
+                contains(eq(&(2, 4, 1, variable, declaration | readonly))),
+                contains(eq(&(3, 10, 1, variable, readonly))),
+                contains(eq(&(5, 4, 1, variable, declaration | readonly))),
+                contains(eq(&(5, 7, 1, variable, declaration | readonly))),
+                contains(eq(&(6, 10, 1, variable, readonly))),
+                contains(eq(&(6, 13, 1, variable, readonly))),
+                contains(eq(&(9, 6, 9, variable, declaration | readonly))),
+                contains(eq(&(10, 6, 9, variable, readonly))),
+                contains(eq(&(11, 6, 7, variable, declaration))),
+                contains(eq(&(12, 0, 7, variable, 0))),
+                contains(eq(&(13, 6, 7, variable, 0))),
+                contains(eq(&(14, 6, 9, variable, declaration | readonly))),
+                contains(eq(&(15, 6, 9, variable, readonly))),
+            ]
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn readonly_parameters_reflect_writes() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let data = ws.get_semantic_token_data(
+            r#"local function f(untouched, written)
+    written = written + 1
+    return untouched + written
+end
+"#,
+        )?;
+        let tokens = decode(&data);
+        let parameter = SemanticTokenTypeKind::Parameter.to_u32();
+        let declaration = SemanticTokenModifierKind::DECLARATION.to_u32();
+        let readonly = SemanticTokenModifierKind::READONLY.to_u32();
+
+        verify_that!(
+            &tokens,
+            all![
+                contains(eq(&(0, 17, 9, parameter, declaration | readonly))),
+                contains(eq(&(0, 28, 7, parameter, declaration))),
+                contains(eq(&(1, 4, 7, parameter, 0))),
+                contains(eq(&(1, 14, 7, parameter, 0))),
+                contains(eq(&(2, 11, 9, parameter, readonly))),
+                contains(eq(&(2, 23, 7, parameter, 0))),
+            ]
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn unresolved_call_callees_fall_back_to_function_or_method() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let data = ws.get_semantic_token_data(
+            r#"local function use(target, value)
+    target:doThing(value)
+    Process(value)
+end
+"#,
+        )?;
+        let tokens = decode(&data);
+        let method = SemanticTokenTypeKind::Method.to_u32();
+        let function = SemanticTokenTypeKind::Function.to_u32();
+
+        verify_that!(
+            &tokens,
+            all![
+                contains(eq(&(1, 11, 7, method, 0))),
+                contains(eq(&(2, 4, 7, function, 0))),
+            ]
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn required_module_field_keeps_its_value_token_type() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        ws.def_file(
+            "module.lua",
+            r#"local data = {
+    first = 1,
+}
+return data
+"#,
+        );
+        let data = ws.get_semantic_token_data(
+            r#"local data = require("module")
+local value = data.first
+"#,
+        )?;
+        let tokens = decode(&data);
+        let namespace = SemanticTokenTypeKind::Namespace.to_u32();
+        let property = SemanticTokenTypeKind::Property.to_u32();
+        let method = SemanticTokenTypeKind::Method.to_u32();
+
+        verify_that!(
+            &tokens,
+            all![
+                contains(eq(&(1, 14, 4, namespace, 0))),
+                contains(eq(&(1, 19, 5, property, 0))),
+                not(contains(eq(&(1, 19, 5, method, 0)))),
+            ]
+        )?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn table_value_fields_do_not_emit_property_declarations() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let data = ws.get_semantic_token_data(
+            r#"local t = {
+    1,
+    name = 2,
+    "text",
+    other = 3,
+}
+"#,
+        )?;
+        let tokens = decode(&data);
+        let property = SemanticTokenTypeKind::Property.to_u32();
+        let declaration = SemanticTokenModifierKind::DECLARATION.to_u32();
+
+        verify_that!(
+            &tokens,
+            all![
+                contains(eq(&(2, 4, 4, property, declaration))),
+                contains(eq(&(4, 4, 5, property, declaration))),
+                not(contains(eq(&(1, 4, 1, property, declaration)))),
+                not(contains(eq(&(3, 4, 6, property, declaration)))),
+            ]
+        )?;
+        Ok(())
+    }
+
     #[gtest]
     fn test_return_overload_tag_is_documentation_keyword() -> Result<()> {
         let mut ws = ProviderVirtualWorkspace::new();
@@ -73,6 +317,17 @@ m.foo()
         let doc = SemanticTokenModifierKind::DOCUMENTATION.to_u32();
 
         verify_that!(&tokens, contains(eq(&(0, 4, 15, keyword, doc))))?;
+        Ok(())
+    }
+    #[gtest]
+    fn test_raises_tag_is_documentation_keyword() -> Result<()> {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let data = ws.get_semantic_token_data("---@raises string\n")?;
+        let tokens = decode(&data);
+        let keyword = SemanticTokenTypeKind::Keyword.to_u32();
+        let doc = SemanticTokenModifierKind::DOCUMENTATION.to_u32();
+
+        verify_that!(&tokens, contains(eq(&(0, 4, 6, keyword, doc))))?;
         Ok(())
     }
     #[gtest]
@@ -134,8 +389,12 @@ m.foo()
         let tokens = decode(&data);
         let keyword = SemanticTokenTypeKind::Function.to_u32();
         let declaration = SemanticTokenModifierKind::DECLARATION.to_u32();
+        let readonly = SemanticTokenModifierKind::READONLY.to_u32();
 
-        verify_that!(&tokens, contains(eq(&(1, 27, 3, keyword, declaration))))?;
+        verify_that!(
+            &tokens,
+            contains(eq(&(1, 27, 3, keyword, declaration | readonly)))
+        )?;
         Ok(())
     }
 
