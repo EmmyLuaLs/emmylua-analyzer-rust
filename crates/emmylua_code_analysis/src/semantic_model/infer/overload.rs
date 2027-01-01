@@ -5,6 +5,7 @@
 //! diagnostics/completions should reuse this instead of maintaining their own argument
 //! matching.
 
+use std::cmp::Reverse;
 use std::rc::Rc;
 
 use emmylua_parser::{LuaAstNode, LuaExpr, LuaSyntaxId};
@@ -286,6 +287,11 @@ fn call_operator_self_type_inner(
     }
 }
 
+/// How well a candidate fits a call; greater is better. Required params the call leaves out
+/// come first, whatever the other args score: `expand(s)` is not the overload
+/// `fun(s, nosuf?, list: true)`.
+pub type CallScore = (Reverse<usize>, i32);
+
 /// Candidate selection: among candidates where all params unify successfully, take the
 /// highest score (literal/function structural exact matches are preferred).
 pub fn select_callable(
@@ -295,7 +301,7 @@ pub fn select_callable(
     colon_call: bool,
     receiver: Option<&LuaType>,
 ) -> Option<(LuaFunctionType, TplBindings)> {
-    let mut best: Option<(LuaFunctionType, TplBindings, i32)> = None;
+    let mut best: Option<(LuaFunctionType, TplBindings, CallScore)> = None;
     for candidate in candidates {
         if let Some((bindings, score)) =
             match_call_candidate(model, candidate, args, colon_call, receiver)
@@ -321,7 +327,7 @@ pub fn select_callable_all(
     colon_call: bool,
     receiver: Option<&LuaType>,
 ) -> Vec<(LuaFunctionType, TplBindings)> {
-    let mut best: Vec<(LuaFunctionType, TplBindings, i32)> = Vec::new();
+    let mut best: Vec<(LuaFunctionType, TplBindings, CallScore)> = Vec::new();
     for candidate in candidates {
         if let Some((bindings, score)) =
             match_call_candidate(model, candidate, args, colon_call, receiver)
@@ -350,7 +356,7 @@ pub fn match_call_candidate(
     args: &[CallArg],
     colon_call: bool,
     receiver: Option<&LuaType>,
-) -> Option<(TplBindings, i32)> {
+) -> Option<(TplBindings, CallScore)> {
     match_call_candidate_impl(model, fun, args, colon_call, false, receiver)
 }
 
@@ -363,7 +369,7 @@ pub fn select_callable_partial(
     colon_call: bool,
     receiver: Option<&LuaType>,
 ) -> Option<(LuaFunctionType, TplBindings)> {
-    let mut best: Option<(LuaFunctionType, TplBindings, i32)> = None;
+    let mut best: Option<(LuaFunctionType, TplBindings, CallScore)> = None;
     for candidate in candidates {
         if let Some((bindings, score)) =
             match_call_candidate_impl(model, candidate, args, colon_call, true, receiver)
@@ -470,7 +476,7 @@ fn match_call_candidate_impl(
     colon_call: bool,
     allow_partial_variadic: bool,
     receiver: Option<&LuaType>,
-) -> Option<(TplBindings, i32)> {
+) -> Option<(TplBindings, CallScore)> {
     let mut bindings = TplBindings::new();
     let mut score = 0i32;
     let params = fun.get_params().to_vec();
@@ -511,6 +517,11 @@ fn match_call_candidate_impl(
     // `fun(_: T1..., _: T2...)` can be sliced correctly.
     prebind_variadic_generics(fun, args, param_start, arg_start, &mut bindings);
 
+    // A last argument such as `...` may fill any number of params: none is left out for sure.
+    let open_tail = args
+        .last()
+        .is_some_and(|arg| matches!(arg.ty, LuaType::Variadic(_)));
+    let mut missing = 0;
     for (param_index, (name, param_ty)) in params.iter().enumerate().skip(param_start) {
         let index = arg_start + (param_index - param_start);
         let Some(param_ty) = param_ty else {
@@ -682,11 +693,12 @@ fn match_call_candidate_impl(
         score += if arg.is_some() {
             score_param_match(model, &param_ty, &arg_ty)
         } else {
+            missing += usize::from(!open_tail && !param_ty.is_optional());
             -50
         };
     }
 
-    Some((bindings, score))
+    Some((bindings, (Reverse(missing), score)))
 }
 
 /// Prebind T from call-site variadic generic params (`... T...`).
