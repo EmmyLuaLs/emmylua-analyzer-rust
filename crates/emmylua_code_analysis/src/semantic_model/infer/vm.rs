@@ -4387,6 +4387,10 @@ fn type_fully_covered_by(model: &SemanticModel, ty: &LuaType, target: &LuaType) 
     if is_empty_table_literal(model, ty) {
         return empty_table_fully_covered_by(model, target);
     }
+    // An unknown target accepts anything, but `x or nil` may still be the nil.
+    if ty.is_nil() && target.is_unknown() {
+        return false;
+    }
     // When the target is a literal constant, only the exact same constant covers it, so
     // `Boolean` is not treated as a subtype of `true`.
     if matches!(
@@ -4530,11 +4534,7 @@ pub(crate) fn binary_type(
                             | LuaType::DocStringConst(_)
                     ) && matches!(left_truthy, LuaType::Ref(_) | LuaType::Def(_))
                         && model.display_flag_enum(&left_truthy).is_none();
-                // An unknown left covers anything, but `x or nil` may still be the nil.
-                let nil_beside_unknown = right.is_nil() && left_truthy.is_unknown();
-                if !nil_beside_unknown && type_fully_covered_by(model, &right, &left_truthy)
-                    || right_is_enum_literal
-                {
+                if type_fully_covered_by(model, &right, &left_truthy) || right_is_enum_literal {
                     left_truthy
                 } else {
                     let mut types = truthy_components(left);

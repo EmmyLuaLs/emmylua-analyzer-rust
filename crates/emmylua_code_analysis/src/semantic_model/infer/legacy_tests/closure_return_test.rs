@@ -443,36 +443,21 @@ mod test {
             r_compared = compared(1)
             "#,
         );
-        let got: Vec<String> = [
-            "r_pick",
-            "r_call",
-            "r_guard",
-            "r_named",
-            "r_call_left",
-            "r_known",
-            "r_falsy",
-            "r_truthy",
-            "r_compared",
-        ]
-        .iter()
-        .map(|name| {
+        let expected = [
+            ("r_pick", "unknown"),
+            ("r_call", "unknown"),
+            ("r_guard", "(false|unknown)"),
+            ("r_named", "unknown"),
+            ("r_call_left", "unknown"),
+            ("r_known", "(string|integer)"),
+            ("r_falsy", "(false|integer)"),
+            ("r_truthy", "(true|string)"),
+            ("r_compared", "integer?"),
+        ];
+        let got = expected.map(|(name, _)| {
             let ty = ws.expr_ty(name);
-            format!("{name}: {}", ws.humanize_type(ty))
-        })
-        .collect();
-        assert_eq!(
-            got,
-            [
-                "r_pick: unknown",
-                "r_call: unknown",
-                "r_guard: (false|unknown)",
-                "r_named: unknown",
-                "r_call_left: unknown",
-                "r_known: (string|integer)",
-                "r_falsy: (false|integer)",
-                "r_truthy: (true|string)",
-                "r_compared: integer?",
-            ]
-        );
+            (name, ws.humanize_type(ty))
+        });
+        assert_eq!(got, expected.map(|(name, ty)| (name, ty.to_string())));
     }
 }

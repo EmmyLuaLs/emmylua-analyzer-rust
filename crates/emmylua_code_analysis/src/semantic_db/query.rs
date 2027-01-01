@@ -3387,7 +3387,7 @@ fn is_plain_read(expr: &LuaExpr) -> bool {
 /// `or`, the falsy ones for `and`. Candidates whose truthiness the shell cannot tell (named
 /// types, generics) stay.
 fn retain_logical_left(left: &mut TypeShell, truthy: bool) {
-    let passes = |candidate: &mut TypeShell| match candidate {
+    left.union_retain_mut(|candidate| match candidate {
         TypeShell::Primitive(PrimitiveType::Boolean) => {
             *candidate = TypeShell::Literal(LiteralShell::Boolean(truthy));
             true
@@ -3402,12 +3402,7 @@ fn retain_logical_left(left: &mut TypeShell, truthy: bool) {
         | TypeShell::Function(_)
         | TypeShell::StrTpl(_) => truthy,
         _ => true,
-    };
-    if matches!(left, TypeShell::Union(_)) {
-        left.union_retain_mut(passes);
-    } else if !passes(left) {
-        *left = TypeShell::None;
-    }
+    });
 }
 
 /// Evaluate numeric categories and checked constants in one source-bounded walk.
